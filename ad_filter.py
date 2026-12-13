@@ -116,7 +116,10 @@ def normalize_config(user: dict) -> dict:
         raw = container[key]
         if isinstance(raw, bool):
             raise ValueError(f'{key} 须为数字')
-        value = float(raw)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'{key} 须为数字') from exc
         if not math.isfinite(value) or not low <= value <= high or (integer and not value.is_integer()):
             raise ValueError(f'{key} 超出允许范围 {low}–{high}')
         container[key] = int(value) if integer else value
@@ -231,14 +234,14 @@ def save_config(cfg: dict) -> None:
     _write_json_atomic(CONFIG_PATH, cfg)
 
 
-def _write_json_atomic(path: Path, data) -> None:
+def _write_text_atomic(path: Path, text: str) -> None:
     tmp = None
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
                                          prefix=path.name + '.', suffix='.tmp', delete=False) as stream:
             tmp = Path(stream.name)
-            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)
@@ -247,16 +250,20 @@ def _write_json_atomic(path: Path, data) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _write_json_atomic(path: Path, data) -> None:
+    _write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
 _WS_RE = re.compile(r"\s+")
 _HWS_MULTI_RE = re.compile(r"[^\S\n]+")
 _ASCII_GAP_RE = re.compile(r"(?<=[A-Za-z0-9]) (?=[A-Za-z0-9])")
 _DOT_GAP_RE = re.compile(r"([A-Za-z]{2,}\.) (?=[A-Za-z])")
 _QR_LINK_RE = re.compile(
-    r"t\.me|https?://|http|telegram|(?:weixin|wxp|mqqapi|alipays)://|www\.[a-z0-9-]+"
+    r"t\.me|https?://|telegram|(?:weixin|wxp|mqqapi|alipays)://|www\.[a-z0-9-]+"
     r"|(?:^|[^a-z0-9@])[a-z0-9-]+\.(?:com|net|org|cn|cc|vip|xyz|top|me|io|tv|gg|app|club|site|online|link|work|shop)(?:[/\?#:\s]|$)",
     re.I,
 )
-_QR_COMPACT_LINK_RE = re.compile(r"t\.me|http|telegram")
+_QR_COMPACT_LINK_RE = re.compile(r"t\.me|https?://|telegram")
 
 
 @lru_cache(maxsize=512)
@@ -333,6 +340,7 @@ class Cache:
                 )
                 self.conn.execute("DROP TABLE results")
                 self.conn.execute("ALTER TABLE results_v2 RENAME TO results")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_results_ts ON results(ts)")
             self.conn.commit()
         except Exception:
             self.conn.close()
@@ -699,6 +707,17 @@ def _pil_to_rgb(im: Image.Image) -> Image.Image:
     return im.convert("RGB")
 
 
+_ORIENTATION_TRANSPOSE = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+
+
 def _get_exif_orientation(im: Image.Image) -> int:
     try:
         return int(im.getexif().get(274, 1) or 1)
@@ -706,9 +725,22 @@ def _get_exif_orientation(im: Image.Image) -> int:
         return 1
 
 
+def _apply_orientation(im: Image.Image, orient: int) -> Image.Image:
+    """按已知 EXIF Orientation 几何转正，不依赖降采样后是否仍保留 EXIF 元数据。"""
+    method = _ORIENTATION_TRANSPOSE.get(orient)
+    if method is None:
+        return im
+    try:
+        return im.transpose(method)
+    except Exception:
+        return im
+
+
 def _decode_bounded_rgb(im: Image.Image, max_dim: int | None, transpose_exif: bool = False,
                         orient: int | None = None) -> Image.Image:
-    """在安全内存边界内将图像转为 8-bit RGB（按需先做 JPEG draft 与快速整数降采样再合成/转置）。"""
+    """在安全内存边界内将图像转为 8-bit RGB（按需先做 JPEG draft 与快速整数降采样再转正/合成）。"""
+    if transpose_exif and orient is None:
+        orient = _get_exif_orientation(im)
     if max_dim is not None:
         try:
             im.draft("RGB", (max_dim, max_dim))
@@ -723,14 +755,8 @@ def _decode_bounded_rgb(im: Image.Image, max_dim: int | None, transpose_exif: bo
                     im = im.reduce(factor)
                 except Exception:
                     pass
-    if transpose_exif:
-        if orient is None:
-            orient = _get_exif_orientation(im)
-        if orient in (2, 3, 4, 5, 6, 7, 8):
-            try:
-                im = ImageOps.exif_transpose(im)
-            except Exception:
-                pass
+    if transpose_exif and orient and orient != 1:
+        im = _apply_orientation(im, orient)
     img = _pil_to_rgb(im)
     if max_dim is not None and max(img.size) > max_dim:
         img = ImageOps.contain(img, (max_dim, max_dim))
@@ -952,18 +978,16 @@ def _bright_stroke_mask(rgb_arr, thr: int, vmax=None, vmin=None):
 
 
 def _extract_frame_inputs(im: Image.Image, orient: int, max_dim: int, strip_ratio: float):
-    """从当前帧提取缩放整图；若是竖长图（条漫/长截图），额外保留未压扁的首尾拼图。"""
+    """从当前帧提取缩放整图；仅真正的竖长图才先转正切首尾高清拼图，普通大图走低内存降采样。"""
+    raw_w, raw_h = im.size
+    eff_w, eff_h = (raw_h, raw_w) if orient in (5, 6, 7, 8) else (raw_w, raw_h)
     src = im
     transposed = False
-    if orient in (2, 3, 4, 5, 6, 7, 8):
-        try:
-            src = ImageOps.exif_transpose(im)
-            transposed = True
-        except Exception:
-            src = im
-    fw, fh = src.size
     edge_combo = None
-    if fh > fw * 2.5 and fh > max_dim:
+    if eff_h > eff_w * 2.5 and eff_h > max_dim:
+        src = _apply_orientation(im, orient)
+        transposed = True
+        fw, fh = src.size
         edge_h = min(fh // 2, max(fw, int(fh * strip_ratio)), fw * 2)
         if edge_h >= 24:
             part_cap = max(max_dim // 2, 780)
@@ -1061,11 +1085,12 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
             verdict, score = "error", 0
 
     def _analyze_frame(frame_img: Image.Image, frame_edge: Image.Image | None):
-        nonlocal verdict, score, ocr_text
+        nonlocal verdict, score
         frame_reasons: list[dict] = []
+        frame_ocr = ""
         qr_suspect = False
         if is_blank_image(frame_img) and (frame_edge is None or is_blank_image(frame_edge)):
-            return False, []
+            return False, [], ""
 
         small_1100 = None
 
@@ -1096,6 +1121,7 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                     link = _qr_link(decoded)
                     if link:
                         break
+                all_texts = list(dict.fromkeys(t.strip() for t in all_texts if t and t.strip()))
                 if link:
                     frame_reasons.append({"type": "qr", "label": f"二维码含链接 {link[:60]}"})
                     verdict, score = "ad", 80
@@ -1166,7 +1192,7 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                     small = _get_1100()
                     if id(small) not in scanned_ids:
                         texts, _ = _scan_region(small, texts)
-                ocr_text = joined
+                frame_ocr = joined
                 if hits_left:
                     frame_reasons += hits_left
                     score = ocr_score
@@ -1175,13 +1201,15 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                 frame_reasons.append({"type": "error", "label": f"OCR失败 {e}"})
                 verdict, score = "error", 0
 
-        return qr_suspect, frame_reasons
+        return qr_suspect, frame_reasons, frame_ocr
 
     # 3) 二维码 + 4) OCR（需要像素，前面的强命中就不必再跑）
     qr_suspect = False
     if verdict == "clean" and need_pixels and img is not None:
-        qr_suspect, frame_reasons = _analyze_frame(img, edge_combo)
+        qr_suspect, frame_reasons, frame_ocr = _analyze_frame(img, edge_combo)
         reasons.extend(frame_reasons)
+        if frame_ocr:
+            ocr_text = frame_ocr
         # GIF / 动态 WebP：首帧干净或空白时抽检中帧与末帧（最多 2 帧），防止首帧留白藏尾帧广告
         if verdict == "clean" and not qr_suspect and is_anim and n_frames > 1:
             sample_indices = sorted({n_frames // 2, n_frames - 1} - {0})
@@ -1195,7 +1223,9 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                             f_img, f_edge = _extract_frame_inputs(anim_im.copy(), orient, max_dim, strip_ratio)
                         except Exception:
                             continue
-                        qr_suspect, extra_reasons = _analyze_frame(f_img, f_edge)
+                        qr_suspect, extra_reasons, extra_ocr = _analyze_frame(f_img, f_edge)
+                        if extra_ocr and (verdict != "clean" or qr_suspect or not ocr_text):
+                            ocr_text = extra_ocr
                         if verdict != "clean" or qr_suspect:
                             reasons.extend(extra_reasons)
                             break
@@ -1237,6 +1267,7 @@ def _path_is_within(path_str: str, root_str: str) -> bool:
 
 _GATHER_STAT_TLS = threading.local()
 _ORIG_OS_WALK = os.walk
+_WIN_ROOT_SKIP_DIRS = {"$recycle.bin", "system volume information"}
 
 
 def gather_images(roots: list[str], cfg: dict) -> list[Path]:
@@ -1281,21 +1312,31 @@ def gather_images(roots: list[str], cfg: dict) -> list[Path]:
                 raise OSError(f'无法读取扫描目录：{error.filename}：{error}') from error
             for dirpath, dirnames, filenames in os.walk(rootp, onerror=walk_error):
                 dp = Path(dirpath)
-                dirnames[:] = [d for d in dirnames if not d.startswith(QUARANTINE_NAME)
-                               and not is_quarantined(dp / d)]
+                is_drive_root = os.name == 'nt' and bool(dp.anchor) and os.path.normcase(str(dp)) == os.path.normcase(dp.anchor)
+                dirnames[:] = [
+                    d for d in dirnames
+                    if not d.startswith(QUARANTINE_NAME)
+                    and not (is_drive_root and os.path.normcase(d) in _WIN_ROOT_SKIP_DIRS)
+                    and not is_quarantined(dp / d)
+                ]
                 for fn in filenames:
                     dot = fn.rfind(".")
                     if dot >= 0 and fn[dot:].lower() in IMG_EXTS:
-                        files.append(dp / fn)
+                        fp = dp / fn
+                        if not fp.is_dir():
+                            files.append(fp)
             continue
         stack = [rootp]
         while stack:
             dp = stack.pop()
+            is_drive_root = os.name == 'nt' and bool(dp.anchor) and os.path.normcase(str(dp)) == os.path.normcase(dp.anchor)
             try:
                 with os.scandir(dp) as entries:
                     subdirs: list[Path] = []
                     for entry in entries:
                         name = entry.name
+                        if is_drive_root and os.path.normcase(name) in _WIN_ROOT_SKIP_DIRS:
+                            continue
                         try:
                             is_dir = entry.is_dir(follow_symlinks=False)
                         except OSError:
@@ -1308,6 +1349,11 @@ def gather_images(roots: list[str], cfg: dict) -> list[Path]:
                             continue
                         dot = name.rfind(".")
                         if dot >= 0 and name[dot:].lower() in IMG_EXTS:
+                            try:
+                                if not entry.is_file(follow_symlinks=True):
+                                    continue
+                            except OSError:
+                                continue
                             fp = dp / name
                             files.append(fp)
                             try:
@@ -1657,7 +1703,7 @@ def _load_quarantine(root):
     path = _quarantine_control(root, 'manifest.json')
     manifest = _load_manifest(path) if path.exists() else {'items': []}
     manifest['items'] = [_safe_quarantine_item(item, root) for item in manifest['items']]
-    known = {item['dst'] for item in manifest['items']}
+    known = {os.path.normcase(item['dst']) for item in manifest['items']}
     journal = _quarantine_control(root, '.ad-filter-journal.jsonl')
     if journal.exists():
         lines = journal.read_text(encoding='utf-8').splitlines(keepends=True)
@@ -1671,7 +1717,8 @@ def _load_quarantine(root):
             if not isinstance(record, dict) or not isinstance(record.get('size'), int) or record['size'] < 0:
                 raise ValueError('隔离恢复日志格式无效')
             item = _safe_quarantine_item(record.get('item'), root)
-            if item['dst'] in known:
+            dst_key = os.path.normcase(item['dst'])
+            if dst_key in known:
                 continue  # 快照成功、日志清理前中断，幂等重放。
             src, dst = Path(item['src']), Path(item['dst'])
             sizes = {record['size']}
@@ -1679,7 +1726,7 @@ def _load_quarantine(root):
                 sizes.add(record['lstat_size'])
             if dst.exists() and not src.exists() and dst.stat().st_size in sizes:
                 manifest['items'].append(item)
-                known.add(item['dst'])
+                known.add(dst_key)
             elif src.exists() and not dst.exists():
                 continue  # 意图已保存，但移动尚未开始或已回退。
             else:
@@ -1690,14 +1737,14 @@ def _load_quarantine(root):
 
 def _save_quarantine(root, manifest):
     root = Path(root).resolve()
-    unresolved = manifest.pop('_unresolved_journal', None) or []
+    unresolved = list(manifest.get('_unresolved_journal') or [])
     clean_manifest = {k: v for k, v in manifest.items() if k != '_unresolved_journal'}
     clean_manifest['items'] = [_safe_quarantine_item(item, root) for item in clean_manifest['items']]
     clean_manifest['version'] = 2
     _write_json_atomic(root / 'manifest.json', clean_manifest)
     journal_path = root / '.ad-filter-journal.jsonl'
     if unresolved:
-        journal_path.write_text(''.join(unresolved), encoding='utf-8')
+        _write_text_atomic(journal_path, ''.join(unresolved))
     else:
         journal_path.unlink(missing_ok=True)
 
@@ -2046,6 +2093,7 @@ def dhash_bits(path: Path, cache: Cache | None = None) -> int | None:
             if h is not None:
                 return h
         with Image.open(path) as im:
+            orient = _get_exif_orientation(im)
             try:
                 im.draft("L", (9, 8))  # JPEG 快速降采样解码
             except Exception:
@@ -2057,6 +2105,7 @@ def dhash_bits(path: Path, cache: Cache | None = None) -> int | None:
                 except Exception:
                     pass
             img = im.convert("L") if im.mode in ("RGB", "L") else _pil_to_rgb(im).convert("L")
+        img = _apply_orientation(img, orient)
         g = img.resize((9, 8))
         px = g.tobytes()
         bits = 0

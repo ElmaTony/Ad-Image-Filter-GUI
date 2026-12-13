@@ -1027,6 +1027,163 @@ class WorkbenchTests(unittest.TestCase):
         lb.close()
         self.pump(.05)
 
+    def test_command_palette_closes_on_child_click_and_reopens_cleanly(self):
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+        self.app.open_palette()
+        pal = self.app._palette
+        self.pump(.05)
+        self.assertTrue(pal.isVisible())
+        vp = self.app.grid.viewport()
+        pt = QPointF(12, 12)
+        ev = QMouseEvent(QEvent.MouseButtonPress, pt, vp.mapToGlobal(pt.toPoint()), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        self.qt.sendEvent(vp, ev)
+        self.pump(.05)
+        self.assertFalse(pal.isVisible())
+        self.app.btn_palette.click()
+        self.pump(.05)
+        self.assertTrue(self.app._palette.isVisible())
+        self.app.btn_palette.click()
+        self.assertFalse(self.app._palette.isVisible())
+
+    def test_grid_shortcuts_a_k_and_ctrl_z_respects_text_inputs(self):
+        from PySide6.QtTest import QTest
+        self.app.grid.setFocus()
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        QTest.keyClick(self.app.grid, Qt.Key_A)
+        self.pump(.05)
+        self.assertIn(self.rows[0]['path'], self.app.checked)
+        self.assertEqual(self.app.grid.currentIndex().row(), 1)
+        row1_path = self.rows[1]['path']
+        QTest.keyClick(self.app.grid, Qt.Key_K)
+        self.pump(.05)
+        self.assertTrue(all(it['path'] != row1_path for it in self.app.items))
+
+        # Ctrl+Z 在输入框聚焦时不触发隔离撤销，在网格聚焦时触发撤销
+        self.app._undo_batch = (str(self.root / 'quarantine'), [self.rows[0]['path']])
+        self.app._sync_actions()
+        with patch.object(self.app, 'undo_disposal') as undo_mock:
+            self.app.f_search.setFocus()
+            self.app._shortcut_undo()
+            undo_mock.assert_not_called()
+            self.app.grid.setFocus()
+            self.app._shortcut_undo()
+            undo_mock.assert_called_once()
+
+    def test_failure_status_role_logging_and_restore_preserves_ok_role(self):
+        self.app.scan_q.put(('disposed', ('quarantine', 0, ['权限不足_A', '文件被占用_B'], [], str(self.app._quarantine_root()), [])))
+        self.app._poll_queue()
+        self.assertEqual(self.app._status_role, 'danger')
+        self.assertIn('权限不足_A', self.app.log.toPlainText())
+
+        self.app.scan_q.put(('disposed', ('quarantine', 1, ['部分失败_C'], [self.rows[0]['path']], str(self.app._quarantine_root()), [])))
+        self.app._poll_queue()
+        self.assertEqual(self.app._status_role, 'warn')
+        self.assertIn('部分失败_C', self.app.log.toPlainText())
+
+        self.app.scan_q.put(('restored', (1, [], None, None, [self.rows[0]['path']])))
+        self.app._poll_queue()
+        self.assertEqual(self.app._status_role, 'ok')
+        self.assertIn('恢复完成', self.app.status.text())
+
+    def test_context_menu_open_big_selects_clicked_row_and_overlays_sync(self):
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        vr2 = self.app.grid.visualRect(self.app.model.index(2, 0))
+        from PySide6.QtWidgets import QMenu
+        captured_menus = []
+
+        class FakeMenu(QMenu):
+            def exec(self, *a, **k):
+                captured_menus.append(self)
+                return None
+
+        with patch('ad_filter_gui.QMenu', FakeMenu):
+            self.app._on_context_menu(vr2.center())
+        self.assertTrue(captured_menus)
+        act_big = next(a for a in captured_menus[0].actions() if a.text() == '打开大图')
+        act_big.trigger()
+        self.pump(.1)
+        self.assertIsNotNone(self.app._big_win)
+        self.assertEqual(self.app._big_win.path, self.app.model.items[2]['path'])
+        self.app._big_win.close()
+        self.pump(.05)
+
+        # 触发 viewport resize，验证遮罩和空状态几何同步
+        self.app.splitter.setSizes([720, 420])
+        self.pump(.1)
+        vp = self.app.grid.viewport()
+        self.assertEqual(self.app._fade_bottom.width(), vp.width())
+        self.assertEqual(self.app._fade_bottom.y(), max(0, vp.height() - 28))
+        self.assertEqual(self.app._empty.geometry(), self.app.grid.geometry())
+
+    def test_lightbox_rapid_nav_error_message_and_keyboard_zoom(self):
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.open_big()
+        lb = self.app._big_win
+        self.assertTrue(self.pump(until=lambda: lb._pix is not None, timeout=5))
+        lb._nav(1)
+        lb._nav(-1)
+        self.assertEqual(lb._enter_anim.duration(), 80)
+        self.assertTrue(self.pump(until=lambda: lb._pix is not None, timeout=5))
+        s0 = lb.scale
+        lb.keyPressEvent(type('K', (), {'key': lambda s: Qt.Key_Plus})())
+        self.assertGreater(lb.scale, s0)
+        lb.keyPressEvent(type('K', (), {'key': lambda s: Qt.Key_Minus})())
+        self.assertAlmostEqual(lb.scale, s0, places=2)
+        lb.keyPressEvent(type('K', (), {'key': lambda s: Qt.Key_Plus})())
+        lb.keyPressEvent(type('K', (), {'key': lambda s: Qt.Key_0})())
+        self.assertEqual(lb.scale, 1.0)
+        lb.close()
+        self.pump(.05)
+
+        bad_lb = gui.Lightbox(self.app, str(self.root / 'no_such_image.png'), self.app)
+        self.assertTrue(self.pump(until=lambda: bad_lb._load_error is not None, timeout=5))
+        bad_lb.grab()  # 触发带错误文本的 paintEvent 不报错
+        bad_lb.close()
+        self.pump(.05)
+
+    def test_rule_validation_navigates_to_error_config_all_off_and_history_clear(self):
+        from PySide6.QtWidgets import QTableWidgetItem
+        dlg_r = self.app.build_rule_editor()
+        dlg_r.show_errors = False
+        try:
+            tbl = dlg_r._pages['ocr_keywords']['table']
+            tbl.setItem(0, 0, QTableWidgetItem('([broken_regex'))
+            self.assertFalse(dlg_r.do_save())
+            self.assertIs(dlg_r.stack.currentWidget(), dlg_r._pages['ocr_keywords']['page'])
+        finally:
+            dlg_r.close()
+            dlg_r.deleteLater()
+
+        dlg_c = self.app.build_config()
+        try:
+            for cb in (dlg_c.cb_fn, dlg_c.cb_shape, dlg_c.cb_qr, dlg_c.cb_ocr):
+                cb.setChecked(False)
+            self.assertFalse(dlg_c.validate())
+        finally:
+            dlg_c.close()
+            dlg_c.deleteLater()
+
+        af.append_history({'time': '2026-12-13 12:00:00', 'roots': ['测试相册'], 'total': 5, 'hits': 1, 'ad': 1, 'suspect': 0, 'error': 0, 'duration': 0.2})
+        dlg_h = gui.HistoryDialog(self.app)
+        try:
+            dlg_h.search.setText('不存在的关键词')
+            self.assertIn('匹配 0 / 共', dlg_h._summary_lbl.text())
+            dlg_h._clear_history()
+            self.assertEqual(af.load_history(), [])
+            self.assertEqual(dlg_h.table.rowCount(), 0)
+            self.assertFalse(dlg_h.btn_clear_history.isEnabled())
+        finally:
+            dlg_h.close()
+            dlg_h.deleteLater()
+
+        # 隔离成功且非测试覆盖目录时自动记入 quarantine_locations
+        self.app._quarantine_override = None
+        custom_q = str(self.root / 'AutoRememberQ')
+        self.app.scan_q.put(('disposed', ('quarantine', 1, [], [self.rows[0]['path']], custom_q, [])))
+        self.app._poll_queue()
+        self.assertIn(custom_q, self.app.cfg['quarantine_locations'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

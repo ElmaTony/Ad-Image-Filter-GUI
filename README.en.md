@@ -31,7 +31,7 @@ Image archives and download batches often contain unwanted QR-code promos, socia
 
 ## Key Highlights
 
-- **100% Offline Multi-Channel Detection**: Combines QR decoding, Windows native WinRT OCR, tall-image edge strip sampling, animated GIF/WebP frame sampling, dimension/aspect-ratio heuristics, and optional dHash similarity clustering—no cloud APIs or GPU required.
+- **100% Offline Multi-Channel Detection**: Combines QR decoding, local RapidOCR (ONNX Runtime) text recognition (with bright-stroke enhancement for semi-transparent watermarks), tall-image edge strip sampling, animated GIF/WebP frame sampling, dimension/aspect-ratio heuristics, and optional dHash similarity clustering—no cloud APIs or GPU required.
 - **Explainable Evidence & Review-First Workflow**: Inspect exact triggered rules, composite score, decoded QR/URL details, and OCR excerpts right in the detail pane, or filter by verdict (`Ad` / `Suspect` / `Error`) and specific reason.
 - **Safe & Reversible Actions**: Defaults to **Quarantine** instead of permanent deletion—cross-drive moves target `_广告隔离` on the drive root with a JSON manifest, write-ahead journal (`ad_filter_log.jsonl`), directory locking, one-click undo, and a dedicated Quarantine manager for selective restore.
 - **High-Throughput Scanning & Smart Caching**: Uses `os.scandir` directory traversal, bounded low-memory RGB decoding with EXIF orientation alignment, and a SQLite cache keyed by `(path, cfg_hash)` that automatically invalidates on rule changes and prunes stale entries.
@@ -47,7 +47,7 @@ flowchart LR
     B -- Hit --> H["Return Cached Verdict"]
     B -- Miss --> C["EXIF Align & Bounded RGB Decode"]
     C --> D1["QR Channel (OpenCV / pyzbar / sliding ROI)"]
-    C --> D2["OCR Channel (WinRT line-isolated scoring)"]
+    C --> D2["OCR Channel (RapidOCR line-isolated scoring)"]
     C --> D3["Size/Ratio & Tall-Edge / Multi-Frame Sampling"]
     C --> D4["dHash Similarity Clustering (optional)"]
     D1 --> E["Whitelist Filter & Score Aggregation"]
@@ -61,7 +61,7 @@ flowchart LR
 | Channel | What It Catches | Key Behavior |
 | --- | --- | --- |
 | **QR Recognition** | Promotional QR codes, referral links, and mini-program codes | Combines OpenCV, pyzbar, and multi-scale sliding-window ROIs; extracts both URL/naked-domain links and text QR details |
-| **Local OCR** | Chinese, English, and Japanese promo text and call-to-action banners | Powered by Windows WinRT OCR; evaluates keywords and regex weights per line to prevent cross-line false positives; samples head/tail edge strips on tall vertical images |
+| **Local OCR** | Chinese, English, and Japanese promo text and call-to-action banners | Powered by offline RapidOCR (ONNX Runtime); evaluates keywords and regex weights per line to prevent cross-line false positives; bright-stroke pass catches semi-transparent watermarks and samples head/tail edge strips on tall vertical images |
 | **Animated & Size Rules** | Hidden promo frames in GIF/WebP files and extreme banner/icon sizes | Samples multiple frames across animated images; scores tiny icons, extreme banner aspect ratios, and stitched long posters |
 | **dHash Clustering (Optional)** | Duplicate promotional flyers distributed across multiple folders | Computes perceptual dHash distances and groups related candidates (`⟲N`) for rapid batch review |
 | **Whitelist Protection** | Legitimate photos or assets matching known safe naming patterns | Suppresses promo scoring when filename or path matches user-defined whitelist keywords/regexes |
@@ -83,7 +83,7 @@ cd Ad-Image-Filter-GUI
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python ad_filter_gui.py
+python ad_filter.py  # or python ad_filter_gui.py
 ```
 
 ### Four-Step Cleanup Workflow
@@ -111,20 +111,23 @@ python ad_filter_gui.py
 | `Space` | Workbench / Lightbox | Check or uncheck the focused image for batch action |
 | `Arrow Keys` | Main Workbench | Navigate cards in the review grid and update the detail inspector |
 | `Enter` / `Double Click` | Main Workbench | Open the focused image in the Lightbox full-screen viewer |
-| `A` / `D` | Workbench / Lightbox | Mark current image as **Ad** or **Keep This Time** |
+| `A` / `K` | Workbench / Lightbox | Mark current image as **Ad** or **Keep This Time** |
+| `Delete` | Main Workbench | Execute the selected disposal action on checked items |
+| `Ctrl+A` | Main Workbench | Select or deselect all items in the current filtered view |
 | `Ctrl+Z` | Main Workbench | Undo the latest **Quarantine** batch operation |
 | `←` / `→` / `Esc` | Lightbox | Step to previous/next image or close the Lightbox |
+| `+` / `-` / `0` / `F` | Lightbox | Zoom in/out, reset zoom to 100% fit, or toggle clean view |
 | `Mouse Wheel` / `Drag` | Lightbox | Zoom and pan freely to inspect small QR codes and edge text |
 
 ## Privacy and Portable Data
 
-- **Zero Image Uploads**: Decoding, QR extraction, WinRT OCR, and dHash clustering run 100% locally. No images or folder names ever leave your machine.
+- **Zero Image Uploads**: Decoding, QR extraction, RapidOCR recognition, and dHash clustering run 100% locally. No images or folder names ever leave your machine.
 - **Portable Local State**: User state is stored alongside the working/executable directory in 4 local files (excluded from Git version control):
   - `ad_filter_config.json` — Theme, palette, density, scan concurrency, and custom rules
   - `ad_filter_cache.db` — SQLite cache keyed by `(path, cfg_hash)` with automatic stale-entry pruning
   - `ad_filter_history.json` — Past scan summaries and folder metrics
-  - `ad_filter_log.jsonl` — Write-ahead action journal in JSON Lines format
-- **Traceable Quarantine**: Choosing **Quarantine** moves files into `_广告隔离` at the root of the target drive alongside manifest metadata under a lock file and write-ahead log so interrupted batches remain recoverable.
+  - `ad_filter_log.jsonl` — Operation log for quarantine, restore, recycle, and delete actions (JSON Lines)
+- **Traceable Quarantine**: Choosing **Quarantine** moves files into `_广告隔离` at the root of the target drive alongside `manifest.json` under a lock file and write-ahead recovery journal (`.ad-filter-journal.jsonl`) so interrupted batches remain recoverable.
 
 ## Development and Build
 
@@ -176,7 +179,7 @@ ad-filter-gui/
 ├── scripts/               # Versioning, PyInstaller packaging, and GitHub release scripts
 ├── tests/                 # Unit tests, accuracy/speed benchmarks, E2E tests, and UI pixel audit
 ├── docs/                  # Screenshots, workbench spec, and review/benchmark reports
-├── VERSION                # Current SemVer version string (e.g., 1.6.0)
+├── VERSION                # Current SemVer version string (e.g., 1.7.0)
 ├── FEATURE_INVENTORY.md   # Detailed feature inventory and module map
 ├── RELEASE_NOTES.md       # User-facing release notes
 └── AGENTS.md              # Repository packaging, test-isolation, and delivery rules

@@ -3,7 +3,7 @@
 from PySide6.QtCore import Qt, QEvent, QPropertyAnimation, QTimer
 from PySide6.QtGui import QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QVBoxLayout, QWidget,
 )
 
@@ -186,21 +186,42 @@ class CDSCommandPalette(QWidget):
         self._escape.setContext(Qt.WidgetWithChildrenShortcut)
         self._escape.activated.connect(self.close)
         self._host = parent
-        if parent is not None:
-            parent.installEventFilter(self)
+        self._app_filter_installed = False
+        qapp = QApplication.instance()
+        if qapp is not None:
+            qapp.installEventFilter(self)
+            self._app_filter_installed = True
+        self.destroyed.connect(self._remove_app_filter)
         self._filter("")
         self.refresh_theme(self.dark)
         self.reposition(parent)
         self.edit.setFocus()
 
+    def _remove_app_filter(self, *_args):
+        if getattr(self, "_app_filter_installed", False):
+            qapp = QApplication.instance()
+            if qapp is not None:
+                try:
+                    qapp.removeEventFilter(self)
+                except RuntimeError:
+                    pass
+            self._app_filter_installed = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self, "_app_filter_installed", False):
+            qapp = QApplication.instance()
+            if qapp is not None:
+                qapp.installEventFilter(self)
+                self._app_filter_installed = True
+
+    def hideEvent(self, event):
+        self._remove_app_filter()
+        super().hideEvent(event)
+
     def closeEvent(self, event):
-        host = getattr(self, "_host", None)
-        if host is not None:
-            try:
-                host.removeEventFilter(self)
-            except RuntimeError:
-                pass
-            self._host = None
+        self._remove_app_filter()
+        self._host = None
         super().closeEvent(event)
 
     def reposition(self, parent):
@@ -276,9 +297,16 @@ class CDSCommandPalette(QWidget):
             super().keyPressEvent(e)
 
     def eventFilter(self, watched, event):
-        if watched is getattr(self, "_host", None) and event.type() == QEvent.MouseButtonPress:
-            if self.isVisible() and not self.geometry().contains(event.position().toPoint()):
-                self.close()
+        if watched is not self.edit and event.type() == QEvent.MouseButtonPress and self.isVisible():
+            if isinstance(watched, QWidget):
+                if watched is self or self.isAncestorOf(watched):
+                    return False
+                host = getattr(self, "_host", None)
+                btn_palette = getattr(host, "btn_palette", None) if host is not None else None
+                if btn_palette is not None and (watched is btn_palette or btn_palette.isAncestorOf(watched)):
+                    return False
+                if watched.window() is self.window():
+                    self.close()
             return False
         if watched is self.edit and event.type() == QEvent.KeyPress:
             if event.key() == Qt.Key_Escape:

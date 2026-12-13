@@ -1,11 +1,15 @@
-- 新增竖长图（条漫/长截图）首尾高清切片识别、GIF/WebP 动图多帧抽检、EXIF 自动转正与二维码裸域名/明文摘要识别，降低大尺寸图并发扫描内存占用。
-- 优化 OCR 文本行间拼接与英文句点分词，大幅减少英文句子和跨行文本误报；切换扫描选项或规则后保留历史配置缓存，支持多模式瞬时切换且自动控制缓存体积。
-- 修复点击「清除」后选中高亮残留、状态灯在相似分组完成后误闪烁、隔离批处理单文件冲突阻塞整批记录、处置方式重启丢失、设置跨机导入盘符拒收、大图查看器无法缩小与重复取消标记等问题。
-- 改进工作台交互细节：支持同名扫描目录自动消歧、准确的原因筛选、命令面板按状态置灰与点击外部关闭、弹窗可拖拽调整尺寸及操作日志完整记录。
+- 修复隔离区存在未决冲突时继续操作可能丢失恢复记录的问题，修复扫描磁盘根目录系统保护文件夹出错及无效图片链接进入待审列表的问题。
+- 修复带拍摄方向（EXIF）信息的图片在大图预览和相似图聚类中方向不一致的问题，并降低高分辨率普通照片的内存占用。
+- 修复含普通 `HTTP` 文本的二维码被误判为引流链接，以及动图抽帧时后续空白帧覆盖首帧 OCR 识别文本的问题。
+- 修复命令面板点击窗口其他区域无法关闭、主题切换渐变未显示、批量处置全部失败时状态指示仍显示绿色，以及拖动分割线或展开日志后列表边缘遮罩错位的问题。
+- 修复列表右键「打开大图」与当前焦点不一致、仅看已选模式下在大图取消标记未即时同步、连续翻页动画闪烁及图片加载失败未显示原因的问题。
+- 新增主工作台 `A` / `K` / `Ctrl+Z` 快捷操作、大图 `+` / `-` / `0` 键盘缩放与复位、扫描历史筛选统计与「清空历史」、常用隔离目录自动记忆以及规则校验错误自动定位。
 
 ---
 
-- Added high-resolution head/tail strip detection for tall vertical images (long comics/screenshots), multi-frame sampling for animated GIF/WebP files, EXIF orientation alignment, naked-domain QR recognition with text summary in the detail pane, and lower memory usage when decoding large images.
-- Refined OCR line joining and English punctuation normalization to prevent cross-line and sentence false positives; preserved multi-configuration scan cache across mode switches with automatic cache size pruning.
-- Fixed selection highlight lingering after **Clear**, status indicator staying active after similarity clustering, single-file conflicts blocking entire quarantine batches, disposal mode resetting on restart, cross-machine config import failing on missing drives, and Lightbox zoom-out / toggle-ad behavior.
-- Improved workbench polish: automatic disambiguation for duplicate folder names, exact hit-reason filtering, context-aware Command Palette states and click-outside dismissal, resizable dialogs, and complete action logging.
+- Fixed an issue where unresolved quarantine recovery records could be lost during subsequent operations, and prevented errors when scanning drive roots containing protected system folders or directory symlinks.
+- Fixed EXIF orientation consistency in perceptual similarity clustering and reduced memory usage when decoding high-resolution non-strip photos.
+- Fixed plain-text QR codes containing `HTTP` text being misclassified as promotional links, and prevented blank sampled frames in animated images from overwriting previously extracted OCR text.
+- Fixed the Command Palette failing to close on outside clicks inside sub-widgets, the theme cross-fade overlay not appearing, misleading success status color when all batch items fail, and viewport gradient/empty-state overlays lagging behind splitter or log resizes.
+- Fixed right-click **Open Lightbox** opening the wrong item, **View Selected** failing to sync when unmarking inside the Lightbox, rapid navigation animation flicker, and missing error details on failed image loads.
+- Added `A` / `K` / `Ctrl+Z` shortcuts on the workbench grid, `+` / `-` / `0` keyboard zoom controls in Lightbox, dynamic filtered counts and **Clear History** in Scan History, automatic remembering of used quarantine folders, and auto-navigation to invalid rule rows on save.

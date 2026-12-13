@@ -566,6 +566,123 @@ class ScanEngineTests(unittest.TestCase):
         self.assertEqual(af.restore_quarantine(qdir, lambda _: None), (1, []))
         self.assertTrue(ok_file.exists())
 
+    def test_unresolved_journal_survives_subsequent_quarantine_and_restore(self):
+        src = self.root / 'src_journal'
+        src.mkdir()
+        qdir = self.root / 'q_journal'
+        qdir.mkdir()
+        conflict_src = src / 'conflict.jpg'
+        conflict_src.write_bytes(b'src_payload')
+        conflict_dst = qdir / 'src_journal' / 'conflict.jpg'
+        conflict_dst.parent.mkdir(parents=True)
+        conflict_dst.write_bytes(b'half')
+        af._journal_quarantine_move(
+            qdir,
+            {'src': str(conflict_src.resolve()), 'dst': str(conflict_dst.resolve()),
+             'dst_rel': 'src_journal/conflict.jpg'},
+            len(b'src_payload'),
+        )
+        new_src = src / 'ok2.jpg'
+        new_src.write_bytes(b'ok2_payload')
+        ok_dsts = []
+        moved, errors, _ = af.apply_quarantine(
+            [{'path': str(new_src)}], [str(src)], qdir, lambda _: None, dst_out=ok_dsts
+        )
+        self.assertEqual((moved, errors), (1, []))
+        journal = qdir / '.ad-filter-journal.jsonl'
+        self.assertTrue(journal.exists(), '未决冲突日志不得被后续隔离清零')
+        self.assertIn('conflict.jpg', journal.read_text(encoding='utf-8'))
+
+        restored, r_errs = af.restore_quarantine_items(qdir, ok_dsts, lambda _: None)
+        self.assertEqual((restored, r_errs), (1, []))
+        self.assertTrue(journal.exists(), '未决冲突日志不得在后续还原时丢失')
+        self.assertIn('conflict.jpg', journal.read_text(encoding='utf-8'))
+
+    def test_exif_rotated_image_matches_flat_copy_in_dhash_and_clusters(self):
+        im = Image.new('RGB', (2000, 1000), (20, 40, 60))
+        d = ImageDraw.Draw(im)
+        d.rectangle((0, 0, 900, 1000), fill=(230, 80, 40))
+        d.rectangle((1100, 100, 1900, 900), fill=(40, 200, 120))
+        p_exif = self.root / 'exif_rot.jpg'
+        p_flat = self.root / 'flat_rot.jpg'
+        exif = im.getexif()
+        exif[274] = 6
+        im.save(p_exif, exif=exif, quality=92)
+        im.transpose(Image.Transpose.ROTATE_270).save(p_flat, quality=92)
+
+        h1 = af.dhash_bits(p_exif)
+        h2 = af.dhash_bits(p_flat)
+        self.assertIsNotNone(h1)
+        self.assertIsNotNone(h2)
+        self.assertLessEqual((h1 ^ h2).bit_count(), 2)
+        groups = af.cluster_similar([str(p_exif), str(p_flat)], threshold=6)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(set(groups[0]), {str(p_exif), str(p_flat)})
+
+    def test_plain_http_text_qr_and_animated_blank_tail_frame_ocr(self):
+        import qrcode
+        self.assertIsNone(af._qr_link(['HTTP Error 404']))
+        qr = qrcode.QRCode(border=2, box_size=8)
+        qr.add_data('HTTP Error 404')
+        qr.make(fit=True)
+        p_qr = self.root / 'http_err_qr.png'
+        qr.make_image(fill_color='black', back_color='white').convert('RGB').resize((320, 320)).save(p_qr)
+        res = af.analyze_file(p_qr, self.cfg, self.cache, dict(filename=False, shape=False, qr=True, ocr=False))
+        self.assertEqual(res['verdict'], 'suspect')
+
+        # 动图首帧提取了普通文字，第二帧为空白时不应把首帧 ocr_text 覆盖清空
+        f0 = Image.new('RGB', (400, 400), (245, 245, 245))
+        ImageDraw.Draw(f0).text((40, 40), '普通风景照', fill=(20, 20, 20))
+        f1 = Image.new('RGB', (400, 400), (255, 255, 255))
+        gif_p = self.root / 'anim_ocr.gif'
+        f0.save(gif_p, save_all=True, append_images=[f1], duration=100, loop=0)
+        with patch.object(af, '_ocr_ndarray', return_value=['普通风景照']):
+            res_gif = af.analyze_file(gif_p, self.cfg, self.cache, dict(filename=False, shape=False, qr=False, ocr=True))
+        self.assertEqual(res_gif['verdict'], 'clean')
+        self.assertIn('普通风景照', res_gif['ocr_text'])
+
+    def test_gather_images_skips_win_root_protected_dirs_and_non_file_entries(self):
+        class FakeEntry:
+            def __init__(self, name, *, is_dir=False, is_file=True, is_symlink=False, size=10, mtime=1.0):
+                self.name = name
+                self._is_dir = is_dir
+                self._is_file = is_file
+                self._is_symlink = is_symlink
+                self._size = size
+                self._mtime = mtime
+
+            def is_dir(self, follow_symlinks=False):
+                return self._is_dir
+
+            def is_file(self, follow_symlinks=True):
+                return self._is_file
+
+            def is_symlink(self):
+                return self._is_symlink
+
+            def stat(self, follow_symlinks=False):
+                return type('Stat', (), {'st_size': self._size, 'st_mtime': self._mtime})()
+
+        class FakeScandir:
+            def __init__(self, entries):
+                self._entries = entries
+            def __enter__(self):
+                return iter(self._entries)
+            def __exit__(self, *a):
+                return False
+
+        drive_root = 'Z:\\' if af.os.name == 'nt' else '/'
+        entries = [
+            FakeEntry('$RECYCLE.BIN', is_dir=True),
+            FakeEntry('System Volume Information', is_dir=True),
+            FakeEntry('dir_link.jpg', is_dir=False, is_file=False, is_symlink=True),
+            FakeEntry('valid.jpg', is_dir=False, is_file=True),
+        ]
+        with patch.object(Path, 'is_dir', return_value=True), \
+                patch.object(af.os, 'scandir', return_value=FakeScandir(entries)):
+            files = af.gather_images([drive_root], self.cfg)
+        self.assertEqual([f.name for f in files], ['valid.jpg'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
