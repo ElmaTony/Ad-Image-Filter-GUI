@@ -42,6 +42,7 @@ VSVersionInfo(
     StringStruct('FileDescription', '广告图过滤'),
     StringStruct('FileVersion', '$version'),
     StringStruct('InternalName', '广告图过滤'),
+    StringStruct('LegalCopyright', 'Licensed under CC BY-NC 4.0'),
     StringStruct('OriginalFilename', '广告图过滤.exe'),
     StringStruct('ProductName', '广告图过滤'),
     StringStruct('ProductVersion', '$version')

@@ -9,7 +9,7 @@
 [![Release](https://img.shields.io/github/v/release/ElmaTony/Ad-Image-Filter-GUI?color=D97757&label=Release)](https://github.com/ElmaTony/Ad-Image-Filter-GUI/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D4)](https://github.com/ElmaTony/Ad-Image-Filter-GUI/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)](requirements.txt)
-[![License](https://img.shields.io/badge/License-MIT-4B8B3B)](https://github.com/ElmaTony/Ad-Image-Filter-GUI)
+[![License](https://img.shields.io/badge/License-CC%20BY--NC%204.0-4B8B3B)](LICENSE)
 
 **简体中文** · [English](README.en.md)
 
@@ -33,7 +33,7 @@
 
 - **全离线多通道判定**：融合二维码解码、本地 RapidOCR（ONNX Runtime）离线文字识别（含提亮笔画增强半透明水印）、长图头尾边缘条带采样、动图抽帧、尺寸比例检测与相似图 dHash 聚类，无需任何云端 API 或 GPU。
 - **证据可解释、先审后处**：在工作台右侧实时查看命中原因、规则总分、二维码/链接详情与 OCR 原文摘录，支持按结论（广告 / 疑似 / 异常）与具体原因快速过滤。
-- **安全可逆的处置链路**：默认采用「隔离」而非直接删除，跨盘安全迁移至目标盘根目录 `_广告隔离`，写入清单与前置操作日志，并支持一键撤销最近一次隔离或打开隔离区批量恢复。
+- **安全可逆的处置链路**：默认采用「隔离」而非直接删除，跨盘安全迁移至目标盘根目录 `_广告隔离`，写入清单与前置操作日志，并支持一键撤销最近一次隔离，或在隔离区管理中按关键词搜索并批量恢复。
 - **面向大相册的性能与内存优化**：采用 `os.scandir` 快速枚举文件、大图低内存受限解码与 EXIF 方向对齐；SQLite 缓存按 `(文件路径, 配置哈希)` 隔离，调整规则后自动重算并清理过期记录。
 - **现代 Fluent 双栏工作台**：基于 PySide6 与 QFluentWidgets 构建，支持深浅主题切换、4 套设计色板（`atelier`、`slate`、`sage`、`obsidian`）、3 档卡片密度、命令面板（`Ctrl+K`）以及 Lightbox 全屏大图审阅。
 
@@ -91,7 +91,7 @@ python ad_filter.py  # 或 python ad_filter_gui.py
 | 步骤 | 在工作台中的操作 | 说明 |
 | --- | --- | --- |
 | **1. 添加目录** | 点击左上角「添加文件夹」或直接拖拽文件夹到窗口 | 支持多目录同时纳入审查；顶部文件夹标签栏支持单项移除或折叠收纳 |
-| **2. 开始扫描** | 点击「开始扫描」 | 实时展示扫描进度与阶段状态；已有缓存的文件在配置未变更时直接秒出结果 |
+| **2. 开始扫描** | 点击「开始扫描」 | 实时展示扫描进度与阶段状态，大目录收集阶段也可即时暂停或取消；已有缓存的文件在配置未变更时直接秒出结果 |
 | **3. 复核证据** | 切换「全部待审 / 广告 / 疑似 / 异常」与原因下拉框 | 右侧栏展示预览图、规则得分、具体命中项与 OCR 文本；可双击或点击「大图」进入 Lightbox 核验 |
 | **4. 安全处置** | 确认勾选列表后选择「隔离 / 回收站 / 删除」并执行 | 推荐优先使用「隔离」；如发现误判，可在底部栏点击「撤销处置」或前往「隔离区」恢复 |
 
@@ -189,6 +189,6 @@ ad-filter-gui/
 
 <div align="center">
 
-基于 **MIT License** 开源发布 · 欢迎通过 [Issues](https://github.com/ElmaTony/Ad-Image-Filter-GUI/issues) 反馈误判样本或优化建议
+基于 **[CC BY-NC 4.0](LICENSE)** 开源发布（署名-非商业性使用） · 欢迎通过 [Issues](https://github.com/ElmaTony/Ad-Image-Filter-GUI/issues) 反馈误判样本或优化建议
 
 </div>

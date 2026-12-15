@@ -683,6 +683,107 @@ class ScanEngineTests(unittest.TestCase):
             files = af.gather_images([drive_root], self.cfg)
         self.assertEqual([f.name for f in files], ['valid.jpg'])
 
+    def test_normalize_config_rejects_empty_pattern_and_trims_quarantine(self):
+        for bad_pat in ('', '   '):
+            with self.assertRaises(ValueError):
+                af.normalize_config({'filename_rules': [{'pattern': bad_pat, 'label': 'empty'}]})
+        qpath = str(self.root / 'trimmed_q')
+        cfg = af.normalize_config({'quarantine_dir': '   ', 'quarantine_locations': [f'  {qpath}  ']})
+        self.assertEqual(cfg['quarantine_dir'], '')
+        self.assertEqual(cfg['quarantine_locations'], [qpath])
+
+    def test_gather_images_and_scan_worker_cancel_during_enumeration(self):
+        sub = self.root / 'enum_cancel'
+        sub.mkdir()
+        for i in range(5):
+            Image.new('RGB', (100, 100), 'white').save(sub / f'img_{i}.png')
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        self.assertEqual(af.gather_images([str(sub)], self.cfg, cancel=cancel_ev), [])
+        out = queue.Queue()
+        af.scan_worker([str(sub)], self.cfg, self.enable, self.cache, out, cancel_ev)
+        self.assertEqual(list(out.queue)[-1][0], 'cancelled')
+
+    def test_detect_qr_unicode_decode_error_falls_back_to_detect_multi(self):
+        import cv2
+        import qrcode
+        qr = qrcode.QRCode(version=4, border=4, error_correction=qrcode.constants.ERROR_CORRECT_H)
+        qr.add_data('https://t.me/fallback_test')
+        qr.make(fit=False)
+        image = qr.make_image(fill_color='black', back_color='white').convert('RGB').resize((320, 320))
+        real_det = cv2.QRCodeDetector()
+
+        class FakeDetector:
+            def detectAndDecodeMulti(self, gray):
+                raise UnicodeDecodeError('utf-8', b'\xb0\xa1', 0, 1, 'invalid start byte')
+
+            def detectMulti(self, gray):
+                return real_det.detectMulti(gray)
+
+        with patch.object(af._QR_LOCAL, 'detector', FakeDetector(), create=True):
+            texts, verified = af.detect_qr(image)
+        self.assertEqual(texts, [])
+        self.assertTrue(verified)
+
+    def test_multi_channel_combined_score_for_shape_or_qr_plus_weak_ocr(self):
+        banner = self.root / 'wide_weak.png'
+        im = Image.new('RGB', (1600, 80), (245, 245, 245))
+        ImageDraw.Draw(im).text((20, 20), 'channel sample', fill=(30, 30, 30))
+        im.save(banner)
+        with patch.object(af, '_ocr_ndarray', return_value=['频道']):
+            res = af.analyze_file(banner, self.cfg, self.cache, dict(filename=False, shape=True, qr=False, ocr=True))
+        self.assertEqual(res['verdict'], 'suspect')
+        self.assertEqual(res['score'], 31.0)
+
+        qr_img = self.root / 'qr_weak.png'
+        im2 = Image.new('RGB', (400, 400), (245, 245, 245))
+        ImageDraw.Draw(im2).rectangle((40, 40, 200, 200), fill=(20, 20, 20))
+        im2.save(qr_img)
+        with patch.object(af, 'decode_qr_texts', return_value=['GroupID-123']), \
+                patch.object(af, '_ocr_ndarray', return_value=['频道']):
+            res2 = af.analyze_file(qr_img, self.cfg, self.cache, dict(filename=False, shape=False, qr=True, ocr=True))
+        self.assertEqual(res2['verdict'], 'suspect')
+        self.assertEqual(res2['score'], 31.0)
+
+    def test_restore_and_delete_quarantine_do_not_create_missing_dir(self):
+        missing_q = self.root / 'never_created_q'
+        self.assertEqual(af.restore_quarantine(missing_q, lambda _: None), (0, []))
+        self.assertEqual(af.restore_quarantine_items(missing_q, [str(missing_q / 'a.jpg')], lambda _: None), (0, []))
+        self.assertEqual(af.delete_quarantine_items(missing_q, [str(missing_q / 'a.jpg')], lambda _: None), (0, []))
+        self.assertFalse(missing_q.exists())
+
+    def test_safe_move_preserves_source_on_content_mismatch_and_samefile(self):
+        src = self.root / 'src.bin'
+        dst = self.root / 'dst.bin'
+        src.write_bytes(b'AAAA')
+        dst.write_bytes(b'BBBB')  # 同长度但内容不同
+        real_move = af.shutil.move
+        calls = []
+
+        def flaky_move(s, d):
+            calls.append(1)
+            if len(calls) == 1:
+                raise PermissionError('readonly')
+            return real_move(s, d)
+
+        with patch.object(af.shutil, 'move', side_effect=flaky_move):
+            af._safe_move(src, dst)
+        self.assertFalse(src.exists())
+        self.assertEqual(dst.read_bytes(), b'AAAA')
+
+        # 同文件不应被误删
+        with patch.object(af.shutil, 'move', side_effect=PermissionError('same')):
+            af._safe_move(dst, dst)
+        self.assertTrue(dst.exists())
+        self.assertEqual(dst.read_bytes(), b'AAAA')
+
+    def test_log_jsonl_creates_missing_parent_directory(self):
+        nested_log = self.root / 'nested' / 'sub' / 'op.jsonl'
+        with patch.object(af, 'LOG_PATH', nested_log):
+            af.log_jsonl({'action': 'test_create_parent'})
+        self.assertTrue(nested_log.exists())
+        self.assertEqual(json.loads(nested_log.read_text(encoding='utf-8').splitlines()[-1])['action'], 'test_create_parent')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

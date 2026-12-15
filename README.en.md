@@ -9,7 +9,7 @@
 [![Release](https://img.shields.io/github/v/release/ElmaTony/Ad-Image-Filter-GUI?color=D97757&label=Release)](https://github.com/ElmaTony/Ad-Image-Filter-GUI/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D4)](https://github.com/ElmaTony/Ad-Image-Filter-GUI/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)](requirements.txt)
-[![License](https://img.shields.io/badge/License-MIT-4B8B3B)](https://github.com/ElmaTony/Ad-Image-Filter-GUI)
+[![License](https://img.shields.io/badge/License-CC%20BY--NC%204.0-4B8B3B)](LICENSE)
 
 [简体中文](README.md) · **English**
 
@@ -33,7 +33,7 @@ Image archives and download batches often contain unwanted QR-code promos, socia
 
 - **100% Offline Multi-Channel Detection**: Combines QR decoding, local RapidOCR (ONNX Runtime) text recognition (with bright-stroke enhancement for semi-transparent watermarks), tall-image edge strip sampling, animated GIF/WebP frame sampling, dimension/aspect-ratio heuristics, and optional dHash similarity clustering—no cloud APIs or GPU required.
 - **Explainable Evidence & Review-First Workflow**: Inspect exact triggered rules, composite score, decoded QR/URL details, and OCR excerpts right in the detail pane, or filter by verdict (`Ad` / `Suspect` / `Error`) and specific reason.
-- **Safe & Reversible Actions**: Defaults to **Quarantine** instead of permanent deletion—cross-drive moves target `_广告隔离` on the drive root with a JSON manifest, write-ahead journal (`ad_filter_log.jsonl`), directory locking, one-click undo, and a dedicated Quarantine manager for selective restore.
+- **Safe & Reversible Actions**: Defaults to **Quarantine** instead of permanent deletion—cross-drive moves target `_广告隔离` on the drive root with a JSON manifest, write-ahead journal (`ad_filter_log.jsonl`), directory locking, one-click undo, and a dedicated Quarantine manager with keyword search for selective restore.
 - **High-Throughput Scanning & Smart Caching**: Uses `os.scandir` directory traversal, bounded low-memory RGB decoding with EXIF orientation alignment, and a SQLite cache keyed by `(path, cfg_hash)` that automatically invalidates on rule changes and prunes stale entries.
 - **Modern Fluent Workbench**: Built with PySide6 and QFluentWidgets featuring light/dark themes, 4 curated palettes (`atelier`, `slate`, `sage`, `obsidian`), 3 card density modes (`compact`, `standard`, `large`), a `Ctrl+K` command palette, and a zoomable Lightbox viewer.
 
@@ -64,7 +64,7 @@ flowchart LR
 | **Local OCR** | Chinese, English, and Japanese promo text and call-to-action banners | Powered by offline RapidOCR (ONNX Runtime); evaluates keywords and regex weights per line to prevent cross-line false positives; bright-stroke pass catches semi-transparent watermarks and samples head/tail edge strips on tall vertical images |
 | **Animated & Size Rules** | Hidden promo frames in GIF/WebP files and extreme banner/icon sizes | Samples multiple frames across animated images; scores tiny icons, extreme banner aspect ratios, and stitched long posters |
 | **dHash Clustering (Optional)** | Duplicate promotional flyers distributed across multiple folders | Computes perceptual dHash distances and groups related candidates (`⟲N`) for rapid batch review |
-| **Whitelist Protection** | Legitimate photos or assets matching known safe naming patterns | Suppresses promo scoring when filename or path matches user-defined whitelist keywords/regexes |
+| **Whitelist Protection** | Legitimate photos or assets matching known safe naming patterns | Suppresses promo scoring when filename matches user-defined whitelist keywords/regexes |
 
 ## Quick Start
 
@@ -91,7 +91,7 @@ python ad_filter.py  # or python ad_filter_gui.py
 | Step | Action in Workbench | Details |
 | --- | --- | --- |
 | **1. Add Folders** | Click **Add Folder** or drag and drop folders onto the window | Review multiple directories together; manage individual sources from the top folder chip bar |
-| **2. Scan** | Click **Start Scan** | Displays live progress and status; unchanged files under identical rules return instantly from SQLite cache |
+| **2. Scan** | Click **Start Scan** | Displays live progress and status, with immediate pause/cancel even during large folder enumeration; unchanged files under identical rules return instantly from SQLite cache |
 | **3. Inspect Evidence** | Filter by **All Review / Ad / Suspect / Error** or reason dropdown | View preview, rule score, triggered evidence, and OCR snippet on the right; open Lightbox for full-resolution inspection |
 | **4. Act Safely** | Choose **Quarantine / Recycle Bin / Delete** and execute | **Quarantine** is recommended; use **Undo** in the footer or the **Quarantine** dialog to restore files at any time |
 
@@ -189,6 +189,6 @@ ad-filter-gui/
 
 <div align="center">
 
-Released under the **MIT License** · Report false positives or suggestions via [GitHub Issues](https://github.com/ElmaTony/Ad-Image-Filter-GUI/issues)
+Licensed under **[CC BY-NC 4.0](LICENSE)** (Attribution-NonCommercial 4.0 International) · Report false positives or suggestions via [GitHub Issues](https://github.com/ElmaTony/Ad-Image-Filter-GUI/issues)
 
 </div>

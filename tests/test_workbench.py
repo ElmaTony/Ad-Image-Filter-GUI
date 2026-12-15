@@ -1184,6 +1184,146 @@ class WorkbenchTests(unittest.TestCase):
         self.app._poll_queue()
         self.assertIn(custom_q, self.app.cfg['quarantine_locations'])
 
+    def test_command_palette_ignores_disabled_items_and_toast_handles_destroyed_host(self):
+        from PySide6.QtWidgets import QWidget
+        from cds_widgets import CDSCommandPalette, CDSToast
+        CDSToast._stack.clear()
+        calls = []
+        pal = CDSCommandPalette.popup(self.app, [
+            ('可用项', lambda: calls.append('ok'), True),
+            ('禁用项', lambda: calls.append('bad'), False),
+        ])
+        self.pump(.05)
+        disabled_item = pal.list.item(1)
+        pal.list.itemClicked.emit(disabled_item)
+        pal.list.itemActivated.emit(disabled_item)
+        self.assertEqual(calls, [])
+        self.assertTrue(pal.isVisible())
+        pal.close()
+
+        pal_all_disabled = CDSCommandPalette.popup(self.app, [('仅禁用', lambda: None, False)])
+        self.assertEqual(pal_all_disabled.list.currentRow(), -1)
+        pal_all_disabled.close()
+
+        host = QWidget()
+        host.resize(500, 400)
+        for i in range(6):
+            CDSToast.show(host, f'msg {i}', 'ok')
+        active_cnt = sum(1 for t in CDSToast._stack if not t._closing)
+        self.assertLessEqual(active_cnt, 4)
+        host.deleteLater()
+        self.qt.processEvents()
+        CDSToast._layout_stack(host)  # 宿主已销毁不应抛 RuntimeError
+        CDSToast._stack.clear()
+
+    def test_disposal_preserves_remaining_similar_groups_and_scan_completion_releases_controls(self):
+        p0, p1, p2 = self.rows[0]['path'], self.rows[1]['path'], self.rows[2]['path']
+        self.app._apply_similar([[p0, p1, p2]])
+        self.assertEqual(len(self.app.similar_groups), 1)
+        self.app.scan_q.put(('disposed', ('quarantine', 1, [], [p0], str(self.app._quarantine_root()), [])))
+        self.app._poll_queue()
+        self.assertEqual(self.app.similar_groups, [[p1, p2]])
+        self.assertIn(p1, self.app.model.sim_map)
+        self.assertIn(p2, self.app.model.sim_map)
+
+        class FinishedThread:
+            def is_alive(self): return False
+            def join(self, timeout=None): pass
+
+        self.app._scan_active = True
+        self.app.scan_thread = FinishedThread()
+        self.app.scan_q.put(('done', None))
+        self.app._poll_queue()
+        self.assertIsNone(self.app.scan_thread)
+        self.assertFalse(self.app._scan_running())
+        self.assertTrue(self.app.btn_scan.isEnabled())
+
+    def test_preview_switch_clears_stale_pixmap_and_lightbox_has_page_without_topmost(self):
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app._flush_preview()
+        self.assertTrue(self.pump(until=lambda: self.app.preview.pixmap() is not None and not self.app.preview.pixmap().isNull()))
+        self.app.thumbs.clear()
+        with patch.object(self.app._preview_loader, 'request'):
+            self.app._pending_preview = self.rows[1]['path']
+            self.app._flush_preview()
+        pm = self.app.preview.pixmap()
+        self.assertTrue(pm is None or pm.isNull())
+        self.assertIn('加载', self.app.preview.text())
+
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.open_big()
+        lb = self.app._big_win
+        try:
+            self.assertFalse(bool(lb.windowFlags() & Qt.WindowStaysOnTopHint))
+            self.assertTrue(self.pump(until=lambda: lb._pix is not None, timeout=5))
+            lb.grab()
+        finally:
+            lb.close()
+            self.pump(.05)
+
+    def test_quarantine_dialog_search_browse_persist_and_restore_skips_missing(self):
+        qdir = self.root / 'q_search'
+        qdir.mkdir()
+        keep_dst = qdir / 'keep_item.jpg'
+        keep_dst.write_bytes(b'keep')
+        gone_dst = qdir / 'gone_item.jpg'
+        keep_src = self.root / 'orig_keep.jpg'
+        gone_src = self.root / 'orig_gone.jpg'
+        (qdir / 'manifest.json').write_text(json.dumps({
+            'items': [
+                {'src': str(keep_src), 'dst': str(keep_dst), 'dst_rel': 'keep_item.jpg', 'time': '2026-12-01 00:00:00'},
+                {'src': str(gone_src), 'dst': str(gone_dst), 'dst_rel': 'gone_item.jpg', 'time': '2026-12-01 00:00:01'},
+            ]
+        }, ensure_ascii=False), encoding='utf-8')
+
+        ext_q = self.root / 'external_q'
+        ext_q.mkdir()
+        (ext_q / 'manifest.json').write_text(json.dumps({'items': []}), encoding='utf-8')
+
+        dlg = gui.QuarantineDialog(self.app, qdir)
+        self.app._qdlg = dlg
+        try:
+            dlg.table.selectRow(1)
+            dlg.search.setText('keep')
+            self.assertFalse(dlg.table.isRowHidden(0))
+            self.assertTrue(dlg.table.isRowHidden(1))
+            self.assertIn('匹配 1 / 共 2', dlg.selection_info.text())
+            self.assertEqual(dlg._selected_dsts(), [])  # 被隐藏行已取消选中
+
+            called_dsts = []
+            with patch.object(af, 'restore_quarantine_items', side_effect=lambda r, d, l: (called_dsts.extend(d), (1, []))[1]):
+                dlg._restore_all()
+                self.assertTrue(self.pump(until=lambda: not self.app._file_busy))
+            self.assertEqual(called_dsts, [str(keep_dst.resolve())])
+
+            with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(ext_q)):
+                dlg._browse_location()
+            self.assertIn(str(ext_q.resolve()), self.app.cfg['quarantine_locations'])
+        finally:
+            self.app._qdlg = None
+            dlg.close()
+            dlg.deleteLater()
+
+    def test_config_export_validation_and_quarantine_locations_dedup(self):
+        dlg = self.app.build_config()
+        try:
+            dlg.quarantine_path.setText('relative/invalid_q')
+            bad_out = self.root / 'bad_export.json'
+            with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(bad_out), 'json')):
+                dlg._export_cfg()
+            self.assertFalse(bad_out.exists())
+
+            dlg.quarantine_path.clear()
+            self.app._quarantine_override = None
+            self.app.cfg['quarantine_locations'] = [str(self.root / 'Q_Case')]
+            dlg.cb_palette.setCurrentIndex(1)
+            self.assertTrue(dlg.validate())
+            self.assertEqual(len(self.app.cfg['quarantine_locations']), 1)
+        finally:
+            self.app.set_palette('atelier', save=False)
+            dlg.close()
+            dlg.deleteLater()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

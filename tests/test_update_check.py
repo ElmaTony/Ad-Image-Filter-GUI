@@ -86,6 +86,20 @@ class UpdateCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(updates.UpdateCheckError, '频繁'):
                 updates.check_latest('1.4.0')
 
+        rate_403 = HTTPError(updates.LATEST_API, 403, 'Forbidden', {'X-RateLimit-Remaining': '0'}, None)
+        with patch.dict(os.environ, {updates.TOKEN_ENV: ''}), \
+                patch.object(updates, '_git_token', return_value=None), \
+                patch.object(updates, '_request_latest', side_effect=rate_403):
+            with self.assertRaisesRegex(updates.UpdateCheckError, '频繁'):
+                updates.check_latest('1.4.0')
+
+        auth_403 = HTTPError(updates.LATEST_API, 403, 'Forbidden', {}, None)
+        with patch.dict(os.environ, {updates.TOKEN_ENV: ''}), \
+                patch.object(updates, '_git_token', return_value=None), \
+                patch.object(updates, '_request_latest', side_effect=auth_403):
+            with self.assertRaisesRegex(updates.UpdateCheckError, '有访问权限'):
+                updates.check_latest('1.4.0')
+
         with patch.object(updates, '_latest_metadata', return_value={**release('v1.5.0'), 'assets': None}):
             result = updates.check_latest('1.4.0')
         self.assertIsNone(result.download_url)
@@ -213,6 +227,21 @@ class AboutUpdateTests(unittest.TestCase):
         self.assertEqual(open_url.call_count, 2)
         self.assertEqual(open_url.call_args_list[0].args[0].toString(), updates.RELEASES_URL)
         self.assertTrue(open_url.call_args_list[1].args[0].isLocalFile())
+
+    def test_about_license_badge_shows_cc_by_nc_4_and_dedups_v_prefix(self):
+        from PySide6.QtWidgets import QLabel, QWidget
+        from dialog_ui import AboutDialog
+        parent = QWidget()
+        dlg = AboutDialog(parent, 'v1.8.0')
+        try:
+            self.assertEqual(dlg.version_label.text(), '版本 v1.8.0')
+            self.assertEqual(dlg.license_badge.text(), 'CC BY-NC 4.0')
+            self.assertIn('CC BY-NC 4.0', dlg.license_badge.toolTip())
+            self.assertFalse(any('MIT' in lbl.text() for lbl in dlg.findChildren(QLabel)))
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            parent.deleteLater()
 
 
 if __name__ == '__main__':

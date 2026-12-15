@@ -161,6 +161,8 @@ def normalize_config(user: dict) -> dict:
         for rule in rules:
             if not isinstance(rule, dict) or not isinstance(rule.get('pattern'), str):
                 raise ValueError(f'{key} 包含无效规则')
+            if not rule['pattern'].strip():
+                raise ValueError(f'{key} 不能包含空正则表达式')
             re.compile(rule['pattern'])
             if 'label' in rule and not isinstance(rule['label'], str):
                 raise ValueError('规则名称须为文本')
@@ -172,12 +174,22 @@ def normalize_config(user: dict) -> dict:
     qdir = cfg['quarantine_dir']
     if not isinstance(qdir, str) or '\x00' in qdir:
         raise ValueError('隔离目录须为路径文本')
-    if qdir.strip() and not Path(qdir.strip()).expanduser().is_absolute():
+    qdir_clean = qdir.strip()
+    if qdir_clean and not Path(qdir_clean).expanduser().is_absolute():
         raise ValueError('隔离目录须为完整路径')
+    cfg['quarantine_dir'] = qdir_clean
     locations = cfg['quarantine_locations']
-    if not isinstance(locations, list) or not all(
-            isinstance(p, str) and '\x00' not in p and Path(p).is_absolute() for p in locations):
+    if not isinstance(locations, list):
         raise ValueError('隔离区历史目录须为完整路径列表')
+    cleaned_locs = []
+    for p in locations:
+        if not isinstance(p, str) or '\x00' in p or not p.strip():
+            raise ValueError('隔离区历史目录须为完整路径列表')
+        loc_clean = p.strip()
+        if not Path(loc_clean).expanduser().is_absolute():
+            raise ValueError('隔离区历史目录须为完整路径列表')
+        cleaned_locs.append(loc_clean)
+    cfg['quarantine_locations'] = cleaned_locs
     if cfg.get('ui_palette', 'atelier') not in ('atelier', 'slate', 'sage', 'obsidian'):
         raise ValueError('主题色盘无效')
     if cfg.get('ui_density', 'compact') not in ('compact', 'standard', 'large'):
@@ -464,18 +476,32 @@ class Cache:
     def put_hash(self, path: str, size: int, mtime: float, hash_val: int):
         """dHash 指纹缓存（相似聚类用，normcase(path)+size+mtime 键）。"""
         norm_p = os.path.normcase(path)
+        need_prune = False
         with self.lock:
             self.conn.execute(
                 "INSERT OR REPLACE INTO hashes VALUES(?,?,?,?)",
                 (norm_p, size, mtime, hash_val if hash_val < (1 << 63) else hash_val - (1 << 64)),
             )
+            self._writes_since_prune += 1
+            if self._writes_since_prune >= 2000:
+                self._writes_since_prune = 0
+                need_prune = True
+        if need_prune:
+            self.prune()
 
     def put_hashes_batch(self, entries: list[tuple[str, int, float, int]]):
         if not entries:
             return
         rows = [(os.path.normcase(p), s, m, h if h < (1 << 63) else h - (1 << 64)) for p, s, m, h in entries]
+        need_prune = False
         with self.lock:
             self.conn.executemany("INSERT OR REPLACE INTO hashes VALUES(?,?,?,?)", rows)
+            self._writes_since_prune += len(rows)
+            if self._writes_since_prune >= 2000:
+                self._writes_since_prune = 0
+                need_prune = True
+        if need_prune:
+            self.prune()
 
     def get_hash(self, path: str, size: int, mtime: float):
         norm_p = os.path.normcase(path)
@@ -857,8 +883,14 @@ def detect_qr(img: Image.Image, *, retry_image: Image.Image | None = None) -> tu
             gray = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2GRAY)
         try:
             _, decoded, points, _ = detector.detectAndDecodeMulti(gray)
-        except (cv2.error, UnicodeDecodeError):
+        except cv2.error:
             break
+        except UnicodeDecodeError:
+            decoded = ()
+            try:
+                _, points = detector.detectMulti(gray)
+            except cv2.error:
+                points = None
         texts = [text for text in (decoded or ()) if text and text.strip()]
         if texts:
             return texts, True
@@ -1231,11 +1263,10 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                             break
             except Exception:
                 pass
-        if verdict == "clean" and (qr_suspect or shape_long):
-            verdict, score = "suspect", 30
-
-    if verdict == "clean" and shape_long:
+    if verdict == "clean" and (qr_suspect or shape_long):
         verdict, score = "suspect", 30
+    elif verdict == "suspect" and (qr_suspect or shape_long) and score < 30:
+        score = 30.0 + score
 
     result = {"path": path_str, "verdict": verdict, "score": score, "reasons": reasons,
               "ocr_text": ocr_text, "_stat": (size, mtime)}
@@ -1270,9 +1301,20 @@ _ORIG_OS_WALK = os.walk
 _WIN_ROOT_SKIP_DIRS = {"$recycle.bin", "system volume information"}
 
 
-def gather_images(roots: list[str], cfg: dict) -> list[Path]:
+def gather_images(roots: list[str], cfg: dict, *,
+                  cancel: threading.Event | None = None,
+                  pause: threading.Event | None = None) -> list[Path]:
     files: list[Path] = []
     stats_cache: dict[str, tuple[int, float]] = {}
+
+    def _is_cancelled() -> bool:
+        while pause is not None and pause.is_set() and (cancel is None or not cancel.is_set()):
+            if cancel is not None:
+                cancel.wait(0.05)
+            else:
+                time.sleep(0.05)
+        return bool(cancel is not None and cancel.is_set())
+
     excluded = []
     for p in [cfg.get('quarantine_dir', '')] + cfg.get('quarantine_locations', []):
         if p:
@@ -1302,6 +1344,9 @@ def gather_images(roots: list[str], cfg: dict) -> list[Path]:
         return any(resolved == q or q in resolved.parents for q in excluded)
 
     for root in roots:
+        if _is_cancelled():
+            _GATHER_STAT_TLS.stats = None
+            return []
         rootp = Path(root)
         if is_quarantined(rootp):
             continue
@@ -1311,6 +1356,9 @@ def gather_images(roots: list[str], cfg: dict) -> list[Path]:
             def walk_error(error):
                 raise OSError(f'无法读取扫描目录：{error.filename}：{error}') from error
             for dirpath, dirnames, filenames in os.walk(rootp, onerror=walk_error):
+                if _is_cancelled():
+                    _GATHER_STAT_TLS.stats = None
+                    return []
                 dp = Path(dirpath)
                 is_drive_root = os.name == 'nt' and bool(dp.anchor) and os.path.normcase(str(dp)) == os.path.normcase(dp.anchor)
                 dirnames[:] = [
@@ -1328,12 +1376,18 @@ def gather_images(roots: list[str], cfg: dict) -> list[Path]:
             continue
         stack = [rootp]
         while stack:
+            if _is_cancelled():
+                _GATHER_STAT_TLS.stats = None
+                return []
             dp = stack.pop()
             is_drive_root = os.name == 'nt' and bool(dp.anchor) and os.path.normcase(str(dp)) == os.path.normcase(dp.anchor)
             try:
                 with os.scandir(dp) as entries:
                     subdirs: list[Path] = []
-                    for entry in entries:
+                    for idx, entry in enumerate(entries):
+                        if idx and idx % 256 == 0 and _is_cancelled():
+                            _GATHER_STAT_TLS.stats = None
+                            return []
                         name = entry.name
                         if is_drive_root and os.path.normcase(name) in _WIN_ROOT_SKIP_DIRS:
                             continue
@@ -1404,13 +1458,19 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
 
     # 文件收集放后台线程：大目录收集会卡住 UI
     _GATHER_STAT_TLS.stats = None
-    files = gather_images(roots, cfg)
+    files = gather_images(roots, cfg, cancel=cancel, pause=pause)
     pre_stats = getattr(_GATHER_STAT_TLS, 'stats', None) or {}
     _GATHER_STAT_TLS.stats = None
+    if stopped():
+        out_q.put(('cancelled', None))
+        return
     seen_files: set[str] = set()
     unique_files: list[Path] = []
     resolved_parents: dict[str, str] = {}
-    for p in files:
+    for idx, p in enumerate(files):
+        if idx and idx % 256 == 0 and stopped():
+            out_q.put(('cancelled', None))
+            return
         try:
             if p.is_symlink():
                 key = os.path.normcase(str(p.resolve()))
@@ -1632,8 +1692,11 @@ def quarantine_lock(root, timeout=30):
         fd = os.open(str(_quarantine_control(root, '.ad-filter.lock')), os.O_RDWR | os.O_CREAT, 0o600)
         with os.fdopen(fd, 'r+b') as stream:
             if os.fstat(stream.fileno()).st_size == 0:
-                stream.write(b'0')
-                stream.flush()
+                try:
+                    stream.write(b'0')
+                    stream.flush()
+                except OSError:
+                    pass
             deadline = time.monotonic() + timeout
             while True:
                 try:
@@ -1649,6 +1712,10 @@ def quarantine_lock(root, timeout=30):
                     if time.monotonic() >= deadline:
                         raise OSError('该隔离区正被其他窗口使用，请稍后重试')
                     time.sleep(.05)
+            if os.fstat(stream.fileno()).st_size == 0:
+                stream.seek(0)
+                stream.write(b'0')
+                stream.flush()
             depths[key] = 1
             try:
                 yield root
@@ -1774,6 +1841,23 @@ def _safe_unlink(path: str | Path) -> None:
         os.remove(path)
 
 
+def _files_identical(a: Path, b: Path) -> bool:
+    """大小一致后分块核对字节内容，确认跨盘移动残留场景下目标确为完整副本。"""
+    try:
+        if a.stat().st_size != b.stat().st_size:
+            return False
+        with open(a, 'rb') as fa, open(b, 'rb') as fb:
+            while True:
+                ca = fa.read(65536)
+                cb = fb.read(65536)
+                if ca != cb:
+                    return False
+                if not ca:
+                    return True
+    except OSError:
+        return False
+
+
 def _safe_move(src: Path, dst: Path) -> None:
     try:
         shutil.move(str(src), str(dst))
@@ -1782,7 +1866,9 @@ def _safe_move(src: Path, dst: Path) -> None:
         if dst.exists() and src.exists():
             # 跨盘移动已完成复制但因源文件只读未能删除源文件，或残留半截目标文件
             try:
-                if dst.stat().st_size == src.stat().st_size:
+                if os.path.samefile(src, dst):
+                    return
+                if _files_identical(src, dst):
                     os.remove(src)
                     return
                 _safe_unlink(dst)
@@ -1792,7 +1878,7 @@ def _safe_move(src: Path, dst: Path) -> None:
     except Exception:
         if dst.exists() and src.exists():
             try:
-                if dst.stat().st_size != src.stat().st_size:
+                if not os.path.samefile(src, dst) and not _files_identical(src, dst):
                     _safe_unlink(dst)
             except OSError:
                 pass
@@ -1914,16 +2000,24 @@ def apply_delete(items: list[dict], log_fn) -> tuple[int, list[str], list[str]]:
     return moved, errors, ok_paths
 
 
-@_quarantine_serialized(0)
+def _quarantine_has_records(root: Path) -> bool:
+    return root.is_dir() and (
+        (root / 'manifest.json').exists() or (root / '.ad-filter-journal.jsonl').exists()
+    )
+
+
 def restore_quarantine(quarantine_root: Path, log_fn) -> tuple[int, list[str]]:
-    quarantine_root = Path(quarantine_root).resolve()
-    if not (quarantine_root / "manifest.json").exists() and not (quarantine_root / '.ad-filter-journal.jsonl').exists():
+    qroot = Path(quarantine_root)
+    if not _quarantine_has_records(qroot):
         return 0, []
-    try:
-        manifest = _load_quarantine(quarantine_root)
-    except Exception as e:
-        return 0, [f'读取清单失败：{e}']
-    return restore_quarantine_items(quarantine_root, [item['dst'] for item in manifest.get('items', [])], log_fn)
+    with quarantine_lock(qroot) as root:
+        if not _quarantine_has_records(root):
+            return 0, []
+        try:
+            manifest = _load_quarantine(root)
+        except Exception as e:
+            return 0, [f'读取清单失败：{e}']
+        return restore_quarantine_items(root, [item['dst'] for item in manifest.get('items', [])], log_fn)
 
 
 # ---------- 扫描历史 ----------
@@ -1987,63 +2081,77 @@ def _select_manifest(quarantine_root: Path, dsts: list[str]):
     return manifest, picked, rest
 
 
-@_quarantine_serialized(0)
 def restore_quarantine_items(quarantine_root: Path, dsts: list[str], log_fn) -> tuple[int, list[str]]:
     """按 dst 精确还原选中条目（manifest 中移除已还原项）。"""
-    try:
-        manifest, picked, rest = _select_manifest(quarantine_root, dsts)
-    except Exception as e:
-        return 0, [f"读取清单失败：{e}"]
-    errors, restored = [], 0
-    for it in picked:
-        src, dst = Path(it["dst"]), Path(it["src"])
+    if not dsts:
+        return 0, []
+    qroot = Path(quarantine_root)
+    if not _quarantine_has_records(qroot):
+        return 0, []
+    with quarantine_lock(qroot) as root:
+        if not _quarantine_has_records(root):
+            return 0, []
         try:
-            if not src.exists():
-                errors.append(f"隔离文件丢失 {src}")
-                rest.append(it)
-                continue
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst = _unique_destination(dst, '还原')
-            _safe_move(src, dst)
-            log_fn({"action": "restore", "dst": str(dst)})
-            restored += 1
+            manifest, picked, rest = _select_manifest(root, dsts)
         except Exception as e:
-            errors.append(f"{src}: {e}")
-            rest.append(it)
-    if picked:
-        manifest["items"] = rest
-        try:
-            _save_quarantine(quarantine_root, manifest)
-        except OSError as e:
-            errors.append(f'文件已还原，但保存清单失败：{e}')
-    return restored, errors
+            return 0, [f"读取清单失败：{e}"]
+        errors, restored = [], 0
+        for it in picked:
+            src, dst = Path(it["dst"]), Path(it["src"])
+            try:
+                if not src.exists():
+                    errors.append(f"隔离文件丢失 {src}")
+                    rest.append(it)
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst = _unique_destination(dst, '还原')
+                _safe_move(src, dst)
+                log_fn({"action": "restore", "dst": str(dst)})
+                restored += 1
+            except Exception as e:
+                errors.append(f"{src}: {e}")
+                rest.append(it)
+        if picked:
+            manifest["items"] = rest
+            try:
+                _save_quarantine(root, manifest)
+            except OSError as e:
+                errors.append(f'文件已还原，但保存清单失败：{e}')
+        return restored, errors
 
 
-@_quarantine_serialized(0)
 def delete_quarantine_items(quarantine_root: Path, dsts: list[str], log_fn) -> tuple[int, list[str]]:
     """按 dst 永久删除选中的隔离文件（manifest 中移除记录）。"""
-    try:
-        manifest, picked, rest = _select_manifest(quarantine_root, dsts)
-    except Exception as e:
-        return 0, [f"读取清单失败：{e}"]
-    errors, deleted = [], 0
-    for it in picked:
+    if not dsts:
+        return 0, []
+    qroot = Path(quarantine_root)
+    if not _quarantine_has_records(qroot):
+        return 0, []
+    with quarantine_lock(qroot) as root:
+        if not _quarantine_has_records(root):
+            return 0, []
         try:
-            p = Path(it["dst"])
-            if p.exists():
-                _safe_unlink(p)
-            log_fn({"action": "quarantine_delete", "dst": it["dst"]})
-            deleted += 1
+            manifest, picked, rest = _select_manifest(root, dsts)
         except Exception as e:
-            errors.append(f"{it.get('dst')}: {e}")
-            rest.append(it)
-    if picked:
-        manifest["items"] = rest
-        try:
-            _save_quarantine(quarantine_root, manifest)
-        except OSError as e:
-            errors.append(f'文件已删除，但保存清单失败：{e}')
-    return deleted, errors
+            return 0, [f"读取清单失败：{e}"]
+        errors, deleted = [], 0
+        for it in picked:
+            try:
+                p = Path(it["dst"])
+                if p.exists():
+                    _safe_unlink(p)
+                log_fn({"action": "quarantine_delete", "dst": it["dst"]})
+                deleted += 1
+            except Exception as e:
+                errors.append(f"{it.get('dst')}: {e}")
+                rest.append(it)
+        if picked:
+            manifest["items"] = rest
+            try:
+                _save_quarantine(root, manifest)
+            except OSError as e:
+                errors.append(f'文件已删除，但保存清单失败：{e}')
+        return deleted, errors
 
 
 _LOG_LOCK = threading.Lock()
@@ -2055,15 +2163,26 @@ def log_jsonl(entry: dict):
     try:
         line = json.dumps({**entry, "ts": time.strftime("%F %T")}, ensure_ascii=False) + "\n"
         with _LOG_LOCK:
+            LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
             if LOG_PATH.exists() and LOG_PATH.stat().st_size > _LOG_MAX_BYTES:
                 raw = LOG_PATH.read_bytes()
                 tail = raw[-_LOG_KEEP_BYTES:]
                 nl = tail.find(b"\n")
                 if nl >= 0:
                     tail = tail[nl + 1:]
-                tmp = LOG_PATH.with_suffix(".jsonl.tmp")
-                tmp.write_bytes(tail)
-                os.replace(tmp, LOG_PATH)
+                tmp = None
+                try:
+                    with tempfile.NamedTemporaryFile(mode='wb', dir=LOG_PATH.parent,
+                                                     prefix=LOG_PATH.name + '.', suffix='.tmp',
+                                                     delete=False) as stream:
+                        tmp = Path(stream.name)
+                        stream.write(tail)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(tmp, LOG_PATH)
+                finally:
+                    if tmp is not None:
+                        tmp.unlink(missing_ok=True)
             with open(LOG_PATH, "a", encoding="utf-8") as f:
                 f.write(line)
     except Exception:

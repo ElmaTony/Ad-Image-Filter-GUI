@@ -92,23 +92,61 @@ class CDSToast(QFrame):
     @classmethod
     def _layout_stack(cls, host):
         alive = []
+        cleaned = []
         for toast in cls._stack:
             try:
-                if toast.parent() is host:
-                    alive.append(toast)
+                p = toast.parent()
             except RuntimeError:
                 continue
+            cleaned.append(toast)
+            if p is host:
+                alive.append(toast)
+        cls._stack = cleaned
+        try:
+            hw, hh = host.width(), host.height()
+        except RuntimeError:
+            return
         for idx, toast in enumerate(alive):
-            max_w = max(120, host.width() - T.TOAST_MARGIN * 2)
+            max_w = max(120, hw - T.TOAST_MARGIN * 2)
             if toast.width() > max_w:
                 toast.setMaximumWidth(max_w)
             toast.adjustSize()
-            x = max(T.TOAST_MARGIN, host.width() - T.TOAST_MARGIN - toast.width())
-            y = host.height() - T.TOAST_MARGIN - toast.height() - idx * (toast.height() + 8)
+            x = max(T.TOAST_MARGIN, hw - T.TOAST_MARGIN - toast.width())
+            y = hh - T.TOAST_MARGIN - toast.height() - idx * (toast.height() + 8)
             toast.move(x, max(T.TOAST_MARGIN + 48, y))
 
     @classmethod
+    def close_for_host(cls, host):
+        remain = []
+        for toast in list(cls._stack):
+            try:
+                if toast.parent() is host:
+                    toast._dismiss_timer.stop()
+                    toast._anim.stop()
+                    out_anim = getattr(toast, "_out_anim", None)
+                    if out_anim is not None:
+                        out_anim.stop()
+                    toast.close()
+                    toast.deleteLater()
+                else:
+                    remain.append(toast)
+            except RuntimeError:
+                continue
+        cls._stack = remain
+
+    @classmethod
     def show(cls, parent, text, kind="ok"):
+        active_for_host = []
+        for item in list(cls._stack):
+            try:
+                if item.parent() is parent and not item._closing:
+                    active_for_host.append(item)
+            except RuntimeError:
+                continue
+        while len(active_for_host) >= 4:
+            oldest = active_for_host.pop(0)
+            oldest._dismiss_timer.stop()
+            oldest._fade_out()
         t = cls(parent, text, kind)
         cls._stack.append(t)
         cls._layout_stack(parent)
@@ -176,8 +214,8 @@ class CDSCommandPalette(QWidget):
         lay.addWidget(self.edit)
         self.list = QListWidget(self)
         self.list.setFrameShape(QListWidget.NoFrame)
-        self.list.itemClicked.connect(lambda _i: self._run_current())
-        self.list.itemActivated.connect(lambda _i: self._run_current())
+        self.list.itemClicked.connect(self._run_current)
+        self.list.itemActivated.connect(self._run_current)
         lay.addWidget(self.list)
         hint = QLabel('↑ ↓ 选择    Enter 或单击执行    Esc 关闭', self)
         hint.setObjectName('commandHint')
@@ -274,14 +312,14 @@ class CDSCommandPalette(QWidget):
             self.list.addItem(it)
         if first_enabled >= 0:
             self.list.setCurrentRow(first_enabled)
-        elif self.list.count():
-            self.list.setCurrentRow(0)
+        else:
+            self.list.setCurrentRow(-1)
 
-    def _run_current(self):
+    def _run_current(self, item=None):
         if not self.isVisible():
             return
-        it = self.list.currentItem()
-        if it is None or it.data(Qt.UserRole + 1) is False:
+        it = item if item is not None else self.list.currentItem()
+        if it is None or it.data(Qt.UserRole + 1) is False or not (it.flags() & Qt.ItemIsEnabled):
             return
         fn = it.data(Qt.UserRole)
         self.close()

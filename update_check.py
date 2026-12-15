@@ -100,10 +100,12 @@ def _latest_metadata():
         if error.code not in (401, 403, 404, 429):
             raise
         code = error.code
+        remaining = error.headers.get('X-RateLimit-Remaining') if error.headers else None
+        is_rate_limited = (code == 429) or (code == 403 and str(remaining).strip() == '0')
         error.close()
         token = _git_token()
         if not token:
-            if code == 429:
+            if is_rate_limited:
                 raise UpdateCheckError('GitHub API 请求过于频繁，请稍后重试或打开发行页查看。') from None
             raise UpdateCheckError('无法读取此仓库的发行版。请使用有访问权限的 GitHub 账号登录后查看。') from None
     return _request_latest(token)

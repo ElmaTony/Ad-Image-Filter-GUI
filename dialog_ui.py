@@ -277,7 +277,8 @@ class AboutDialog(WorkbenchDialog):
         super().__init__(parent)
         self.setFixedWidth(560)
         self.preferred_height = 496
-        self.version = version
+        ver = str(version).lstrip('vV')
+        self.version = ver
         self.header_description = False
         self.viewLayout.setContentsMargins(22, 16, 22, 14)
         self.viewLayout.setSpacing(12)
@@ -336,7 +337,7 @@ class AboutDialog(WorkbenchDialog):
         badge_row = QHBoxLayout()
         badge_row.setContentsMargins(0, 3, 0, 0)
         badge_row.setSpacing(6)
-        self.version_label = QLabel(f'版本 v{version}', hero)
+        self.version_label = QLabel(f'版本 v{ver}', hero)
         self.version_label.setObjectName('versionBadge')
         self.version_label.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         self.version_label.setStyleSheet(
@@ -345,12 +346,18 @@ class AboutDialog(WorkbenchDialog):
         )
         badge_row.addWidget(self.version_label)
 
-        for badge_txt, role in (('纯本地离线', 'ok'), ('MIT 开源许可', 'gray')):
-            pill = QLabel(badge_txt, hero)
-            pill.setStyleSheet(
-                f'QLabel {{ {T.pill_qss(dark, role, radius=10, pad="2px 9px")} font-size:11px; font-weight:600; }}'
-            )
-            badge_row.addWidget(pill)
+        offline_pill = QLabel('纯本地离线', hero)
+        offline_pill.setStyleSheet(
+            f'QLabel {{ {T.pill_qss(dark, "ok", radius=10, pad="2px 9px")} font-size:11px; font-weight:600; }}'
+        )
+        badge_row.addWidget(offline_pill)
+
+        self.license_badge = QLabel('CC BY-NC 4.0', hero)
+        self.license_badge.setToolTip('知识共享 署名-非商业性使用 4.0 国际许可协议（CC BY-NC 4.0）')
+        self.license_badge.setStyleSheet(
+            f'QLabel {{ {T.pill_qss(dark, "gray", radius=10, pad="2px 9px")} font-size:11px; font-weight:600; }}'
+        )
+        badge_row.addWidget(self.license_badge)
         badge_row.addStretch()
 
         self.copy_version_button = PushButton('复制版本', hero)
