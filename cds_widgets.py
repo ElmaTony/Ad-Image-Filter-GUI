@@ -54,6 +54,7 @@ class CDSToast(QFrame):
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.kind = kind
         self._closing = False
+        self._raw_text = text
         lay = QHBoxLayout(self)
         lay.setContentsMargins(14, 0, 14, 0)
         icon = {"ok": "✓", "warn": "!", "err": "✕"}.get(kind, "✓")
@@ -108,8 +109,12 @@ class CDSToast(QFrame):
             return
         for idx, toast in enumerate(alive):
             max_w = max(120, hw - T.TOAST_MARGIN * 2)
-            if toast.width() > max_w:
-                toast.setMaximumWidth(max_w)
+            toast.setMaximumWidth(max_w)
+            raw = getattr(toast, "_raw_text", toast.lbl.text())
+            text_budget = max(60, max_w - 56)
+            elided = toast.lbl.fontMetrics().elidedText(raw, Qt.ElideRight, text_budget)
+            if toast.lbl.text() != elided:
+                toast.lbl.setText(elided)
             toast.adjustSize()
             x = max(T.TOAST_MARGIN, hw - T.TOAST_MARGIN - toast.width())
             y = hh - T.TOAST_MARGIN - toast.height() - idx * (toast.height() + 8)
@@ -310,6 +315,11 @@ class CDSCommandPalette(QWidget):
             elif first_enabled < 0:
                 first_enabled = self.list.count()
             self.list.addItem(it)
+        if self.list.count() == 0:
+            empty_it = QListWidgetItem("未找到匹配命令")
+            empty_it.setData(Qt.UserRole + 1, False)
+            empty_it.setFlags(Qt.NoItemFlags)
+            self.list.addItem(empty_it)
         if first_enabled >= 0:
             self.list.setCurrentRow(first_enabled)
         else:

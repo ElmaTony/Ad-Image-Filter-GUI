@@ -63,8 +63,9 @@ class WorkbenchTests(unittest.TestCase):
 
     def tearDown(self):
         self.app.close()
+        self.app.deleteLater()
         self.qt.processEvents()
-        self.pump(.1)
+        self.pump(.05)
         if self.app._cache:
             self.app._cache.conn.close()
         af.CACHE_PATH, af.CONFIG_PATH, af.LOG_PATH, af.HISTORY_PATH = self.original
@@ -1323,6 +1324,202 @@ class WorkbenchTests(unittest.TestCase):
             self.app.set_palette('atelier', save=False)
             dlg.close()
             dlg.deleteLater()
+
+    def test_refresh_clears_pending_rows_and_flush_preserves_sort_focus_and_page_index(self):
+        extra = self.root / 'Extra_9.jpg'
+        Image.new('RGB', (400, 300), (80, 90, 100)).save(extra)
+        extra_item = {'path': str(extra), 'verdict': 'ad', 'score': 50,
+                      'reasons': [{'type': 'filename', 'label': '新增'}], 'ocr_text': ''}
+        self.app._pending_rows.append(extra_item)
+        self.app.refresh()
+        self.assertEqual(self.app._pending_rows, [])
+        self.assertEqual(len(self.app.model.items), 4)
+
+        self.app.f_sort.setCurrentIndex(4)  # 按分数降序
+        self.app.grid.setCurrentIndex(self.app.model.index(1, 0))
+        keep_path = self.app._current_item()['path']
+        self.app._flush_preview()
+        self.app.items.append(extra_item)
+        self.app._rebuild_item_index()
+        self.app._pending_rows.append(extra_item)
+        self.assertTrue(self.app._flush_rows())
+        self.assertEqual(self.app._current_item()['path'], keep_path)
+        self.assertTrue(self.app.preview_index.text().endswith('/ 5'))
+
+    def test_quarantine_dialog_hidden_rows_not_deleted_and_busy_disables_close(self):
+        import threading
+        qdir = self.root / 'q_hidden'
+        qdir.mkdir()
+        alpha_dst = qdir / 'alpha.jpg'
+        beta_dst = qdir / 'beta.jpg'
+        alpha_dst.write_bytes(b'a')
+        beta_dst.write_bytes(b'b')
+        (qdir / 'manifest.json').write_text(json.dumps({
+            'items': [
+                {'src': str(self.root / 'a.jpg'), 'dst': str(alpha_dst), 'dst_rel': 'alpha.jpg', 'time': '2026-12-17 00:00:00'},
+                {'src': str(self.root / 'b.jpg'), 'dst': str(beta_dst), 'dst_rel': 'beta.jpg', 'time': '2026-12-17 00:00:01'},
+            ]
+        }, ensure_ascii=False), encoding='utf-8')
+        dlg = gui.QuarantineDialog(self.app, qdir)
+        self.app._qdlg = dlg
+        try:
+            dlg.table.selectAll()
+            dlg.search.setText('alpha')
+            self.assertEqual(dlg._selected_dsts(), [str(alpha_dst.resolve())])
+
+            gate = threading.Event()
+            entered = threading.Event()
+
+            def slow_restore(*_args):
+                entered.set()
+                gate.wait(2)
+                return 0, []
+
+            with patch.object(af, 'restore_quarantine_items', side_effect=slow_restore):
+                dlg._restore_selected()
+                self.assertTrue(entered.wait(1))
+                self.assertFalse(dlg.cancelButton.isEnabled())
+                self.assertFalse(dlg.closeButton.isEnabled())
+                gate.set()
+                self.assertTrue(self.pump(until=lambda: not self.app._file_busy))
+            self.assertTrue(dlg.cancelButton.isEnabled())
+            self.assertTrue(dlg.closeButton.isEnabled())
+        finally:
+            self.app._qdlg = None
+            dlg.close()
+            dlg.deleteLater()
+
+    def test_lightbox_busy_guard_and_selected_only_uncheck_navigation(self):
+        p0, p1 = self.rows[0]['path'], self.rows[1]['path']
+        self.app.checked.update((p0, p1))
+        self.app.set_selected_only(True)
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.open_big()
+        lb = self.app._big_win
+        try:
+            self.assertTrue(self.pump(until=lambda: lb._pix is not None, timeout=5))
+            self.app._file_busy = True
+            lb._mark(True)
+            self.assertIn(p0, self.app.checked)
+            self.app._file_busy = False
+            lb._mark(True)
+            self.assertNotIn(p0, self.app.checked)
+            self.assertEqual(lb.path, p1)
+            lb._mark(True)
+            self.pump(.05)
+            self.assertIsNone(self.app._big_win)
+        finally:
+            if self.app._big_win is not None:
+                self.app._big_win.close()
+                self.pump(.05)
+
+    def test_card_elide_bidir_detail_metadata_config_thresholds_and_rule_reset(self):
+        from PySide6.QtGui import QFont, QFontMetrics
+        from PySide6.QtWidgets import QTableWidgetItem
+        from PySide6.QtTest import QTest
+        fm = QFontMetrics(QFont('Microsoft YaHei UI', 10))
+        elided = gui.CardDelegate._elide_bidir('very_long_promotional_banner_image_filename_20261217.jpeg', fm, 110)
+        self.assertNotIn('……', elided)
+        self.assertLessEqual(fm.horizontalAdvance(elided), 110)
+        narrow = gui.CardDelegate._elide_bidir('abcdefg_long_name.png', fm, 50)
+        self.assertLessEqual(fm.horizontalAdvance(narrow), 50)
+
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app._flush_preview()
+        self.assertTrue(self.pump(until=lambda: self.rows[0]['path'] in self.app._dim_cache, timeout=5))
+        detail_text = self.app.info.toPlainText()
+        self.assertIn('文件信息', detail_text)
+        self.assertIn('900 × 600', detail_text)
+
+        dlg = self.app.build_config()
+        try:
+            dlg.shape_min_side.setValue(420)
+            dlg.shape_max_ratio.setValue(10.5)
+            dlg.ocr_score_high.setValue(4.5)
+            self.assertTrue(dlg.validate())
+            self.assertEqual(self.app.cfg['shape']['min_side'], 420)
+            self.assertEqual(self.app.cfg['shape']['max_ratio_hard'], 10.5)
+            self.assertEqual(self.app.cfg['ocr']['score_high'], 4.5)
+
+            dlg2 = self.app.build_config()
+            try:
+                it = gui.QListWidgetItem(str(self.root))
+                dlg2.folder_list.addItem(it)
+                dlg2.folder_list.setCurrentItem(it)
+                it.setSelected(True)
+                dlg2.folder_list.setFocus()
+                QTest.keyClick(dlg2.folder_list, Qt.Key_Delete)
+                self.assertEqual(dlg2.folder_list.count(), 0)
+            finally:
+                dlg2.close()
+                dlg2.deleteLater()
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+        rdlg = self.app.build_rule_editor()
+        try:
+            tbl = rdlg._pages['filename_rules']['table']
+            tbl.removeRow(0)
+            self.assertLess(tbl.rowCount(), len(af.DEFAULT_CONFIG['filename_rules']))
+            reset_btn = next(b for b in rdlg._pages['filename_rules']['page'].findChildren(gui.TransparentPushButton)
+                             if '恢复默认' in b.text())
+            reset_btn.click()
+            self.assertEqual(tbl.rowCount(), len(af.DEFAULT_CONFIG['filename_rules']))
+
+            self.app.cfg['ocr']['score_high'] = 2.5
+            rdlg.t_in.setPlainText('频道')
+            rdlg._run_test()
+            self.assertIn('2.5', rdlg.t_out.toPlainText())
+        finally:
+            rdlg.close()
+            rdlg.deleteLater()
+
+    def test_toast_unelide_palette_empty_placeholder_notice_narrow_and_ro_config_save(self):
+        from PySide6.QtCore import QRect
+        from PySide6.QtWidgets import QWidget
+        from types import SimpleNamespace
+        from cds_widgets import CDSToast, CDSCommandPalette
+        from dialog_ui import NoticeDialog
+
+        CDSToast._stack.clear()
+        host = QWidget()
+        host.resize(260, 320)
+        long_msg = '这是一条非常长的提示消息用于检验窄窗口省略与拉宽恢复完整显示效果'
+        toast = CDSToast.show(host, long_msg, 'ok')
+        self.assertIn('…', toast.lbl.text())
+        host.resize(960, 480)
+        CDSToast._layout_stack(host)
+        self.assertEqual(toast.lbl.text(), long_msg)
+        CDSToast.close_for_host(host)
+        host.deleteLater()
+
+        pal = CDSCommandPalette.popup(self.app, [('扫描设置', lambda: None)])
+        try:
+            pal.edit.setText('__no_such_command__')
+            self.assertEqual(pal.list.count(), 1)
+            self.assertEqual(pal.list.item(0).text(), '未找到匹配命令')
+            self.assertEqual(pal.list.currentRow(), -1)
+            pal.list.itemClicked.emit(pal.list.item(0))
+            self.assertTrue(pal.isVisible())
+        finally:
+            pal.close()
+
+        narrow_screen = SimpleNamespace(availableGeometry=lambda: QRect(0, 0, 400, 500))
+        with patch.object(NoticeDialog, 'screen', return_value=narrow_screen):
+            nd = NoticeDialog(None, '窄屏提示', '长文本内容 ' * 20, confirmation=False)
+        try:
+            self.assertLessEqual(nd.width(), 360)
+        finally:
+            nd.close()
+            nd.deleteLater()
+
+        with patch.object(af, 'save_config', side_effect=PermissionError('read only')):
+            self.app.toggle_theme()
+            self.app.set_palette('slate')
+            self.app.set_density('standard')
+            self.app.set_palette('atelier', save=False)
+            self.app.set_density('compact', save=False)
 
 
 if __name__ == '__main__':

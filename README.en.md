@@ -32,8 +32,8 @@ Image archives and download batches often contain unwanted QR-code promos, socia
 ## Key Highlights
 
 - **100% Offline Multi-Channel Detection**: Combines QR decoding, local RapidOCR (ONNX Runtime) text recognition (with bright-stroke enhancement for semi-transparent watermarks), tall-image edge strip sampling, animated GIF/WebP frame sampling, dimension/aspect-ratio heuristics, and optional dHash similarity clustering—no cloud APIs or GPU required.
-- **Explainable Evidence & Review-First Workflow**: Inspect exact triggered rules, composite score, decoded QR/URL details, and OCR excerpts right in the detail pane, or filter by verdict (`Ad` / `Suspect` / `Error`) and specific reason.
-- **Safe & Reversible Actions**: Defaults to **Quarantine** instead of permanent deletion—cross-drive moves target `_广告隔离` on the drive root with a JSON manifest, write-ahead journal (`ad_filter_log.jsonl`), directory locking, one-click undo, and a dedicated Quarantine manager with keyword search for selective restore.
+- **Explainable Evidence & Review-First Workflow**: Inspect image size and resolution, exact triggered rules, composite score, decoded QR/URL details, and OCR excerpts right in the detail pane, or filter by verdict (`Ad` / `Suspect` / `Error`) and specific reason.
+- **Safe & Reversible Actions**: Defaults to **Quarantine** instead of permanent deletion—cross-drive moves target `_广告隔离` on the drive root with a JSON manifest, write-ahead journal (`.ad-filter-journal.jsonl`), directory locking, one-click undo, and a dedicated Quarantine manager with keyword search for selective restore.
 - **High-Throughput Scanning & Smart Caching**: Uses `os.scandir` directory traversal, bounded low-memory RGB decoding with EXIF orientation alignment, and a SQLite cache keyed by `(path, cfg_hash)` that automatically invalidates on rule changes and prunes stale entries.
 - **Modern Fluent Workbench**: Built with PySide6 and QFluentWidgets featuring light/dark themes, 4 curated palettes (`atelier`, `slate`, `sage`, `obsidian`), 3 card density modes (`compact`, `standard`, `large`), a `Ctrl+K` command palette, and a zoomable Lightbox viewer.
 
@@ -70,7 +70,7 @@ flowchart LR
 
 ### Option 1: Portable Windows EXE (Recommended)
 
-Download the latest **`广告图过滤.exe`** from [GitHub Releases](https://github.com/ElmaTony/Ad-Image-Filter-GUI/releases/latest), place it in any writable folder, and double-click to launch—no Python runtime or setup wizard required.
+Download the latest **`AdImageFilter-Windows-x64.exe`** (local builds produce **`广告图过滤.exe`**) from [GitHub Releases](https://github.com/ElmaTony/Ad-Image-Filter-GUI/releases/latest), place it in any writable folder, and double-click to launch—no Python runtime or setup wizard required.
 
 > [!TIP]
 > **Offline by Design & On-Demand Update Check**: Image scanning never touches the network. Only when you explicitly trigger an update check inside the **About** dialog does the app query the GitHub Releases API for version metadata (`ADFILTER_GITHUB_TOKEN` and the local Git credential helper are supported if needed).
@@ -92,7 +92,7 @@ python ad_filter.py  # or python ad_filter_gui.py
 | --- | --- | --- |
 | **1. Add Folders** | Click **Add Folder** or drag and drop folders onto the window | Review multiple directories together; manage individual sources from the top folder chip bar |
 | **2. Scan** | Click **Start Scan** | Displays live progress and status, with immediate pause/cancel even during large folder enumeration; unchanged files under identical rules return instantly from SQLite cache |
-| **3. Inspect Evidence** | Filter by **All Review / Ad / Suspect / Error** or reason dropdown | View preview, rule score, triggered evidence, and OCR snippet on the right; open Lightbox for full-resolution inspection |
+| **3. Inspect Evidence** | Filter by **All Review / Ad / Suspect / Error** or reason dropdown | View preview, file size & dimensions, rule score, triggered evidence, and OCR snippet on the right; open Lightbox for full-resolution inspection |
 | **4. Act Safely** | Choose **Quarantine / Recycle Bin / Delete** and execute | **Quarantine** is recommended; use **Undo** in the footer or the **Quarantine** dialog to restore files at any time |
 
 ## Workbench and Shortcuts
@@ -101,7 +101,7 @@ python ad_filter.py  # or python ad_filter_gui.py
 
 - **Themes & Palettes**: Toggle light/dark mode from the title toolbar and pick between **`atelier`** (warm terracotta), **`slate`** (cool blue-gray), **`sage`** (botanical green), and **`obsidian`** (high-contrast monochrome) in Settings.
 - **Card Density**: Switch grid sizing inline between **Compact**, **Standard**, and **Large** views.
-- **Portable Rule Profiles**: Customize keywords, regex patterns, whitelists, and thresholds in the Rule Editor, and export/import rule configs as JSON across machines.
+- **Portable Rule Profiles & Folder Shortcuts**: Customize keywords, regex patterns, whitelists, and thresholds in the Rule Editor (with one-click reset per rule tab and JSON export/import), and fine-tune shape/OCR thresholds or manage folder lists via keyboard shortcuts in Settings.
 
 ### Keyboard Shortcuts
 
@@ -179,7 +179,7 @@ ad-filter-gui/
 ├── scripts/               # Versioning, PyInstaller packaging, and GitHub release scripts
 ├── tests/                 # Unit tests, accuracy/speed benchmarks, E2E tests, and UI pixel audit
 ├── docs/                  # Screenshots, workbench spec, and review/benchmark reports
-├── VERSION                # Current SemVer version string (e.g., 1.7.0)
+├── VERSION                # Current SemVer version string (e.g., 1.9.0)
 ├── FEATURE_INVENTORY.md   # Detailed feature inventory and module map
 ├── RELEASE_NOTES.md       # User-facing release notes
 └── AGENTS.md              # Repository packaging, test-isolation, and delivery rules

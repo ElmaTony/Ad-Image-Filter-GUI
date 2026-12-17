@@ -155,6 +155,8 @@ def adapt_workbench(app):
                          1, 2 if narrow else 1)
     app.bot.setFixedHeight(96 if narrow else 60)
     app.local_notice.setVisible(not narrow)
+    if hasattr(app, 'lbl_disposal'):
+        app.lbl_disposal.setVisible(app.width() >= 1200)
     if hasattr(app, 'results_scope'):
         app.results_scope.setVisible(app.width() >= 1020)
     app.status.setMaximumWidth(max(160, app.width() - 410))

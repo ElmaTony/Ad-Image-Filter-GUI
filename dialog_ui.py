@@ -187,7 +187,7 @@ def refresh_dialog_theme(dialog):
         f'QPushButton#dialogClose:hover {{ background:{c(T.T.surface3)}; color:{text}; }}'
         f'QLineEdit {{ background:{c(T.T.surface2)}; color:{text}; border:1px solid {border}; border-radius:7px; padding:7px 10px; selection-background-color:{accent}; }}'
         f'QLineEdit:focus {{ border-color:{accent}; }}'
-        f'QSpinBox {{ background:{c(T.T.surface2)}; color:{text}; border:1px solid {border}; border-radius:6px; padding:5px; }}'
+        f'QSpinBox, QDoubleSpinBox {{ background:{c(T.T.surface2)}; color:{text}; border:1px solid {border}; border-radius:6px; padding:5px; }}'
         f'QScrollArea {{ background:transparent; border:none; margin:0 1px; }}'
         f'QScrollArea > QWidget > QWidget {{ background:transparent; border:none; }}'
         f'QScrollBar:vertical {{ background:transparent; width:8px; margin:4px 2px 4px 0; }}'
@@ -575,15 +575,19 @@ class AboutDialog(WorkbenchDialog):
 class NoticeDialog(WorkbenchDialog):
     def __init__(self, parent, title, content, confirmation=True):
         super().__init__(parent)
-        self.setFixedWidth(540)
+        screen = (parent.screen() if parent else None) or self.screen() or QGuiApplication.primaryScreen()
+        avail_w = screen.availableGeometry().width() if screen is not None else 1024
+        dlg_w = max(320, min(540, avail_w - 40))
+        content_w = max(240, dlg_w - 48)
+        self.setFixedWidth(dlg_w)
         self.header_description = False
         self.viewLayout.addWidget(QLabel(title, self))
         text = QLabel(content, self)
         text.setWordWrap(True)
         text.setTextFormat(Qt.PlainText)
         text.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        text.setFixedWidth(492)
-        text_h = max(48, text.sizeHint().height())
+        text.setMaximumWidth(content_w)
+        text_h = max(48, text.heightForWidth(content_w) if text.hasHeightForWidth() else text.sizeHint().height())
         self.preferred_height = max(210, min(420, 175 + text_h))
         self.viewLayout.addWidget(text)
         self.viewLayout.addStretch()

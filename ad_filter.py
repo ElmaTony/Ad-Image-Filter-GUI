@@ -163,7 +163,10 @@ def normalize_config(user: dict) -> dict:
                 raise ValueError(f'{key} 包含无效规则')
             if not rule['pattern'].strip():
                 raise ValueError(f'{key} 不能包含空正则表达式')
-            re.compile(rule['pattern'])
+            try:
+                re.compile(rule['pattern'])
+            except re.error as exc:
+                raise ValueError(f'{key} 包含无效正则表达式：{exc}') from exc
             if 'label' in rule and not isinstance(rule['label'], str):
                 raise ValueError('规则名称须为文本')
             if key == 'ocr_keywords':
@@ -307,8 +310,26 @@ def normalize_text(s: str) -> str:
 # ---------------------------------------------------------------- 缓存
 class Cache:
     def __init__(self, path: Path):
+        self._path = Path(path)
+        self._is_memory = (str(path) == ':memory:')
+        self._closed = False
+        self.lock = threading.Lock()
+        self.result_version = ''
+        self._writes_since_prune = 0
+        self.conn = None
+        try:
+            self._open_and_init()
+        except sqlite3.DatabaseError as err:
+            msg = str(err).lower()
+            if self._is_memory or 'locked' in msg or 'busy' in msg:
+                raise
+            self._recover_corrupt_db()
+            self._open_and_init()
+
+    def _open_and_init(self):
         # GUI 扫描在多线程里写缓存，允许跨线程 + 程序内锁串行化
-        self.conn = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
+        self.conn = sqlite3.connect(str(self._path) if not self._is_memory else ':memory:',
+                                    timeout=15.0, check_same_thread=False)
         try:
             self.conn.execute("PRAGMA busy_timeout=15000")
             try:
@@ -354,17 +375,56 @@ class Cache:
                 self.conn.execute("ALTER TABLE results_v2 RENAME TO results")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_results_ts ON results(ts)")
             self.conn.commit()
+            self._prune_unlocked()
         except Exception:
-            self.conn.close()
+            if self.conn is not None:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
             raise
-        self.lock = threading.Lock()
-        self.result_version = ''
-        self._writes_since_prune = 0
-        self.prune()
+
+    def _recover_corrupt_db(self):
+        stamp = int(time.time())
+        backup = self._path.with_name(f"{self._path.name}.corrupt.{stamp}")
+        idx = 1
+        while backup.exists():
+            backup = self._path.with_name(f"{self._path.name}.corrupt.{stamp}.{idx}")
+            idx += 1
+        try:
+            if self._path.exists():
+                try:
+                    os.replace(self._path, backup)
+                except OSError:
+                    self._path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(self._path) + suffix)
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _parse_cached_reasons(reasons_raw):
+        if reasons_raw == "[]":
+            return []
+        if not isinstance(reasons_raw, str) or not reasons_raw:
+            return None
+        try:
+            parsed = json.loads(reasons_raw)
+        except (ValueError, TypeError):
+            return None
+        return parsed if isinstance(parsed, list) else None
 
     def close(self):
         with self.lock:
-            self.conn.close()
+            if not self._closed:
+                self._closed = True
+                if self.conn is not None:
+                    self.conn.close()
 
     def __enter__(self):
         return self
@@ -372,36 +432,43 @@ class Cache:
     def __exit__(self, *_exc):
         self.close()
 
+    def _prune_unlocked(self, max_rows: int = 80000, keep_rows: int = 60000):
+        n_res = self.conn.execute("SELECT COUNT(*) FROM results").fetchone()[0]
+        changed = False
+        if n_res > max_rows:
+            drop_n = max(0, n_res - keep_rows)
+            if drop_n:
+                self.conn.execute(
+                    "DELETE FROM results WHERE rowid IN (SELECT rowid FROM results ORDER BY ts ASC LIMIT ?)",
+                    (drop_n,),
+                )
+                changed = True
+        n_hash = self.conn.execute("SELECT COUNT(*) FROM hashes").fetchone()[0]
+        if n_hash > max_rows:
+            drop_h = max(0, n_hash - keep_rows)
+            if drop_h:
+                self.conn.execute(
+                    "DELETE FROM hashes WHERE rowid IN (SELECT rowid FROM hashes ORDER BY rowid ASC LIMIT ?)",
+                    (drop_h,),
+                )
+                changed = True
+        if changed:
+            self.conn.commit()
+
     def prune(self, max_rows: int = 80000, keep_rows: int = 60000):
         """超出容量上限时按时间/写入顺序淘汰最旧缓存，防止本地缓存无限膨胀。"""
         with self.lock:
-            n_res = self.conn.execute("SELECT COUNT(*) FROM results").fetchone()[0]
-            changed = False
-            if n_res > max_rows:
-                drop_n = max(0, n_res - keep_rows)
-                if drop_n:
-                    self.conn.execute(
-                        "DELETE FROM results WHERE rowid IN (SELECT rowid FROM results ORDER BY ts ASC LIMIT ?)",
-                        (drop_n,),
-                    )
-                    changed = True
-            n_hash = self.conn.execute("SELECT COUNT(*) FROM hashes").fetchone()[0]
-            if n_hash > max_rows:
-                drop_h = max(0, n_hash - keep_rows)
-                if drop_h:
-                    self.conn.execute(
-                        "DELETE FROM hashes WHERE rowid IN (SELECT rowid FROM hashes ORDER BY rowid ASC LIMIT ?)",
-                        (drop_h,),
-                    )
-                    changed = True
-            if changed:
-                self.conn.commit()
+            if self._closed:
+                return
+            self._prune_unlocked(max_rows=max_rows, keep_rows=keep_rows)
 
     def check_config_version(self, cfg: dict, enable=None) -> bool:
         """比对当前配置签名，支持多配置签名并存缓存，不互相破坏历史结果。
         返回 True=当前签名与上次一致，False=配置已变更（已切换当前签名）。"""
         h = result_signature(cfg, enable)
         with self.lock:
+            if self._closed:
+                return False
             self.result_version = h
             row = self.conn.execute("SELECT value FROM meta WHERE key='cfg_hash'").fetchone()
             if row and row[0] == h:
@@ -414,6 +481,8 @@ class Cache:
         ver = self.result_version if version is None else version
         norm_p = os.path.normcase(path)
         with self.lock:
+            if self._closed:
+                return None
             if norm_p == path:
                 row = self.conn.execute(
                     "SELECT verdict, score, reasons, ocr_text FROM results WHERE path=? AND size=? AND mtime=? AND cfg_hash=?",
@@ -425,9 +494,11 @@ class Cache:
                     (norm_p, path, size, mtime, ver),
                 ).fetchone()
         if row and row[0] != 'error':
-            reasons_raw = row[2]
+            reasons = self._parse_cached_reasons(row[2])
+            if reasons is None:
+                return None
             return {"verdict": row[0], "score": row[1],
-                    "reasons": [] if reasons_raw == "[]" else json.loads(reasons_raw),
+                    "reasons": reasons,
                     "ocr_text": row[3], "_stat": (size, mtime)}
         return None
 
@@ -449,6 +520,8 @@ class Cache:
             ))
             ph = ",".join("?" * len(query_keys))
             with self.lock:
+                if self._closed:
+                    return out
                 rows = self.conn.execute(
                     f"SELECT path, size, mtime, verdict, score, reasons, ocr_text FROM results WHERE path IN ({ph}) AND cfg_hash=?",
                     query_keys + [ver],
@@ -456,20 +529,24 @@ class Cache:
             for r in rows:
                 if r[3] == 'error':
                     continue
+                reasons = self._parse_cached_reasons(r[5])
+                if reasons is None:
+                    continue
                 candidates = want_by_norm.get(os.path.normcase(r[0]))
                 if not candidates:
                     continue
                 for orig_p, s, m in candidates:
                     if r[1] == s and r[2] == m:
-                        reasons_raw = r[5]
                         out[orig_p] = {"verdict": r[3], "score": r[4],
-                                       "reasons": [] if reasons_raw == "[]" else json.loads(reasons_raw),
+                                       "reasons": reasons,
                                        "ocr_text": r[6], "_stat": (r[1], r[2])}
         return out
 
     def clear_results(self):
         """清空分析结果缓存（识别方式开关变化时必须全量重判，缓存键不含 enable）。"""
         with self.lock:
+            if self._closed:
+                return
             self.conn.execute("DELETE FROM results")
             self.conn.commit()
 
@@ -478,6 +555,8 @@ class Cache:
         norm_p = os.path.normcase(path)
         need_prune = False
         with self.lock:
+            if self._closed:
+                return
             self.conn.execute(
                 "INSERT OR REPLACE INTO hashes VALUES(?,?,?,?)",
                 (norm_p, size, mtime, hash_val if hash_val < (1 << 63) else hash_val - (1 << 64)),
@@ -495,6 +574,8 @@ class Cache:
         rows = [(os.path.normcase(p), s, m, h if h < (1 << 63) else h - (1 << 64)) for p, s, m, h in entries]
         need_prune = False
         with self.lock:
+            if self._closed:
+                return
             self.conn.executemany("INSERT OR REPLACE INTO hashes VALUES(?,?,?,?)", rows)
             self._writes_since_prune += len(rows)
             if self._writes_since_prune >= 2000:
@@ -506,6 +587,8 @@ class Cache:
     def get_hash(self, path: str, size: int, mtime: float):
         norm_p = os.path.normcase(path)
         with self.lock:
+            if self._closed:
+                return None
             if norm_p == path:
                 row = self.conn.execute(
                     "SELECT hash FROM hashes WHERE path=? AND size=? AND mtime=?",
@@ -533,6 +616,8 @@ class Cache:
             ))
             ph = ",".join("?" * len(query_keys))
             with self.lock:
+                if self._closed:
+                    return out
                 rows = self.conn.execute(
                     f"SELECT path, size, mtime, hash FROM hashes WHERE path IN ({ph})", query_keys
                 ).fetchall()
@@ -550,6 +635,8 @@ class Cache:
         norm_p = os.path.normcase(path)
         need_prune = False
         with self.lock:
+            if self._closed:
+                return
             self.conn.execute(
                 "INSERT OR REPLACE INTO results VALUES(?,?,?,?,?,?,?,?,?)",
                 (norm_p, size, mtime, verdict, score, reasons_str, ocr_text, time.time(),
@@ -564,6 +651,8 @@ class Cache:
 
     def commit(self):
         with self.lock:
+            if self._closed:
+                return
             self.conn.commit()
 
 
@@ -1526,12 +1615,13 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
     folder_done: dict[str, int] = {r: 0 for r in folder_total}
     out_q.put(("folders", folder_total))
 
-    def _bump(p_str):
+    def _bump(p_str, *, emit=True):
         r = file_root.get(p_str)
         if r is None:
             return
         folder_done[r] += 1
-        out_q.put(("folder_progress", (r, folder_done[r], folder_total[r])))
+        if emit:
+            out_q.put(("folder_progress", (r, folder_done[r], folder_total[r])))
 
     # —— 缓存秒开：先批量查缓存，命中直接上表，未命中才进分析 ——
     out_q.put(("total", len(files)))
@@ -1543,7 +1633,13 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
     files_to_scan = [p for p in files if str(p) not in cached]
     out_q.put(("cached", len(cached)))  # 通知 UI 缓存命中数
     done = 0
+    dirty_roots: set[str] = set()
     for p in files:
+        if pause is not None and pause.is_set() and dirty_roots:
+            out_q.put(("progress", done))
+            for dr in dirty_roots:
+                out_q.put(("folder_progress", (dr, folder_done[dr], folder_total[dr])))
+            dirty_roots.clear()
         if stopped():
             out_q.put(('cancelled', None))
             return
@@ -1553,11 +1649,24 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
             res["path"] = p_str
             out_q.put(("item", res))
             done += 1
-            out_q.put(("progress", done))
-            _bump(p_str)
+            _bump(p_str, emit=False)
+            r = file_root.get(p_str)
+            if r is not None:
+                dirty_roots.add(r)
+            if done % 64 == 0:
+                out_q.put(("progress", done))
+                for dr in dirty_roots:
+                    out_q.put(("folder_progress", (dr, folder_done[dr], folder_total[dr])))
+                dirty_roots.clear()
             if cancel.is_set():
                 out_q.put(("cancelled", None))
                 return
+    if done:
+        if done % 64 != 0:
+            out_q.put(("progress", done))
+        for dr in dirty_roots:
+            out_q.put(("folder_progress", (dr, folder_done[dr], folder_total[dr])))
+        dirty_roots.clear()
     if not files_to_scan:
         cache.commit()
         out_q.put(("done", None))
@@ -1859,22 +1968,45 @@ def _files_identical(a: Path, b: Path) -> bool:
 
 
 def _safe_move(src: Path, dst: Path) -> None:
+    dst_existed = dst.exists()
     try:
         shutil.move(str(src), str(dst))
     except PermissionError:
         _clear_readonly(src)
         if dst.exists() and src.exists():
-            # 跨盘移动已完成复制但因源文件只读未能删除源文件，或残留半截目标文件
+            # 跨盘移动已完成复制但因源文件只读/占用未能删除源文件，或残留半截目标文件
             try:
                 if os.path.samefile(src, dst):
                     return
-                if _files_identical(src, dst):
+            except OSError:
+                if dst.exists() and src.exists():
+                    raise
+            if _files_identical(src, dst):
+                try:
                     os.remove(src)
                     return
+                except OSError:
+                    if not dst_existed:
+                        try:
+                            _safe_unlink(dst)
+                        except OSError:
+                            pass
+                    raise
+            try:
                 _safe_unlink(dst)
             except OSError:
-                pass
-        shutil.move(str(src), str(dst))
+                if dst.exists() and src.exists():
+                    raise
+        try:
+            shutil.move(str(src), str(dst))
+        except Exception:
+            if not dst_existed and dst.exists() and src.exists():
+                try:
+                    if not os.path.samefile(src, dst):
+                        _safe_unlink(dst)
+                except OSError:
+                    pass
+            raise
     except Exception:
         if dst.exists() and src.exists():
             try:
@@ -1892,6 +2024,26 @@ def _root_label(root_path: Path) -> str:
     return f"盘_{drive}" if drive else "根目录"
 
 
+def _sanitize_dir_component(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]', '_', name).strip(' .')
+    return cleaned or '根目录'
+
+
+def _cleanup_empty_quarantine_dirs(start_dir: Path, quarantine_root: Path) -> None:
+    """还原或删除隔离条目后，逐级清理隔离区内部空目录（绝不删除隔离根目录本身）。"""
+    try:
+        qroot = Path(quarantine_root).resolve()
+        cur = Path(start_dir).resolve()
+    except OSError:
+        return
+    while cur != qroot and cur.is_relative_to(qroot):
+        try:
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
 @_quarantine_serialized(2)
 def apply_quarantine(items: list[dict], roots: list[str], quarantine_root: Path, log_fn,
                      *, dst_out: list[str] | None = None) -> tuple[int, list[str], list[str]]:
@@ -1907,7 +2059,9 @@ def apply_quarantine(items: list[dict], roots: list[str], quarantine_root: Path,
     moved = 0
     ok_paths: list[str] = []
     unresolved_lines: list[str] = list(manifest.get('_unresolved_journal') or [])
-    root_names = {}
+    resolved_roots: list[tuple[str, Path, str]] = []
+    seen_roots: set[str] = set()
+    label_counts: dict[str, int] = {}
     for r in roots:
         try:
             rp = Path(r).resolve()
@@ -1916,7 +2070,31 @@ def apply_quarantine(items: list[dict], roots: list[str], quarantine_root: Path,
             if not clean_r:
                 continue
             rp = Path(os.path.abspath(clean_r))
-        root_names[_norm_root(rp)] = _root_label(rp)
+        nr = _norm_root(rp)
+        nr_ci = os.path.normcase(nr)
+        if nr_ci in seen_roots:
+            continue
+        seen_roots.add(nr_ci)
+        base = _root_label(rp)
+        resolved_roots.append((nr, rp, base))
+        bkey = os.path.normcase(base)
+        label_counts[bkey] = label_counts.get(bkey, 0) + 1
+    root_names = {}
+    used_labels: set[str] = set()
+    for nr, rp, base in resolved_roots:
+        if label_counts[os.path.normcase(base)] <= 1 or not rp.name:
+            label = _sanitize_dir_component(base)
+        else:
+            parent_lbl = rp.parent.name or _root_label(rp.parent)
+            candidate = f"{parent_lbl}_{base}" if parent_lbl else base
+            label = _sanitize_dir_component(candidate)
+        if os.path.normcase(label) in used_labels:
+            idx = 2
+            while os.path.normcase(f"{label}_{idx}") in used_labels:
+                idx += 1
+            label = f"{label}_{idx}"
+        used_labels.add(os.path.normcase(label))
+        root_names[nr] = label
     sorted_roots = sorted(root_names.items(), key=lambda kv: len(kv[0]), reverse=True)
     for it in items:
         src = Path(it["path"])
@@ -1925,7 +2103,13 @@ def apply_quarantine(items: list[dict], roots: list[str], quarantine_root: Path,
         st_size = 0
         lst_size = None
         try:
-            src_abs = Path(os.path.abspath(str(src))) if src.is_symlink() else src.resolve()
+            if src.is_symlink():
+                try:
+                    src_abs = src.parent.resolve() / src.name
+                except OSError:
+                    src_abs = Path(os.path.abspath(str(src)))
+            else:
+                src_abs = src.resolve()
             src_res = str(src_abs)
             root_for = None
             for rp, name in sorted_roots:
@@ -1952,7 +2136,7 @@ def apply_quarantine(items: list[dict], roots: list[str], quarantine_root: Path,
             _safe_move(src, dst)
             manifest['items'].append(entry)
             moved += 1
-            ok_paths.append(str(src))
+            ok_paths.append(it["path"])
             if dst_out is not None:
                 dst_out.append(entry['dst'])
             log_fn({"action": "quarantine", "src": str(src), "dst": str(dst)})
@@ -1978,7 +2162,7 @@ def apply_recycle(items: list[dict], log_fn) -> tuple[int, list[str], list[str]]
     errors, moved, ok_paths = [], 0, []
     for it in items:
         try:
-            send2trash(it["path"])
+            send2trash(os.path.normpath(str(Path(it["path"]))))
             log_fn({"action": "recycle", "src": it["path"]})
             moved += 1
             ok_paths.append(it["path"])
@@ -2106,6 +2290,7 @@ def restore_quarantine_items(quarantine_root: Path, dsts: list[str], log_fn) -> 
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst = _unique_destination(dst, '还原')
                 _safe_move(src, dst)
+                _cleanup_empty_quarantine_dirs(src.parent, root)
                 log_fn({"action": "restore", "dst": str(dst)})
                 restored += 1
             except Exception as e:
@@ -2140,6 +2325,7 @@ def delete_quarantine_items(quarantine_root: Path, dsts: list[str], log_fn) -> t
                 p = Path(it["dst"])
                 if p.exists():
                     _safe_unlink(p)
+                _cleanup_empty_quarantine_dirs(p.parent, root)
                 log_fn({"action": "quarantine_delete", "dst": it["dst"]})
                 deleted += 1
             except Exception as e:
@@ -2168,8 +2354,7 @@ def log_jsonl(entry: dict):
                 raw = LOG_PATH.read_bytes()
                 tail = raw[-_LOG_KEEP_BYTES:]
                 nl = tail.find(b"\n")
-                if nl >= 0:
-                    tail = tail[nl + 1:]
+                tail = tail[nl + 1:] if nl >= 0 else b""
                 tmp = None
                 try:
                     with tempfile.NamedTemporaryFile(mode='wb', dir=LOG_PATH.parent,
@@ -2218,7 +2403,7 @@ def dhash_bits(path: Path, cache: Cache | None = None) -> int | None:
             except Exception:
                 pass
             w, h = im.size
-            if im.mode in ("RGB", "L") and max(w, h) > 400:
+            if im.mode in ("RGB", "L") and max(w, h) > 400 and min(w, h) >= 32:
                 try:
                     im = im.reduce(4)  # 块平均快速降采样：PNG 大图不必全尺寸参与 resize
                 except Exception:

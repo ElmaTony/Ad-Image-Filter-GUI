@@ -1,15 +1,13 @@
-- 开源协议正式变更为 **CC BY-NC 4.0（署名-非商业性使用）**，同步更新「关于」窗口与软件版本属性中的协议说明。
-- 新增隔离区管理关键词搜索（按文件名或原位置实时筛选），自动记住并切回通过浏览打开过的外部隔离目录，并在「全部还原」时自动跳过已丢失文件与给出明确提示。
-- 优化大目录扫描控制：在枚举与去重文件阶段即可即时响应暂停与取消，并在取消扫描后立即锁定操作按钮，防止重复点击。
-- 优化预览与查看大图体验：切换图片时立即清除上一张图残留（或使用已缓存缩略图瞬时占位），缩略图加载失败显示「无法预览」提示，大图窗口不再全局置顶、顶栏显示页码并避让按钮重叠、扩大并统一边缘翻页热区。
-- 修复扫描完成或出错瞬间工作线程尚未退出导致按钮短暂锁死、批处理处置后剩余未处置图片的相似组被误清空、多通道复合命中（极端横条或无链接二维码叠加 OCR 弱词）分值偏低、非 UTF-8 编码二维码被忽略，以及命令面板点击禁用项、Toast 弹窗并发堆叠与 GitHub API 403 限流提示不准确的问题。
-- 强化数据与配置健壮性：拦截空白正则与无效隔离目录配置、防跨盘移动同名冲突误删、支持自动创建缺失的日志目录，并防止对不存在的隔离目录建空文件夹。
+- 新增设置与规则编辑实用控制项：「设置」窗口新增图像边长下限、比例上限与 OCR 高分判定阈值调整，源文件夹列表支持多选后按 Delete / Backspace 移除或双击快速打开目录；「规则」编辑器各标签页新增一键「恢复默认」，测试计算也改为清晰显示小数权重与阈值。
+- 丰富工作台详情与全局快捷操作：右侧详情栏新增文件大小与图片像素分辨率展示；命令面板新增「清除全部筛选」和「打开当前图片所在文件夹」命令，无匹配结果时显示友好提示。
+- 改进隔离区管理与多目录隔离安全：修复搜索过滤状态下删除仅勾选条目时误删隐藏项的隐患，文件处理期间自动禁用关闭与取消按钮避免操作中断；同名的不同源文件夹隔离时自动区分目标子目录防止混淆，全部还原或清除后自动整理空子目录，并确保隔离清单精确保存原始路径。
+- 优化界面适配与浏览体验：缩放主窗口时自动恢复原本被省略的通知提示文本，窄屏下自动收起冗余处置标签并限制提示窗宽度；修复切换视图与分批排序期间的焦点跳动、页码显示与状态栏误覆盖问题；大图查看器在开启「仅查看已勾选」时取消勾选可自动切换至下一张或平滑关闭，后端忙碌时同步屏蔽误触标记。
+- 增强引擎与数据异常恢复能力：缓存数据库损坏时自动备份原文件并重建恢复（坏记录自动降级忽略）；修复跨盘移动被占用文件时遗留冗余副本、无换行超大日志截断、无效正则配置报错识别以及极窄横条图片相似计算报错问题。
 
 ---
 
-- Changed the open-source license to **CC BY-NC 4.0 (Attribution-NonCommercial 4.0 International)**, updated across the About dialog and Windows executable metadata.
-- Added real-time keyword search (by filename or original path) in Quarantine Management, persistent remembering of browsed external quarantine folders, and smart skipping of missing files during **Restore All**.
-- Improved large-folder scan responsiveness with immediate pause and cancel support during directory enumeration and deduplication, plus instant cancel-button locking.
-- Enhanced preview and Lightbox UX: switching items clears stale previews immediately (or shows cached thumbnails while decoding), failed thumbnails display a clear placeholder, and Lightbox no longer forces global always-on-top, shows page numbers without top-bar overlap, and aligns side navigation hit zones.
-- Fixed a scan-completion race condition that could lock controls, preserved remaining similarity groups after partial disposal, fixed combined scoring when long banners or plain QR codes also match weak OCR keywords, prevented non-UTF-8 QR codes from being dropped, and fixed disabled Command Palette clicks, Toast stack caps, and GitHub 403 rate-limit error messages.
-- Improved configuration and file-operation safety: rejected blank regex patterns, prevented accidental deletion on cross-volume move size collisions, ensured log parent directories are created automatically, and avoided creating empty quarantine directories when no records exist.
+- Added practical controls in Settings and Rule Editor: configure minimum side length, aspect ratio cap, and OCR high-score threshold directly in Settings, manage source folders with multi-select Delete/Backspace removal or double-click open, and reset individual tabs back to defaults in Rule Editor with cleaner fractional score/threshold formatting.
+- Enriched detail inspection and Command Palette workflow: the right detail pane now displays file size and pixel dimensions; the Command Palette includes Clear All Filters and Open Folder of Current Image actions plus a helpful empty-match state.
+- Hardened Quarantine safety and folder organization: fixed selective deletion after keyword search so hidden non-matching items are never deleted, disabled dialog close controls while file actions are in flight, prevented folder-name collisions when isolating duplicate directory names from different roots, and cleaned up leftover empty subdirectories after restore or purge.
+- Polished workbench responsiveness and Lightbox review flow: expanding the window automatically restores previously truncated toast text, narrow layouts wrap notification dialogs cleanly and hide non-essential labels, streaming sort/filter updates keep card focus and page indicators stable without clobbering status messages, and unchecking items inside Lightbox's checked-only view smoothly advances or closes while respecting active background locks.
+- Improved scan engine and storage resilience: automatically backs up and rebuilds corrupted local cache databases while skipping malformed entries, avoids orphan file copies when locked cross-volume moves fail, safely rotates huge single-line logs, surfaces clear errors for invalid regex rules, and prevents scaling errors on ultra-thin banners during similarity hashing.

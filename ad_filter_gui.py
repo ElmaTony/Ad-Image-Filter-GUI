@@ -25,12 +25,12 @@ from cds_tokens import T as CDSTT       # 主题类属性（surface / text / bor
 from PySide6.QtCore import (QAbstractListModel, Property, QEvent, QItemSelectionModel, QModelIndex,
                             QObject, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QImage,
-                           QLinearGradient, QPainter, QKeySequence, QPalette, QShortcut,
+                           QLinearGradient, QPainter, QPainterPath, QKeySequence, QPalette, QShortcut,
                            QPen, QPixmap)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QFrame,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDoubleSpinBox, QFileDialog, QFrame,
                                QHBoxLayout,
                                QLabel, QListWidgetItem, QMenu, QPushButton,
-                               QGraphicsOpacityEffect, QStackedWidget,
+                               QGraphicsOpacityEffect, QStackedWidget, QStyle,
                                QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget)
 
 from qfluentwidgets import (CaptionLabel, CheckBox, ComboBox, FluentIcon as FIF, InfoBar,
@@ -43,6 +43,27 @@ from qframelesswindow import FramelessWindow
 
 VERDICT_TEXT = {"ad": "广告", "suspect": "疑似", "error": "异常"}
 CARD_W, CARD_H = 196, 234
+
+
+def _format_file_size(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1048576:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / 1048576:.2f} MB"
+
+
+class _GenQueue:
+    """扫描代次代理队列：仅投递当前活跃扫描代次的事件。"""
+
+    def __init__(self, base_q, generation: int, get_generation):
+        self._base_q = base_q
+        self._generation = generation
+        self._get_generation = get_generation
+
+    def put(self, item, block=True, timeout=None):
+        if self._get_generation() == self._generation:
+            self._base_q.put(item, block=block, timeout=timeout)
 
 
 # ================================================================ 缩略图缓存
@@ -318,9 +339,20 @@ class CardDelegate(QStyledItemDelegate):
             return name
         stem, dot, ext = name.rpartition(".")
         tail = (stem[-6:] + dot + ext) if dot else name[-8:]
-        head_budget = width - fm.horizontalAdvance("…" + tail)
-        head = fm.elidedText(stem if dot else name, Qt.ElideRight, max(10, head_budget))
-        return head + "…" + tail
+        tail_w = fm.horizontalAdvance("…" + tail)
+        head_budget = width - tail_w
+        if head_budget <= 12:
+            return fm.elidedText(name, Qt.ElideMiddle, width)
+        raw_src = stem if dot else name
+        head = fm.elidedText(raw_src, Qt.ElideRight, head_budget)
+        if head.endswith("…"):
+            head = head[:-1]
+        if not head:
+            return fm.elidedText(name, Qt.ElideMiddle, width)
+        res = head + "…" + tail
+        if fm.horizontalAdvance(res) > width:
+            return fm.elidedText(name, Qt.ElideMiddle, width)
+        return res
 
     def paint(self, p, opt, idx):
         if idx.row() >= len(self.model.items):
@@ -351,8 +383,6 @@ class CardDelegate(QStyledItemDelegate):
         except Exception:
             dark = self.dark
         r = QRect(opt.rect).adjusted(5, 5, -5, -5)
-        from PySide6.QtWidgets import QStyle
-        from PySide6.QtGui import QPainterPath
         selected = bool(opt.state & QStyle.StateFlag.State_Selected)
         hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver)
         checked = it["path"] in self.model.checked
@@ -453,23 +483,23 @@ class CardDelegate(QStyledItemDelegate):
         p.setBrush(QColor(18, 18, 20, 208) if dark else QColor(255, 255, 255, 232))
         p.drawRoundedRect(vbr, 9, 9)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(vc))
+        p.setBrush(_qc(vc))
         p.drawEllipse(QRect(vbr.left() + 6, vbr.top() + 6, 6, 6))
-        p.setPen(QColor(vc))
+        p.setPen(_qc(vc))
         p.setFont(self._f_badge)
         p.drawText(QRect(vbr.left() + 14, vbr.top(), vtw + 4, vbr.height()),
                    Qt.AlignLeft | Qt.AlignVCenter, vtext)
 
         # —— 右下角相似组徽标（图片区内）——
         gi = self.model.sim_map.get(it["path"])
-        if gi is not None:
+        if gi is not None and 0 <= gi < len(self.model.sim_groups):
             stxt = f"⟲{len(self.model.sim_groups[gi])}"
             sw = self._fm_badge.horizontalAdvance(stxt) + 12
             sr = QRect(img_r.right() - sw - 5, img_r.bottom() - 21, sw, 17)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(15, 15, 17, 175))
             p.drawRoundedRect(sr, 5, 5)
-            p.setPen(QColor(CDST.c(dark, CDSTT.warn)))
+            p.setPen(_qc(CDST.c(dark, CDSTT.warn)))
             p.setFont(self._f_badge)
             p.drawText(sr, Qt.AlignCenter, stxt)
 
@@ -568,8 +598,12 @@ class FolderChip(QWidget):
 
     def _menu(self, pos):
         menu = QMenu(self)
-        menu.addAction("在资源管理器中打开",
-                       lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.path)))
+        def _open():
+            if Path(self.path).exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(self.path))
+            else:
+                self.app._toast('源文件夹已不存在', ok=False)
+        menu.addAction("在资源管理器中打开", _open)
         menu.addSeparator()
         menu.addAction("移除该文件夹", lambda: self.app.remove_folder(self.path))
         menu.exec(self.mapToGlobal(pos))
@@ -963,11 +997,16 @@ class DisplayLoader(QObject):
     def stop(self):
         self.stopped = True
         self.generation += 1
+        while True:
+            try:
+                self.jobs.get_nowait()
+            except queue.Empty:
+                break
 
     def _work(self):
         while not self.stopped:
             try:
-                generation, path, max_dim = self.jobs.get(timeout=.2)
+                generation, path, max_dim = self.jobs.get(timeout=.05)
             except queue.Empty:
                 continue
             if generation != self.generation or self.stopped:
@@ -1154,10 +1193,17 @@ class Lightbox(QWidget):
         return QRect(52, 66, max(1, self.width() - 104), max(1, self.height() - 136))
 
     def _mark(self, as_ad):
+        if self.app._scan_running() or self.app._disposing or self.app._file_busy:
+            self.app._toast('当前任务完成后才能修改标记', ok=False)
+            return
         if as_ad:
             currently_checked = self.path in getattr(self.app, "checked", ())
             self.app.mark_path(self.path, not currently_checked, toggle_check=True)
             self._sync_mark_btn()
+            if not any(it.get("path") == self.path for it in self.app.model.items):
+                if not self._nav(1) and not self._nav(-1):
+                    self.close()
+                return
             self.update()
             return
         self.app.mark_path(self.path, False)
@@ -1778,6 +1824,7 @@ class App(FramelessWindow):
         self._last_progress = 0
         self._current_file = None
         self._current_root = None
+        self._dim_cache: dict[str, tuple[int, int]] = {}
         self._big_win = None
         self._cache = None  # run_gui 注入；直接构造 App 时为 None，扫描前防御
         self._roots = []   # 不记忆上次的文件夹：每次启动从空列表开始
@@ -1907,13 +1954,21 @@ class App(FramelessWindow):
         if hasattr(self, "status_pill"):
             self._apply_styles()
 
+    def _save_config_safe(self) -> bool:
+        try:
+            af.save_config(self.cfg)
+            return True
+        except OSError as exc:
+            self._toast(f'保存配置失败：{exc}', ok=False)
+            return False
+
     def set_palette(self, palette_id: str, *, save: bool = True):
         """切换主题色盘（宣纸暖陶 2.0 / 石墨画廊 / 翠影青瓷 / 极夜暗房）。"""
         key = CDST.set_palette(palette_id)
         self.palette_name = key
         self.cfg["ui_palette"] = key
         if save:
-            af.save_config(self.cfg)
+            self._save_config_safe()
         self._apply_theme()
         palette = getattr(self, "_palette", None)
         if palette is not None:
@@ -1933,7 +1988,7 @@ class App(FramelessWindow):
         self.density = key
         self.cfg["ui_density"] = key
         if save:
-            af.save_config(self.cfg)
+            self._save_config_safe()
         spec = CDST.density_spec(key)
         if hasattr(self, "delegate"):
             self.delegate.set_density(key)
@@ -2035,7 +2090,7 @@ class App(FramelessWindow):
         setTheme(new)
         self.theme = "dark" if new == Theme.DARK else "light"
         self.cfg["ui_theme"] = self.theme
-        af.save_config(self.cfg)
+        self._save_config_safe()
         self._apply_theme()
         palette = getattr(self, "_palette", None)
         if palette is not None:
@@ -2396,7 +2451,11 @@ class App(FramelessWindow):
         if not (0 <= row < len(self.model.items)):
             return self
         path = self.model.items[row]["path"]
-        folder = str(Path(path).parent)
+        folder_path = Path(path).parent
+        if not folder_path.exists():
+            self._toast('源文件夹已不存在', ok=False)
+            return self
+        folder = str(folder_path)
         try:
             # explorer /select 高亮目标文件；使用紧邻逗号的无空格参数串以兼容含空格/逗号文件名
             if os.name == 'nt' and Path(path).exists():
@@ -2478,8 +2537,10 @@ class App(FramelessWindow):
                 self.model.checked.discard(p)
                 if hasattr(self, "_stat_cache"):
                     self._stat_cache.pop(p, None)
+                if hasattr(self, "_dim_cache"):
+                    self._dim_cache.pop(p, None)
             self.checked = self.model.checked
-            self._apply_similar(self.similar_groups)
+            self._apply_similar(self.similar_groups, update_status=False)
         for key in list(self._folder_totals):
             if os.path.normcase(af._norm_root(key)) in removed_keys:
                 self._folder_totals.pop(key, None)
@@ -2509,11 +2570,14 @@ class App(FramelessWindow):
         if not self.similar_groups:
             self.set_status("未发现相似组（或聚类尚未完成）")
             return self
+        if len(self._item_by_path) != len(self.items):
+            self._rebuild_item_index()
         n = 0
         for g in self.similar_groups:
             for p in g:
-                self.model.checked.add(p)
-                n += 1
+                if p in self._item_by_path:
+                    self.model.checked.add(p)
+                    n += 1
         self.checked = self.model.checked
         self._selection_updated()
         self.set_status(f"已勾选 {n} 张相似图（{len(self.similar_groups)} 组）")
@@ -2576,6 +2640,9 @@ class App(FramelessWindow):
         idle = not scanning and not busy
         has_items = bool(self.model.items)
         has_checked = any(it["path"] in self.checked for it in self.items) if self.checked else False
+        has_filtered = (self._selected_only or self.f_verdict.currentIndex() != 0
+                        or self.f_reason.currentIndex() != 0 or bool(self.f_search.text()))
+        cur_row = self.grid.currentIndex().row() if hasattr(self, "grid") else -1
         cmds = [
             ('添加文件夹', self.add_folder, idle),
             ('扫描设置', self.open_config, idle),
@@ -2586,6 +2653,8 @@ class App(FramelessWindow):
             ("全选 / 取消全选", self.select_all, has_items),
             ("反选", self.invert_sel, has_items),
             ("清除选择", self.clear_sel, has_checked),
+            ("清除全部筛选", self.clear_filters, has_filtered),
+            ("打开当前图片所在文件夹", lambda r=cur_row: self.open_item_folder(r), 0 <= cur_row < len(self.model.items)),
             ("选相似组", self.select_similar_groups, bool(self.similar_groups)),
             ("执行处置", self.execute_disposal, idle and has_checked),
             ("撤销上次隔离处置", self.undo_disposal, idle and bool(self._undo_batch)),
@@ -2769,15 +2838,33 @@ class App(FramelessWindow):
             self._info("提示", "至少启用一种识别方式")
             return
         if self._cache is None:
-            self._cache = af.Cache(af.CACHE_PATH)
+            try:
+                self._cache = af.Cache(af.CACHE_PATH)
+            except Exception as exc:
+                self._info('缓存初始化失败', str(exc))
+                return
         self.cfg["disposal"] = self._current_disposal()
         self.cfg["_last_enable"] = dict(enable)
         try:
             self._cache.check_config_version(self.cfg, enable)
         except Exception:
             pass
-        af.save_config(self.cfg)
+        self._save_config_safe()
         self._scan_generation += 1
+        scan_gen = self._scan_generation
+        _scan_kinds = {'total', 'cached', 'current', 'folders', 'folder_progress',
+                       'item', 'progress', 'cancelled', 'done', 'scan_error'}
+        kept_events = []
+        while True:
+            try:
+                ev_item = self.scan_q.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(ev_item, tuple) and len(ev_item) >= 1 and ev_item[0] in _scan_kinds:
+                continue
+            kept_events.append(ev_item)
+        for ev_item in kept_events:
+            self.scan_q.put(ev_item)
         self._cached_count = 0
         self.cancel.clear()
         self.pause.clear()
@@ -2816,6 +2903,7 @@ class App(FramelessWindow):
         self._current_file = None
         self._current_root = None
         self._stat_cache = {}
+        self._dim_cache = {}
         self._scan_t0 = time.monotonic()
         self.btn_scan.setEnabled(False)
         self.dot.set_state("running")
@@ -2824,9 +2912,10 @@ class App(FramelessWindow):
         self._last_progress = 0
         self.progress.setValue(0)
         self.folder_bar.update_progress()
+        scan_out_q = _GenQueue(self.scan_q, scan_gen, lambda: self._scan_generation)
         self.scan_thread = threading.Thread(
             target=af.scan_worker,
-            args=(roots, copy.deepcopy(self.cfg), enable, self._cache, self.scan_q, self.cancel, self.pause),
+            args=(roots, copy.deepcopy(self.cfg), enable, self._cache, scan_out_q, self.cancel, self.pause),
             daemon=True)
         self._scan_active = True
         self.scan_thread.start()
@@ -3200,7 +3289,13 @@ class App(FramelessWindow):
             for it in add:
                 self._ensure_folder_label(it, norm_roots, root_names)
             if self.f_sort.currentIndex() != 0:
+                cur = self._current_item()
+                cur_path = cur["path"] if cur else None
                 self.model.reset_items(self._sorted_items(self.model.items + add))
+                if cur_path:
+                    new_row = next((i for i, it in enumerate(self.model.items) if it["path"] == cur_path), -1)
+                    if new_row >= 0:
+                        self.grid.setCurrentIndex(self.model.index(new_row, 0))
             else:
                 start = len(self.model.items)
                 self.model.beginInsertRows(QModelIndex(), start, start + len(add) - 1)
@@ -3208,6 +3303,9 @@ class App(FramelessWindow):
                 self.model.endInsertRows()
             self.grid.itemDelegate().note_birth([x["path"] for x in add])
             self._update_count_label()
+            if getattr(self, "_preview_path", None) and self._current_item() is not None:
+                row = self.grid.currentIndex().row()
+                self.preview_index.setText(f'{row + 1} / {len(self.model.items)}' if row >= 0 else f'— / {len(self.model.items)}')
             return True
         return False
 
@@ -3305,6 +3403,7 @@ class App(FramelessWindow):
         return it
 
     def refresh(self):
+        self._pending_rows.clear()
         self._rebuild_item_index()
         self._review_totals = {v: 0 for v in ('ad', 'suspect', 'error')}
         norm_roots = [af._norm_root(r) for r in self.get_roots()] if self.items else None
@@ -3574,9 +3673,19 @@ class App(FramelessWindow):
         fm = QFontMetrics(self.detail_path.font())
         self.detail_path.setText(fm.elidedText(path, Qt.ElideMiddle, max(140, self.detail.width() - 40)))
         self.detail_path.setToolTip(path)
-        row = self.grid.currentIndex().row()
-        self.preview_index.setText(f'{row + 1} / {len(self.model.items)}')
-        info = f"判定证据 · {VERDICT_TEXT.get(it['verdict'], it['verdict'])} · 规则得分 {it['score']:.0f}\n"
+        row = next((i for i, item in enumerate(self.model.items) if item["path"] == path), -1)
+        if row < 0:
+            row = self.grid.currentIndex().row()
+        self.preview_index.setText(f'{row + 1} / {len(self.model.items)}' if row >= 0 else f'— / {len(self.model.items)}')
+        meta_parts = []
+        st = self._stat(path)
+        if st is not None:
+            meta_parts.append(_format_file_size(st[0]))
+        dims = getattr(self, "_dim_cache", {}).get(path)
+        if dims and dims[0] > 0 and dims[1] > 0:
+            meta_parts.append(f"{dims[0]} × {dims[1]}")
+        info = f"文件信息 · {' · '.join(meta_parts)}\n" if meta_parts else ""
+        info += f"判定证据 · {VERDICT_TEXT.get(it['verdict'], it['verdict'])} · 规则得分 {it['score']:.0f}\n"
         reason_lines = []
         for h in it["reasons"]:
             lbl = h.get("label", "")
@@ -3597,6 +3706,7 @@ class App(FramelessWindow):
         self._paint_detail_badge(it)
 
     def _flush_preview(self):
+        self._preview_timer.stop()
         path = self._pending_preview
         if not path:
             return
@@ -3628,12 +3738,19 @@ class App(FramelessWindow):
         self._preview_loader.request(path, int(round(max(tw, th, 720) * dpr)))
 
     def _preview_loaded(self, result):
-        generation, path, data, w, h, _, _, error = result
+        generation, path, data, w, h, original, _, error = result
         if generation != self._preview_loader.generation or path != self._preview_path:
             return
+        if isinstance(original, (tuple, list)) and len(original) == 2 and original[0] > 0 and original[1] > 0:
+            if not hasattr(self, "_dim_cache"):
+                self._dim_cache = {}
+            self._dim_cache[path] = (int(original[0]), int(original[1]))
         if data is None:
             self._on_preview_err((path, error))
             return
+        it = self._get_item(path)
+        if it is not None:
+            self._refresh_detail_text(it)
         dpr = max(1.0, min(3.0, float(self.devicePixelRatioF())))
         tw = max(1, int(round(max(200, self.preview.width() - 6) * dpr)))
         th = max(1, int(round(max(120, self.preview.height() - 6) * dpr)))
@@ -3777,13 +3894,15 @@ class App(FramelessWindow):
             self.checked = self.model.checked
             if hasattr(self, "_stat_cache"):
                 self._stat_cache.pop(gone, None)
+            if hasattr(self, "_dim_cache"):
+                self._dim_cache.pop(gone, None)
             self.refresh()
             self._reload_reason_filter()
             self._log(f"标记保留：{name}")
         if as_ad:
             self.step(1)
         else:
-            self._apply_similar(self.similar_groups)
+            self._apply_similar(self.similar_groups, update_status=False)
         return self
 
     def mark_path(self, path, as_ad, *, toggle_check=False):
@@ -3815,9 +3934,11 @@ class App(FramelessWindow):
             self.checked = self.model.checked
             if hasattr(self, "_stat_cache"):
                 self._stat_cache.pop(path, None)
+            if hasattr(self, "_dim_cache"):
+                self._dim_cache.pop(path, None)
             self.refresh()
             self._reload_reason_filter()
-            self._apply_similar(self.similar_groups)
+            self._apply_similar(self.similar_groups, update_status=False)
             self._log(f"标记保留：{Path(path).name}")
         return self
 
@@ -4088,7 +4209,19 @@ class App(FramelessWindow):
 
 # ================================================================ 配置弹窗
 class FolderDropList(ListWidget):
-    """可拖入文件夹的列表。"""
+    """可拖入文件夹并支持键盘删除的列表。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            for it in list(self.selectedItems()):
+                self.takeItem(self.row(it))
+            e.accept()
+            return
+        super().keyPressEvent(e)
 
     def dragEnterEvent(self, e):
         if af.collect_dirs(e.mimeData()):
@@ -4148,6 +4281,7 @@ class ConfigDialog(WorkbenchDialog):
         self.folder_list.setMinimumHeight(210)
         self.folder_list.setTextElideMode(Qt.ElideMiddle)
         self.folder_list.setAcceptDrops(True)
+        self.folder_list.itemDoubleClicked.connect(self._open_folder_item)
         folder_layout.addWidget(self.folder_list, 1)
         frow = QHBoxLayout()
         b_add = TransparentPushButton(FIF.FOLDER_ADD, "添加文件夹", self.widget)
@@ -4212,6 +4346,36 @@ class ConfigDialog(WorkbenchDialog):
         advanced.addStretch()
         limit = min(os.cpu_count() or 4, 16)
         recognition_layout.addLayout(advanced)
+
+        thresholds_row = QHBoxLayout()
+        thresholds_row.setSpacing(10)
+        thresholds_row.addWidget(CaptionLabel('最小短边(px)', self.widget))
+        self.shape_min_side = QSpinBox(self.widget)
+        self.shape_min_side.setRange(1, 100000)
+        self.shape_min_side.setValue(int(cfg.get('shape', {}).get('min_side', 300)))
+        self.shape_min_side.setToolTip('宽或高小于该像素值的图片标为疑似')
+        thresholds_row.addWidget(self.shape_min_side)
+
+        thresholds_row.addWidget(CaptionLabel('横条长宽比', self.widget))
+        self.shape_max_ratio = QDoubleSpinBox(self.widget)
+        self.shape_max_ratio.setDecimals(1)
+        self.shape_max_ratio.setSingleStep(0.5)
+        self.shape_max_ratio.setRange(1.0, 100.0)
+        self.shape_max_ratio.setValue(float(cfg.get('shape', {}).get('max_ratio_hard', 8.0)))
+        self.shape_max_ratio.setToolTip('横向长宽比达到该阈值时记疑并继续查找证据')
+        thresholds_row.addWidget(self.shape_max_ratio)
+
+        thresholds_row.addWidget(CaptionLabel('OCR广告阈值', self.widget))
+        self.ocr_score_high = QDoubleSpinBox(self.widget)
+        self.ocr_score_high.setDecimals(1)
+        self.ocr_score_high.setSingleStep(0.5)
+        self.ocr_score_high.setRange(0.5, 1000.0)
+        self.ocr_score_high.setValue(float(cfg.get('ocr', {}).get('score_high', 6.0)))
+        self.ocr_score_high.setToolTip('OCR 命中总分达到该阈值时直接判为广告')
+        thresholds_row.addWidget(self.ocr_score_high)
+        thresholds_row.addStretch(1)
+        recognition_layout.addLayout(thresholds_row)
+
         recognition_layout.addWidget(CaptionLabel(f'本机实际并行上限 {limit} 线程', self.widget))
         recognition_layout.addWidget(b_rules, 0, Qt.AlignLeft)
         recognition_layout.addStretch()
@@ -4297,6 +4461,9 @@ class ConfigDialog(WorkbenchDialog):
         self.cb_ocr.setChecked(cfg['ocr']['enabled'])
         self.cb_sim.setChecked(cfg['phash']['enabled'])
         self.sim_threshold.setValue(int(cfg['phash']['threshold']))
+        self.shape_min_side.setValue(int(cfg['shape']['min_side']))
+        self.shape_max_ratio.setValue(float(cfg['shape']['max_ratio_hard']))
+        self.ocr_score_high.setValue(float(cfg['ocr']['score_high']))
         self.ocr_scope.setCurrentIndex(int(bool(cfg['ocr']['full_image_if_nothing'])))
         self.cb_workers.setCurrentIndex(max(0, min(15, int(cfg['workers']) - 1)))
         self.quarantine_path.setText(cfg.get('quarantine_dir', ''))
@@ -4313,6 +4480,9 @@ class ConfigDialog(WorkbenchDialog):
         data['qr']['enabled'] = self.cb_qr.isChecked()
         data['ocr']['enabled'] = self.cb_ocr.isChecked()
         data['ocr']['full_image_if_nothing'] = self.ocr_scope.currentIndex() == 1
+        data['ocr']['score_high'] = round(float(self.ocr_score_high.value()), 2)
+        data['shape']['min_side'] = self.shape_min_side.value()
+        data['shape']['max_ratio_hard'] = round(float(self.shape_max_ratio.value()), 2)
         data['phash'].update(enabled=self.cb_sim.isChecked(), threshold=self.sim_threshold.value())
         data['workers'] = self.cb_workers.currentIndex() + 1
         data['quarantine_dir'] = self.quarantine_path.text().strip()
@@ -4320,6 +4490,13 @@ class ConfigDialog(WorkbenchDialog):
         data['ui_theme'] = 'dark' if self.cb_theme.currentIndex() == 1 else 'light'
         data['ui_density'] = self._density_keys[max(0, self.cb_density.currentIndex())]
         return data
+
+    def _open_folder_item(self, item):
+        p = item.data(Qt.UserRole) or item.text()
+        if p and Path(p).exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+        else:
+            self.app._toast('文件夹已不存在', ok=False)
 
     def _choose_quarantine(self):
         directory = QFileDialog.getExistingDirectory(self, '选择隔离目录', self.quarantine_path.text())
@@ -4542,9 +4719,9 @@ class RuleEditorLite(WorkbenchDialog):
 
         self.pivot = Pivot(self.widget)
         self._pages = {
-            "filename_rules": self._rule_page(cfg_ref.get("filename_rules", []), False, "文件名规则"),
-            "ocr_keywords": self._rule_page(cfg_ref.get("ocr_keywords", []), True, "OCR 词库"),
-            "whitelist_rules": self._rule_page(cfg_ref.get("whitelist_rules", []), False, "白名单"),
+            "filename_rules": self._rule_page(cfg_ref.get("filename_rules", []), False, "文件名规则", "filename_rules"),
+            "ocr_keywords": self._rule_page(cfg_ref.get("ocr_keywords", []), True, "OCR 词库", "ocr_keywords"),
+            "whitelist_rules": self._rule_page(cfg_ref.get("whitelist_rules", []), False, "白名单", "whitelist_rules"),
             "tester": self._tester_page(),
         }
         for key, pg in self._pages.items():
@@ -4568,7 +4745,7 @@ class RuleEditorLite(WorkbenchDialog):
         style_dialog(self)
         self.pivot.setCurrentItem(keys[0])
 
-    def _rule_page(self, rules, with_weight, label):
+    def _rule_page(self, rules, with_weight, label, rule_key):
         from PySide6.QtWidgets import QHeaderView, QTableWidgetItem
         page = QWidget(self.widget)
         lay = QVBoxLayout(page)
@@ -4610,10 +4787,30 @@ class RuleEditorLite(WorkbenchDialog):
                 t.removeRow(r)
         btn_del.clicked.connect(_delete_rows)
         row.addWidget(btn_del)
+        btn_reset = TransparentPushButton(FIF.SYNC, "恢复默认", page)
+        btn_reset.setToolTip(f"将{label}重置为软件预设（需点击「保存规则」才写入配置）")
+        btn_reset.clicked.connect(lambda: self._reset_rule_page(t, with_weight, label, rule_key))
+        row.addWidget(btn_reset)
         row.addStretch(1)
         lay.addLayout(row)
         t.setMinimumHeight(260)
         return {"page": page, "table": t, "weight": with_weight, "label": label}
+
+    def _reset_rule_page(self, t, with_weight, label, rule_key):
+        from PySide6.QtWidgets import QTableWidgetItem
+        parent = self.parentWidget()
+        app_win = getattr(parent, "app", parent) if parent is not None else None
+        if app_win is not None and hasattr(app_win, "_ask"):
+            if not app_win._ask("恢复默认规则", f"将「{label}」恢复为默认预设？\n（点击「保存规则」后生效，关闭窗口可放弃）"):
+                return
+        self._commit_table_edits(t)
+        defaults = af.DEFAULT_CONFIG.get(rule_key, [])
+        t.setRowCount(len(defaults))
+        for r, rule in enumerate(defaults):
+            t.setItem(r, 0, QTableWidgetItem(str(rule.get("pattern", ""))))
+            t.setItem(r, 1, QTableWidgetItem(str(rule.get("label", ""))))
+            if with_weight:
+                t.setItem(r, 2, QTableWidgetItem(str(rule.get("weight", 1))))
 
     @staticmethod
     def _commit_table_edits(t):
@@ -4737,14 +4934,14 @@ class RuleEditorLite(WorkbenchDialog):
         elif fn_hits:
             vtext = "广告（文件名规则命中）"
         elif score >= high:
-            vtext = f"广告（{score:.0f} ≥ 阈值 {high:.0f}）"
+            vtext = f"广告（{score:g} ≥ 阈值 {high:g}）"
         elif hits:
-            vtext = f"疑似（词库命中，{score:.0f} 未达到广告阈值 {high:.0f}）"
+            vtext = f"疑似（词库命中，{score:g} 未达到广告阈值 {high:g}）"
         else:
             vtext = "正常（词库未命中）"
 
         lines.append(f"判定：{vtext}")
-        lines.append(f"OCR 得分：{score:.0f}（广告 ≥{high:.0f}；低于广告阈值的词库命中记疑似）")
+        lines.append(f"OCR 得分：{score:g}（广告 ≥{high:g}；低于广告阈值的词库命中记疑似）")
         if wl_hits:
             lines.append("\n白名单命中：")
             lines += [f"  · {h['label']}（{h['detail']}）" for h in wl_hits]
@@ -5039,6 +5236,7 @@ class QuarantineDialog(WorkbenchDialog):
                 self.locations.addItem(normalized)
                 existing_idx = self.locations.count() - 1
             if self.locations.currentIndex() == existing_idx:
+                self.q_root = resolved
                 self.reload()
             else:
                 self.locations.setCurrentIndex(existing_idx)
@@ -5106,12 +5304,14 @@ class QuarantineDialog(WorkbenchDialog):
             t.setItem(r, 2, self._QTI(e.get("time", "")))
             t.setItem(r, 3, self._QTI("已隔离" if e.get("exists") else "文件丢失"))
         self.lbl_path.setText(f"{self.q_root}   ·   {len(self.entries)} 项")
-        for b in (self.locations, self.btn_browse, self.btn_rf):
-            b.setEnabled(not self.app._file_busy)
+        for b in (self.locations, self.btn_browse, self.btn_rf,
+                  self.cancelButton, getattr(self, 'closeButton', None)):
+            if b is not None:
+                b.setEnabled(not self.app._file_busy)
         self._filter()
 
     def _selected_dsts(self):
-        rows = {i.row() for i in self.table.selectedIndexes()}
+        rows = {i.row() for i in self.table.selectedIndexes() if not self.table.isRowHidden(i.row())}
         return [self.entries[r]["dst"] for r in sorted(rows) if r < len(self.entries)]
 
     def _run(self, fn, dsts, verb):
@@ -5119,8 +5319,10 @@ class QuarantineDialog(WorkbenchDialog):
             return
         self.app._file_busy = True
         self.app._sync_actions()
-        for b in (self.btn_rs, self.btn_dl, self.btn_ra, self.locations, self.btn_browse, self.btn_rf):
-            b.setEnabled(False)
+        for b in (self.btn_rs, self.btn_dl, self.btn_ra, self.locations, self.btn_browse, self.btn_rf,
+                  self.cancelButton, getattr(self, 'closeButton', None)):
+            if b is not None:
+                b.setEnabled(False)
         q_root = self.q_root
         dst_set = set(dsts)
         affected_srcs = [e["src"] for e in self.entries if e.get("dst") in dst_set and e.get("src")]
@@ -5223,7 +5425,7 @@ def run_gui(return_app=False):
         try:
             if app.scan_thread and app.scan_thread.is_alive():
                 app.cancel.set()
-                app.scan_thread.join(timeout=1.5)
+                app.scan_thread.join(timeout=3.0)
         except Exception:
             pass
         try:

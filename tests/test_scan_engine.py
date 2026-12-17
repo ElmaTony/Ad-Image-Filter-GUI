@@ -784,6 +784,131 @@ class ScanEngineTests(unittest.TestCase):
         self.assertTrue(nested_log.exists())
         self.assertEqual(json.loads(nested_log.read_text(encoding='utf-8').splitlines()[-1])['action'], 'test_create_parent')
 
+    def test_cache_recovers_corrupt_db_ignores_bad_rows_and_guards_closed(self):
+        db_path = self.root / 'corrupt_cache.db'
+        db_path.write_bytes(b'NOT A SQLITE DATABASE HEADER')
+        wal_path = Path(str(db_path) + '-wal')
+        shm_path = Path(str(db_path) + '-shm')
+        wal_path.write_bytes(b'stale wal')
+        shm_path.write_bytes(b'stale shm')
+        cache = af.Cache(db_path)
+        try:
+            self.assertTrue(any(p.name.startswith('corrupt_cache.db.corrupt.') for p in self.root.iterdir()))
+            self.assertTrue(not wal_path.exists() or wal_path.read_bytes() != b'stale wal')
+            self.assertTrue(not shm_path.exists() or shm_path.read_bytes() != b'stale shm')
+            cache.check_config_version(self.cfg, self.enable)
+            cache.put('ok.jpg', 100, 1.0, 'ad', 90, [{'type': 'filename', 'label': '规则'}], '')
+            cache.conn.execute(
+                "INSERT OR REPLACE INTO results VALUES(?,?,?,?,?,?,?,?,?)",
+                (af.os.path.normcase('bad_json.jpg'), 100, 1.0, 'ad', 90, '{broken', '', time.time(), cache.result_version),
+            )
+            cache.conn.execute(
+                "INSERT OR REPLACE INTO results VALUES(?,?,?,?,?,?,?,?,?)",
+                (af.os.path.normcase('bad_type.jpg'), 100, 1.0, 'ad', 90, '{"not":"list"}', '', time.time(), cache.result_version),
+            )
+            cache.commit()
+            self.assertIsNotNone(cache.get('ok.jpg', 100, 1.0))
+            self.assertIsNone(cache.get('bad_json.jpg', 100, 1.0))
+            self.assertIsNone(cache.get('bad_type.jpg', 100, 1.0))
+            batch = cache.get_batch([('ok.jpg', 100, 1.0), ('bad_json.jpg', 100, 1.0), ('bad_type.jpg', 100, 1.0)])
+            self.assertEqual(list(batch.keys()), ['ok.jpg'])
+        finally:
+            cache.close()
+        self.assertFalse(wal_path.exists())
+        cache.close()
+        self.assertIsNone(cache.get('ok.jpg', 100, 1.0))
+        self.assertEqual(cache.get_batch([('ok.jpg', 100, 1.0)]), {})
+        self.assertIsNone(cache.get_hash('ok.jpg', 100, 1.0))
+        self.assertEqual(cache.get_hashes_batch([('ok.jpg', 100, 1.0)]), {})
+        self.assertFalse(cache.check_config_version(self.cfg, self.enable))
+        cache.put('after_close.jpg', 10, 1.0, 'clean', 0, [], '')
+        cache.put_hash('after_close.jpg', 10, 1.0, 123)
+        cache.put_hashes_batch([('after_close.jpg', 10, 1.0, 123)])
+        cache.clear_results()
+        cache.prune()
+        cache.commit()
+
+    def test_safe_move_cleans_orphan_copy_when_locked_without_second_copy(self):
+        src = self.root / 'locked_src.bin'
+        dst = self.root / 'orphan_dst.bin'
+        src.write_bytes(b'locked-payload')
+        calls = []
+
+        def copy_then_fail(s, d):
+            calls.append((s, d))
+            Path(d).write_bytes(Path(s).read_bytes())
+            raise PermissionError('source file in use')
+
+        orig_remove = af.os.remove
+
+        def remove_fail_src_only(target, *args, **kwargs):
+            if Path(target) == src:
+                raise PermissionError('locked')
+            return orig_remove(target, *args, **kwargs)
+
+        with patch.object(af.shutil, 'move', side_effect=copy_then_fail), \
+                patch.object(af.os, 'remove', side_effect=remove_fail_src_only):
+            with self.assertRaises(PermissionError):
+                af._safe_move(src, dst)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(src.exists())
+        self.assertFalse(dst.exists())
+
+    def test_quarantine_disambiguates_duplicate_roots_preserves_ok_paths_and_cleans_empty_dirs(self):
+        root_a = self.root / 'GroupA' / 'Photos'
+        root_b = self.root / 'GroupB' / 'Photos'
+        (root_a / 'sub').mkdir(parents=True)
+        (root_b / 'sub').mkdir(parents=True)
+        pa = root_a / 'sub' / 'a.jpg'
+        pb = root_b / 'sub' / 'b.jpg'
+        pa.write_bytes(b'aaa')
+        pb.write_bytes(b'bbb')
+        qdir = self.root / 'q_dedup'
+        dst_out = []
+        raw_paths = [str(pa), str(pb)]
+        moved, errors, ok_paths = af.apply_quarantine(
+            [{'path': raw_paths[0]}, {'path': raw_paths[1]}],
+            [str(root_a), str(root_b)],
+            qdir,
+            lambda _: None,
+            dst_out=dst_out,
+        )
+        self.assertEqual((moved, errors), (2, []))
+        self.assertEqual(ok_paths, raw_paths)
+        rel_parents = {Path(d).relative_to(qdir).parts[0] for d in dst_out}
+        self.assertEqual(rel_parents, {'GroupA_Photos', 'GroupB_Photos'})
+
+        self.assertEqual(af.restore_quarantine_items(qdir, [dst_out[0]], lambda _: None), (1, []))
+        self.assertTrue(pa.exists())
+        self.assertFalse((qdir / 'GroupA_Photos').exists())
+        self.assertEqual(af.delete_quarantine_items(qdir, [dst_out[1]], lambda _: None), (1, []))
+        self.assertFalse((qdir / 'GroupB_Photos').exists())
+        self.assertTrue(qdir.exists())
+
+    def test_dhash_skips_reduce_on_thin_banner_log_truncates_single_long_line_and_bad_regex_raises_value_error(self):
+        banner = self.root / 'thin_banner.png'
+        im = Image.new('RGB', (1600, 20), (40, 60, 80))
+        ImageDraw.Draw(im).rectangle((0, 0, 700, 20), fill=(220, 210, 180))
+        im.save(banner)
+        bits = af.dhash_bits(banner)
+        self.assertIsNotNone(bits)
+        with patch.object(Image.Image, 'reduce', side_effect=AssertionError('thin banner must not reduce')):
+            bits_no_reduce = af.dhash_bits(banner)
+        self.assertEqual(bits, bits_no_reduce)
+
+        log_file = self.root / 'long_single.jsonl'
+        log_file.write_bytes(b'x' * 500)  # 无换行符
+        with patch.object(af, 'LOG_PATH', log_file), \
+                patch.object(af, '_LOG_MAX_BYTES', 200), \
+                patch.object(af, '_LOG_KEEP_BYTES', 100):
+            af.log_jsonl({'action': 'clean_after_long'})
+        lines = log_file.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])['action'], 'clean_after_long')
+
+        with self.assertRaises(ValueError):
+            af.normalize_config({'filename_rules': [{'pattern': '([bad', 'label': 'x'}]})
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

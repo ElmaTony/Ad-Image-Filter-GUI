@@ -1,6 +1,9 @@
 # ---- 运行时缓存 / 日志 / 用户配置 ----
 ad_filter_cache.db
 ad_filter_cache.db-journal
+ad_filter_cache.db-wal
+ad_filter_cache.db-shm
+ad_filter_cache.db.corrupt.*
 selftest_cache.db
 bench_cache.db
 ad_filter_log.jsonl
@@ -10,6 +13,8 @@ ad_filter_config.json
 .ad-filter-journal.jsonl
 _广告隔离*/
 *.db-journal
+*.db-wal
+*.db-shm
 
 # ---- 构建产物 ----
 广告图过滤.exe
