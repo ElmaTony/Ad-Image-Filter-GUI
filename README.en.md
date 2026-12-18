@@ -179,7 +179,7 @@ ad-filter-gui/
 ├── scripts/               # Versioning, PyInstaller packaging, and GitHub release scripts
 ├── tests/                 # Unit tests, accuracy/speed benchmarks, E2E tests, and UI pixel audit
 ├── docs/                  # Screenshots, workbench spec, and review/benchmark reports
-├── VERSION                # Current SemVer version string (e.g., 1.9.0)
+├── VERSION                # Current SemVer version string (e.g., 1.9.1)
 ├── FEATURE_INVENTORY.md   # Detailed feature inventory and module map
 ├── RELEASE_NOTES.md       # User-facing release notes
 └── AGENTS.md              # Repository packaging, test-isolation, and delivery rules

@@ -86,9 +86,12 @@ class WorkbenchDialog(QDialog):
         row.addStretch()
         self.cancelButton = PushButton('取消', self.footer)
         self.yesButton = PrimaryPushButton('确定', self.footer)
+        self._enter_confirms = False
         for button in (self.cancelButton, self.yesButton):
             button.setMinimumWidth(96)
             button.setFixedHeight(36)
+            button.setAutoDefault(False)
+            button.setDefault(False)
         row.addWidget(self.cancelButton)
         row.addWidget(self.yesButton)
         self.vBoxLayout.addWidget(self.footer)
@@ -97,6 +100,21 @@ class WorkbenchDialog(QDialog):
         self._escape = QShortcut(QKeySequence('Esc'), self)
         self._escape.setContext(Qt.WidgetWithChildrenShortcut)
         self._escape.activated.connect(self.reject)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and event.modifiers() in (Qt.NoModifier, Qt.KeypadModifier):
+            fw = self.focusWidget()
+            if isinstance(fw, QPushButton) and fw.isVisible() and fw.isEnabled():
+                fw.click()
+                event.accept()
+                return
+            if getattr(self, '_enter_confirms', False) and self.yesButton.isVisible() and self.yesButton.isEnabled():
+                self.yesButton.click()
+                event.accept()
+                return
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _confirm(self):
         if self.validate() and self.result() != QDialog.Accepted:
@@ -234,7 +252,12 @@ def style_dialog(dialog):
     dialog.closeButton.setAccessibleName('关闭窗口')
     dialog.closeButton.setCursor(Qt.PointingHandCursor)
     dialog.closeButton.setFixedSize(32, 32)
+    dialog.closeButton.setAutoDefault(False)
+    dialog.closeButton.setDefault(False)
     dialog.closeButton.clicked.connect(dialog.reject)
+    for btn in dialog.findChildren(QPushButton):
+        if not btn.isDefault():
+            btn.setAutoDefault(False)
     row.addWidget(dialog.closeButton, 0, Qt.AlignTop)
     content = QWidget(dialog)
     dialog.vBoxLayout.removeItem(dialog.viewLayout)
@@ -362,6 +385,7 @@ class AboutDialog(WorkbenchDialog):
 
         self.copy_version_button = PushButton('复制版本', hero)
         self.copy_version_button.setFixedHeight(28)
+        self.copy_version_button.setMinimumWidth(84)
         self.copy_version_button.setCursor(Qt.PointingHandCursor)
         self.copy_version_button.setToolTip('复制当前版本号到剪贴板')
         self.copy_version_button.clicked.connect(self._copy_version)
@@ -593,7 +617,11 @@ class NoticeDialog(WorkbenchDialog):
         self.viewLayout.addStretch()
         self.yesButton.setText('继续' if confirmation else '知道了')
         self.cancelButton.setVisible(confirmation)
-        if confirmation and any(word in title for word in ('删除', '危险')):
+        is_danger = confirmation and any(word in title for word in ('删除', '危险'))
+        if not is_danger:
+            self._enter_confirms = True
+            self.yesButton.setDefault(True)
+        if is_danger:
             self._custom_yes_style = True
             dark = isDarkTheme()
             danger = T.c(dark, T.T.danger)

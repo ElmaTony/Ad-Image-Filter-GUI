@@ -221,6 +221,7 @@ class CDSCommandPalette(QWidget):
         self.list.setFrameShape(QListWidget.NoFrame)
         self.list.itemClicked.connect(self._run_current)
         self.list.itemActivated.connect(self._run_current)
+        self.list.installEventFilter(self)
         lay.addWidget(self.list)
         hint = QLabel('↑ ↓ 选择    Enter 或单击执行    Esc 关闭', self)
         hint.setObjectName('commandHint')
@@ -325,6 +326,25 @@ class CDSCommandPalette(QWidget):
         else:
             self.list.setCurrentRow(-1)
 
+    def _move_selection(self, delta: int):
+        count = self.list.count()
+        if count <= 0:
+            return
+        def _enabled(row: int) -> bool:
+            it = self.list.item(row)
+            return bool(it is not None and it.data(Qt.UserRole + 1) is not False and (it.flags() & Qt.ItemIsEnabled))
+
+        cur = self.list.currentRow()
+        step = -1 if delta < 0 else 1
+        start = (0 if step > 0 else count - 1) if cur < 0 else (cur + step) % count
+        for offset in range(count):
+            nxt = (start + offset * step) % count
+            if _enabled(nxt):
+                self.list.setCurrentRow(nxt)
+                self.list.scrollToItem(self.list.item(nxt))
+                return
+        self.list.setCurrentRow(-1)
+
     def _run_current(self, item=None):
         if not self.isVisible():
             return
@@ -340,12 +360,12 @@ class CDSCommandPalette(QWidget):
         if e.key() == Qt.Key_Escape:
             self.close()
         elif e.key() in (Qt.Key_Up, Qt.Key_Down):
-            self.list.keyPressEvent(e)
+            self._move_selection(-1 if e.key() == Qt.Key_Up else 1)
         else:
             super().keyPressEvent(e)
 
     def eventFilter(self, watched, event):
-        if watched is not self.edit and event.type() == QEvent.MouseButtonPress and self.isVisible():
+        if watched not in (self.edit, self.list) and event.type() == QEvent.MouseButtonPress and self.isVisible():
             if isinstance(watched, QWidget):
                 if watched is self or self.isAncestorOf(watched):
                     return False
@@ -361,7 +381,23 @@ class CDSCommandPalette(QWidget):
                 self.close()
                 return True
             if event.key() in (Qt.Key_Up, Qt.Key_Down):
-                self.list.keyPressEvent(event)
+                self._move_selection(-1 if event.key() == Qt.Key_Up else 1)
+                return True
+        if watched is self.list and event.type() == QEvent.KeyPress:
+            if event.key() == Qt.Key_Escape:
+                self.close()
+                return True
+            if event.key() in (Qt.Key_Up, Qt.Key_Down):
+                self._move_selection(-1 if event.key() == Qt.Key_Up else 1)
+                return True
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                self._run_current()
+                return True
+            txt = event.text()
+            if (event.key() == Qt.Key_Backspace or (txt and txt.isprintable())) and not (
+                    event.modifiers() & (Qt.ControlModifier | Qt.AltModifier)):
+                self.edit.setFocus(Qt.OtherFocusReason)
+                QApplication.sendEvent(self.edit, event)
                 return True
         return super().eventFilter(watched, event)
 

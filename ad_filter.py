@@ -1578,7 +1578,10 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
             seen_files.add(key)
             unique_files.append(p)
     files = unique_files
+    roots_list = [_norm_root(r) for r in roots]
+    empty_totals = {r: 0 for r in roots_list}
     if not files:
+        out_q.put(("folders", empty_totals))
         out_q.put(("total", 0))
         out_q.put(("done", None))
         return
@@ -1607,9 +1610,8 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
     files = valid_files
 
     # —— 文件夹级进度：按导入根聚合，UI 实时显示每个文件夹 已完成/总数 ——
-    roots_list = [_norm_root(r) for r in roots]
     file_root = {str(p): _root_of(str(p), roots_list) for p in files}
-    folder_total: dict[str, int] = {}
+    folder_total: dict[str, int] = {r: 0 for r in roots_list}
     for r in file_root.values():
         folder_total[r] = folder_total.get(r, 0) + 1
     folder_done: dict[str, int] = {r: 0 for r in folder_total}

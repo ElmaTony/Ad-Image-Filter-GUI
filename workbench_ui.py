@@ -38,9 +38,19 @@ class ReviewCategories(QWidget):
             self.group.addButton(button, index)
             layout.addWidget(button)
             self.buttons.append(button)
-        self.group.idClicked.connect(control.setCurrentIndex)
+        self.group.idClicked.connect(self._on_clicked)
         control.currentIndexChanged.connect(lambda _: self.update_counts(self.counts))
         self.update_counts(self.counts)
+
+    def _on_clicked(self, index):
+        win = self.window()
+        if getattr(win, '_selected_only', False) and not any(
+                it.get('path') in getattr(win, 'checked', ()) for it in getattr(win, 'items', ())):
+            win._selected_only = False
+            win._filters_before_selected = None
+            if self.control.currentIndex() == index and hasattr(win, 'refresh'):
+                win.refresh()
+        self.control.setCurrentIndex(index)
 
     def refresh_theme(self):
         self._rendered = None
@@ -295,6 +305,9 @@ def build_workbench(app):
     app._search_timer.setInterval(250)
     app._search_timer.timeout.connect(app.refresh)
     app.f_search.textChanged.connect(lambda _: app._search_timer.start())
+    app.f_search.returnPressed.connect(app.refresh)
+    app.f_search.searchSignal.connect(lambda _='': app.refresh())
+    app.f_search.clearSignal.connect(app.refresh)
     filters.addWidget(app.f_search, 1)
     app.f_reason = ComboBox(fbar)
     app.f_reason.addItem('全部原因')

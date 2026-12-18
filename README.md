@@ -179,7 +179,7 @@ ad-filter-gui/
 ├── scripts/               # 版本、PyInstaller 打包与 GitHub 发布脚本（build.ps1 / publish.ps1 / version.ps1）
 ├── tests/                 # 单元测试、准确率基准、端到端与 UI 审查脚本
 ├── docs/                  # 预览截图、工作台规范与各阶段审查/基准报告
-├── VERSION                # 当前语义化版本号（如 1.9.0）
+├── VERSION                # 当前语义化版本号（如 1.9.1）
 ├── FEATURE_INVENTORY.md   # 功能清单与模块职责对照
 ├── RELEASE_NOTES.md       # 面向用户的版本发行说明
 └── AGENTS.md              # 项目构建、测试隔离与交付规范

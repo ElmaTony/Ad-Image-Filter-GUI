@@ -909,6 +909,35 @@ class ScanEngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             af.normalize_config({'filename_rules': [{'pattern': '([bad', 'label': 'x'}]})
 
+    def test_scan_worker_emits_folders_for_empty_and_mixed_roots(self):
+        empty_dir = self.root / 'empty_only'
+        mixed_nonempty = self.root / 'mixed_nonempty'
+        mixed_empty = self.root / 'mixed_empty'
+        empty_dir.mkdir()
+        mixed_nonempty.mkdir()
+        mixed_empty.mkdir()
+        Image.new('RGB', (400, 400), (20, 40, 60)).save(mixed_nonempty / 'pic.jpg')
+
+        enable = {'filename': True, 'shape': False, 'qr': False, 'ocr': False}
+        out_empty = queue.Queue()
+        af.scan_worker([str(empty_dir)], self.cfg, enable, self.cache, out_empty, threading.Event())
+        ev_empty = list(out_empty.queue)
+        folders_empty = [p for k, p in ev_empty if k == 'folders']
+        self.assertEqual(len(folders_empty), 1)
+        self.assertEqual(folders_empty[0], {af._norm_root(empty_dir): 0})
+        self.assertEqual(ev_empty[-1][0], 'done')
+
+        out_mixed = queue.Queue()
+        af.scan_worker([str(mixed_nonempty), str(mixed_empty)], self.cfg, enable, self.cache, out_mixed, threading.Event())
+        ev_mixed = list(out_mixed.queue)
+        folders_mixed = [p for k, p in ev_mixed if k == 'folders']
+        self.assertEqual(len(folders_mixed), 1)
+        self.assertEqual(
+            folders_mixed[0],
+            {af._norm_root(mixed_nonempty): 1, af._norm_root(mixed_empty): 0},
+        )
+        self.assertEqual(ev_mixed[-1][0], 'done')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

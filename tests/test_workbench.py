@@ -1521,6 +1521,294 @@ class WorkbenchTests(unittest.TestCase):
             self.app.set_palette('atelier', save=False)
             self.app.set_density('compact', save=False)
 
+    def test_dialogs_enter_key_safety_and_notice_confirm_defaults(self):
+        from PySide6.QtWidgets import QDialog
+        from PySide6.QtTest import QTest
+        from dialog_ui import NoticeDialog, AboutDialog
+
+        qdir = self.root / 'q_enter'
+        qdir.mkdir()
+        (qdir / 'a.jpg').write_bytes(b'1')
+        (qdir / 'manifest.json').write_text(json.dumps({
+            'items': [{'src': str(self.root / 'a.jpg'), 'dst': str(qdir / 'a.jpg'), 'time': '2026-12-18 00:00:00'}],
+        }), encoding='utf-8')
+        qd = gui.QuarantineDialog(self.app, qdir)
+        self.app._qdlg = qd
+        try:
+            qd.show()
+            self.qt.processEvents()
+            qd.search.setFocus()
+            self.qt.processEvents()
+            QTest.keyClick(qd.search, Qt.Key_Return)
+            self.qt.processEvents()
+            self.assertTrue(qd.isVisible())
+        finally:
+            self.app._qdlg = None
+            qd.close()
+            qd.deleteLater()
+
+        af.append_history({'time': '2026-12-18 00:00:00', 'roots': ['测试'], 'total': 2, 'hits': 1, 'ad': 1, 'suspect': 0, 'error': 0, 'duration': 0.1})
+        hd = gui.HistoryDialog(self.app)
+        try:
+            hd.show()
+            self.qt.processEvents()
+            hd.search.setFocus()
+            self.qt.processEvents()
+            QTest.keyClick(hd.search, Qt.Key_Return)
+            self.qt.processEvents()
+            self.assertTrue(hd.isVisible())
+            hd.search.setText('不存在的历史')
+            self.qt.processEvents()
+            self.assertTrue(hd._empty_hist_lbl.isVisible())
+            self.assertIn('没有匹配', hd._empty_hist_lbl.text())
+            hd._clear_history()
+            self.assertEqual(hd.search.text(), '')
+            self.assertTrue(hd._empty_hist_lbl.isVisible())
+            self.assertIn('还没有扫描记录', hd._empty_hist_lbl.text())
+        finally:
+            hd.close()
+            hd.deleteLater()
+
+        cd = self.app.build_config()
+        try:
+            cd.show()
+            self.qt.processEvents()
+            self.assertFalse(cd.btn_rm.isEnabled())
+            it = gui.QListWidgetItem(str(self.root))
+            it.setData(Qt.UserRole, str(self.root))
+            it.setToolTip(str(self.root))
+            cd.folder_list.addItem(it)
+            it.setSelected(True)
+            self.assertTrue(cd.btn_rm.isEnabled())
+            cd.navigation.setCurrentRow(2)
+            self.qt.processEvents()
+            cd.quarantine_path.setFocus()
+            self.qt.processEvents()
+            QTest.keyClick(cd.quarantine_path, Qt.Key_Return)
+            self.qt.processEvents()
+            self.assertTrue(cd.isVisible())
+            cd.navigation.setCurrentRow(1)
+            self.qt.processEvents()
+            cd.shape_min_side.setFocus()
+            self.qt.processEvents()
+            QTest.keyClick(cd.shape_min_side, Qt.Key_Return)
+            self.qt.processEvents()
+            self.assertTrue(cd.isVisible())
+        finally:
+            cd.close()
+            cd.deleteLater()
+
+        rd = self.app.build_rule_editor()
+        try:
+            rd.show()
+            self.qt.processEvents()
+            tbl = rd._pages['filename_rules']['table']
+            self.assertTrue(tbl.item(0, 0).toolTip())
+            tbl.setCurrentCell(0, 0)
+            tbl.editItem(tbl.item(0, 0))
+            self.qt.processEvents()
+            eds = tbl.viewport().findChildren(gui.QLineEdit) if hasattr(gui, 'QLineEdit') else tbl.viewport().findChildren(__import__('PySide6.QtWidgets', fromlist=['QLineEdit']).QLineEdit)
+            if eds:
+                eds[0].setText('custom_keep_pattern')
+            rd._add_row(tbl, False)
+            self.qt.processEvents()
+            self.assertEqual(tbl.item(0, 0).text(), 'custom_keep_pattern')
+            rd.pivot.setCurrentItem('tester')
+            self.qt.processEvents()
+            rd.t_name.setText('预览_@DemoChannel.jpg')
+            rd.t_name.setFocus()
+            self.qt.processEvents()
+            QTest.keyClick(rd.t_name, Qt.Key_Return)
+            self.qt.processEvents()
+            self.assertTrue(rd.isVisible())
+            self.assertIn('广告', rd.t_out.toPlainText())
+        finally:
+            rd.close()
+            rd.deleteLater()
+
+        nd_ok = NoticeDialog(self.app, '隔离确认', '确认隔离？', confirmation=True)
+        try:
+            nd_ok.show()
+            self.qt.processEvents()
+            QTest.keyClick(nd_ok, Qt.Key_Return)
+            self.qt.processEvents()
+            self.assertEqual(nd_ok.result(), QDialog.Accepted)
+        finally:
+            nd_ok.deleteLater()
+
+        nd_danger = NoticeDialog(self.app, '彻底删除', '不可恢复，确认删除？', confirmation=True)
+        try:
+            nd_danger.show()
+            self.qt.processEvents()
+            QTest.keyClick(nd_danger, Qt.Key_Return)
+            self.qt.processEvents()
+            self.assertNotEqual(nd_danger.result(), QDialog.Accepted)
+        finally:
+            nd_danger.close()
+            nd_danger.deleteLater()
+
+        ad_dlg = AboutDialog(self.app, af.APP_VERSION)
+        try:
+            self.assertGreaterEqual(ad_dlg.copy_version_button.minimumWidth(), 84)
+        finally:
+            ad_dlg.close()
+            ad_dlg.deleteLater()
+
+    def test_workbench_checkbox_dblclick_search_pause_selected_exit_and_lightbox_sync(self):
+        import threading
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtTest import QTest
+        from cds_widgets import CDSCommandPalette
+
+        self.app.show()
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.qt.processEvents()
+        vr = self.app.grid.visualRect(self.app.model.index(0, 0))
+        pt = QPointF(vr.left() + 20, vr.top() + 20)
+        vp = self.app.grid.viewport()
+        gp = vp.mapToGlobal(pt.toPoint())
+        self.qt.sendEvent(vp, QMouseEvent(QEvent.MouseButtonPress, pt, gp, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        self.qt.sendEvent(vp, QMouseEvent(QEvent.MouseButtonRelease, pt, gp, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        self.qt.sendEvent(vp, QMouseEvent(QEvent.MouseButtonDblClick, pt, gp, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        self.qt.sendEvent(vp, QMouseEvent(QEvent.MouseButtonRelease, pt, gp, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        self.qt.processEvents()
+        self.assertIsNone(self.app._big_win)
+        self.assertNotIn(self.rows[0]['path'], self.app.checked)
+
+        # 搜索后按 Enter 立即过滤且 250ms 内 select_all 仅勾选命中项
+        self.app.clear_sel()
+        self.app.f_search.setText(Path(self.rows[1]['path']).stem)
+        self.app.f_search.setFocus()
+        self.qt.processEvents()
+        QTest.keyClick(self.app.f_search, Qt.Key_Return)
+        self.qt.processEvents()
+        self.assertFalse(self.app._search_timer.isActive())
+        self.app.select_all()
+        self.assertEqual(self.app.checked, {self.rows[1]['path']})
+        self.app.clear_filters()
+        self.app.clear_sel()
+
+        # 空闲态 cancel_scan 不篡改状态；暂停期间状态栏不被日志覆盖且 wave 隐藏
+        self.app.set_status('扫描完成')
+        self.app.cancel_scan()
+        self.assertEqual(self.app.status.text(), '扫描完成')
+        self.assertFalse(self.app.cancel.is_set())
+
+        gate = threading.Event()
+        dummy_thread = threading.Thread(target=lambda: gate.wait(2), daemon=True)
+        dummy_thread.start()
+        try:
+            self.app.scan_thread = dummy_thread
+            self.app._scan_active = True
+            self.app.total_files = 10
+            self.app._last_progress = 4
+            self.app._current_file = self.rows[0]['path']
+            self.app._current_root = str(self.root)
+            self.app.folder_bar.update_progress()
+            self.app.toggle_pause()
+            self.assertIn('已暂停', self.app.status.text())
+            self.assertEqual(self.app._status_role, 'warn')
+            self.assertFalse(self.app.folder_bar.wave.isVisible())
+            self.assertEqual(self.app.folder_bar.lbl_current.text(), '已暂停')
+        finally:
+            gate.set()
+            dummy_thread.join(1)
+            self.app.scan_thread = None
+            self.app._scan_active = False
+            self.app.pause.clear()
+            self.app.folder_bar.update_progress()
+
+        # 保留当前图片后，详情区立即同步（不残留被移除图片名称）
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app._flush_preview()
+        removed_name = Path(self.rows[0]['path']).name
+        self.app.mark_current(False)
+        self.assertNotEqual(self.app.detail_filename.text(), removed_name)
+
+        # Lightbox 按钮 NoFocus、边界 _can_nav、主窗保留联动以及查看已选处置后自动退回
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.open_big()
+        lb = self.app._big_win
+        try:
+            self.assertTrue(self.pump(until=lambda: lb._pix is not None, timeout=5))
+            self.assertEqual(lb.btn_keep.focusPolicy(), Qt.NoFocus)
+            self.assertEqual(lb.btn_clean.focusPolicy(), Qt.NoFocus)
+            self.assertFalse(lb._can_nav(-1))
+            self.assertTrue(lb._can_nav(1))
+            old_path = lb.path
+            self.app.mark_path(old_path, False)
+            self.assertNotEqual(lb.path, old_path)
+        finally:
+            if self.app._big_win is not None:
+                self.app._big_win.close()
+                self.pump(.05)
+
+        p_sel = self.app.items[0]['path']
+        self.app.checked.clear()
+        self.app.checked.add(p_sel)
+        self.app.set_selected_only(True)
+        self.app.scan_q.put(('disposed', ('quarantine', 1, [], [p_sel], str(self.app._quarantine_root()), [])))
+        self.app._poll_queue()
+        self.assertFalse(self.app._selected_only)
+        self.assertGreater(len(self.app.model.items), 0)
+
+        # 空已选态点击「全部待审」胶囊可直接脱离空视图
+        self.app.checked.clear()
+        self.app.set_selected_only(True)
+        self.assertEqual(self.app.model.rowCount(), 0)
+        self.app.verdict_tabs._on_clicked(0)
+        self.assertFalse(self.app._selected_only)
+        self.assertGreater(self.app.model.rowCount(), 0)
+
+        # 命令面板方向键循环跳过禁用项 + 列表聚焦打字回流
+        pal = CDSCommandPalette.popup(self.app, [
+            ('命令1', lambda: None, True),
+            ('禁用2', lambda: None, False),
+            ('命令3', lambda: None, True),
+        ])
+        try:
+            self.pump(.05)
+            QTest.keyClick(pal.edit, Qt.Key_Down)
+            self.assertEqual(pal.list.currentRow(), 2)
+            QTest.keyClick(pal.edit, Qt.Key_Down)
+            self.assertEqual(pal.list.currentRow(), 0)
+            pal.list.setFocus()
+            self.qt.processEvents()
+            QTest.keyClick(pal.list, Qt.Key_C)
+            self.qt.processEvents()
+            self.assertIn('c', pal.edit.text().lower())
+        finally:
+            pal.close()
+
+        # 隔离区 reload 清旧选区与去重标准化、空搜索提示
+        qdir2 = self.root / 'q_reload'
+        qdir2.mkdir()
+        (qdir2 / 'a.jpg').write_bytes(b'1')
+        (qdir2 / 'b.jpg').write_bytes(b'2')
+        (qdir2 / 'manifest.json').write_text(json.dumps({'items': [
+            {'src': str(self.root / 'a.jpg'), 'dst': str(qdir2 / 'a.jpg'), 'time': '2026-12-18 00:00:00'},
+            {'src': str(self.root / 'b.jpg'), 'dst': str(qdir2 / 'b.jpg'), 'time': '2026-12-18 00:00:01'},
+        ]}), encoding='utf-8')
+        qd2 = gui.QuarantineDialog(self.app, Path(str(qdir2) + '\\'))
+        self.app._qdlg = qd2
+        try:
+            qd2.show()
+            self.qt.processEvents()
+            qd2.table.selectRow(0)
+            (qdir2 / 'manifest.json').write_text(json.dumps({'items': [
+                {'src': str(self.root / 'b.jpg'), 'dst': str(qdir2 / 'b.jpg'), 'time': '2026-12-18 00:00:01'},
+            ]}), encoding='utf-8')
+            qd2.reload()
+            self.assertEqual(qd2._selected_dsts(), [])
+            qd2.search.setText('__not_found__')
+            self.assertTrue(qd2._empty_q_lbl.isVisible())
+            self.assertIn('没有匹配', qd2._empty_q_lbl.text())
+        finally:
+            self.app._qdlg = None
+            qd2.close()
+            qd2.deleteLater()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
