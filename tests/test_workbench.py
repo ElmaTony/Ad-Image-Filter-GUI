@@ -2026,6 +2026,240 @@ class WorkbenchTests(unittest.TestCase):
         finally:
             tc.stop()
 
+    def test_glass_engine_blur_refract_ambient_and_surface(self):
+        import glass_engine as GE
+        from PySide6.QtCore import QPointF, QRectF
+        from PySide6.QtGui import QColor, QImage, QPainter
+
+        src = QImage(160, 96, QImage.Format_RGBA8888)
+        src.fill(QColor(220, 120, 80))
+        p_src = QPainter(src)
+        p_src.fillRect(0, 0, 80, 96, QColor(40, 110, 220))
+        p_src.end()
+
+        pm = GE.blur_and_refract(src, radius=18.0, saturate=1.32, refract_px=4.5,
+                                 tint=QColor(255, 255, 255, 120), corner_radius=14.0)
+        self.assertFalse(pm.isNull())
+        self.assertEqual((pm.width(), pm.height()), (160, 96))
+        # 验证模糊后边界处存在颜色混合过渡（既不是纯蓝也不是纯橙）
+        mid_col = pm.toImage().pixelColor(80, 48)
+        self.assertGreater(mid_col.red(), 60)
+        self.assertGreater(mid_col.blue(), 60)
+
+        # 验证空图与 offscreen DWM 调用安全降级
+        self.assertTrue(GE.blur_and_refract(QImage()).isNull())
+        self.assertIsInstance(GE.apply_window_glass(self.app, True, backdrop=True), bool)
+
+        # 验证环境光网画布缓存与含光标动态高光的玻璃表面绘制
+        for dark in (False, True):
+            canvas = QImage(240, 160, QImage.Format_ARGB32_Premultiplied)
+            cp = QPainter(canvas)
+            GE.paint_ambient_canvas(cp, QRectF(0, 0, 240, 160), dark)
+            GE.paint_glass_surface(
+                cp, QRectF(16, 16, 208, 128), dark,
+                radius=14.0, cursor_pos=QPointF(90, 60),
+                accent_rgb=(220, 110, 72), backdrop_pix=pm, elevated=True,
+            )
+            cp.end()
+            self.assertFalse(canvas.isNull())
+
+    def test_v111_interaction_fixes_workbench_dialogs_and_safe_move(self):
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtTest import QTest
+        from cds_widgets import CDSCommandPalette
+
+        # 1) 查看已选非空态下点击「全部待审」或「疑似」均立即退出查看已选并切换目标分类
+        p0, p1 = self.rows[0]['path'], self.rows[1]['path']
+        self.app.checked.clear()
+        self.app.checked.add(p0)
+        self.app.set_selected_only(True)
+        self.assertEqual(self.app.model.rowCount(), 1)
+        self.app.verdict_tabs._on_clicked(0)
+        self.assertFalse(self.app._selected_only)
+        self.assertEqual(self.app.model.rowCount(), len(self.rows))
+        self.app.checked.add(p0)
+        self.app.set_selected_only(True)
+        self.app.verdict_tabs._on_clicked(2)
+        self.assertFalse(self.app._selected_only)
+        self.assertEqual(self.app.f_verdict.currentIndex(), 2)
+        self.assertTrue(all(it['verdict'] == 'suspect' for it in self.app.model.items))
+        self.app.clear_filters()
+
+        # 2) 文件忙态拒绝打开大图；mark_current(True) 同步 Lightbox 按钮文案
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app._file_busy = True
+        self.app.open_big()
+        self.assertIsNone(self.app._big_win)
+        self.app._file_busy = False
+
+        # 3) mark_current(False) 同步在 refresh 前清理过期相似组
+        self.app._apply_similar([[p0, p1]])
+        self.assertEqual(len(self.app.similar_groups), 1)
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.mark_current(False)
+        self.assertEqual(self.app.similar_groups, [])
+        self.assertEqual(self.app.model.sim_map, {})
+        self.app.items = list(self.rows)
+        self.app.refresh()
+
+        # 4) _refresh_detail_text 文本不变时不重置用户选区
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app._refresh_detail_text(self.rows[0])
+        cur = self.app.info.textCursor()
+        cur.setPosition(0)
+        cur.movePosition(cur.MoveOperation.Right, cur.MoveMode.KeepAnchor, 4)
+        self.app.info.setTextCursor(cur)
+        self.app._refresh_detail_text(self.rows[0])
+        self.assertEqual(self.app.info.textCursor().selectedText(), cur.selectedText())
+
+        # 5) 搜索框按 Esc 清空，空时交还焦点给 grid
+        self.app.f_search.setText('Image_1')
+        self.app.f_search.setFocus()
+        self.qt.processEvents()
+        QTest.keyClick(self.app.f_search, Qt.Key_Escape)
+        self.qt.processEvents()
+        self.assertEqual(self.app.f_search.text(), '')
+        QTest.keyClick(self.app.f_search, Qt.Key_Escape)
+        self.qt.processEvents()
+        self.assertTrue(self.app.grid.hasFocus())
+
+        # 6) FolderBar 空闲隐藏 lbl_current；扫描中 _scroll 保持可用而禁用 chip.btn_x
+        d_fb = self.root / 'fb_keep'
+        d_fb.mkdir()
+        self.app.add_folders([str(d_fb)])
+        self.app.folder_bar.update_progress()
+        self.assertFalse(self.app.folder_bar.lbl_current.isVisible())
+        self.app._scan_active = True
+        self.app._sync_actions()
+        self.assertTrue(self.app.folder_bar._scroll.isEnabled())
+        self.assertTrue(all(not chip.btn_x.isEnabled() for chip in self.app.folder_bar._chips.values()))
+        self.app._scan_active = False
+        self.app._sync_actions()
+
+        # 7) Lightbox：非热区按下移入边缘松开不误翻页、纯净模式触发 _ensure_detail、btn_ad >= 132
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.open_big()
+        lb = self.app._big_win
+        try:
+            self.assertTrue(self.pump(until=lambda: lb._pix is not None, timeout=5))
+            self.assertGreaterEqual(lb.btn_ad.width(), 132)
+            orig_path = lb.path
+            # 在中央按下，移动小于死区后在右热区松开，不应触发翻页
+            mid = QPointF(lb.width() / 2, lb.height() / 2)
+            edge = QPointF(lb.width() - 10, lb.height() / 2)
+            lb.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, mid, mid, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+            lb.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, edge, edge, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+            self.assertEqual(lb.path, orig_path)
+            with patch.object(lb, '_ensure_detail') as ensure_mock:
+                lb.toggle_controls()
+                ensure_mock.assert_called_once()
+                lb.toggle_controls()
+        finally:
+            if self.app._big_win is not None:
+                self.app._big_win.close()
+                self.pump(0.05)
+
+        # 8) ConfigDialog 自动剥离 Windows 双引号路径 + FolderDropList Delete 同步 btn_rm
+        quoted_q = self.root / 'quoted_qdir'
+        data_q = {'quarantine_dir': f'"{quoted_q}"'}
+        gui.ConfigDialog._validate_quarantine(data_q)
+        self.assertEqual(data_q['quarantine_dir'], str(quoted_q.resolve()))
+
+        cd = self.app.build_config()
+        try:
+            it_q = gui.QListWidgetItem(str(d_fb))
+            it_q.setData(Qt.UserRole, str(d_fb))
+            cd.folder_list.addItem(it_q)
+            it_q.setSelected(True)
+            self.assertTrue(cd.btn_rm.isEnabled())
+            cd.folder_list.setFocus()
+            QTest.keyClick(cd.folder_list, Qt.Key_Delete)
+            self.qt.processEvents()
+            self.assertFalse(cd.btn_rm.isEnabled())
+        finally:
+            cd.close()
+            cd.deleteLater()
+
+        # 9) RuleEditorLite 切页前自动提交单元格编辑
+        rd = self.app.build_rule_editor()
+        try:
+            rd.show()
+            self.qt.processEvents()
+            tbl = rd._pages['filename_rules']['table']
+            tbl.setCurrentCell(0, 0)
+            tbl.editItem(tbl.item(0, 0))
+            self.qt.processEvents()
+            from PySide6.QtWidgets import QLineEdit
+            eds = tbl.viewport().findChildren(QLineEdit)
+            if eds:
+                eds[0].setText('committed_on_tab_switch')
+            rd.navigation.setCurrentRow(1)
+            self.qt.processEvents()
+            self.assertEqual(tbl.item(0, 0).text(), 'committed_on_tab_switch')
+        finally:
+            rd.close()
+            rd.deleteLater()
+
+        # 10) QuarantineDialog 同目录浏览清旧搜索 + 双击丢失项安全提示
+        qa = self.root / 'q_same_dir'
+        qa.mkdir()
+        (qa / 'manifest.json').write_text(json.dumps({'items': [
+            {'src': str(self.root / 'lost.jpg'), 'dst': str(qa / 'lost.jpg'), 'time': '2026-12-20 00:00:00'},
+        ]}), encoding='utf-8')
+        qd = gui.QuarantineDialog(self.app, qa)
+        try:
+            qd.search.setText('old_query')
+            with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(qa)):
+                qd._browse_location()
+            self.assertEqual(qd.search.text(), '')
+            toasts = []
+            orig_toast = self.app._toast
+            self.app._toast = lambda msg, ok=True: toasts.append((msg, ok))
+            try:
+                qd._open_entry_file(0)
+            finally:
+                self.app._toast = orig_toast
+            self.assertTrue(any('丢失' in m and not ok for m, ok in toasts))
+        finally:
+            qd.close()
+            qd.deleteLater()
+
+        # 11) 命令面板空格分词匹配 + 外部点击吞掉事件防穿透 + 关闭后归还焦点
+        self.app.activateWindow()
+        self.app.grid.setFocus()
+        self.qt.processEvents()
+        pal = CDSCommandPalette.popup(self.app, [
+            ('扫描设置', lambda: None, True, ''),
+            ('全选 / 取消全选', lambda: None, True, 'Ctrl+A'),
+        ])
+        try:
+            pal.edit.setText('扫 设')
+            self.assertEqual(pal.list.count(), 1)
+            self.assertEqual(pal.list.item(0).text(), '扫描设置')
+            vp = self.app.grid.viewport()
+            pt = QPointF(10, 10)
+            ev = QMouseEvent(QEvent.MouseButtonPress, pt, vp.mapToGlobal(pt.toPoint()),
+                             Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+            consumed = pal.eventFilter(vp, ev)
+            self.assertTrue(consumed)
+            self.assertFalse(pal.isVisible())
+        finally:
+            pal.close()
+        self.qt.processEvents()
+        self.assertTrue(self.app.grid.hasFocus())
+
+        # 12) ad_filter._safe_move 通用异常不得误删原本存在的目标文件
+        s_file = self.root / 'sm_src.jpg'
+        d_file = self.root / 'sm_dst.jpg'
+        s_file.write_bytes(b'src_data')
+        d_file.write_bytes(b'existing_dst_data')
+        with patch.object(af.shutil, 'move', side_effect=OSError('simulated failure')):
+            with self.assertRaises(OSError):
+                af._safe_move(s_file, d_file)
+        self.assertTrue(d_file.exists())
+        self.assertEqual(d_file.read_bytes(), b'existing_dst_data')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

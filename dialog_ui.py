@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
-"""工作台配套窗口：统一标题、内容分区和固定操作栏。"""
+"""工作台配套液态玻璃窗口：统一标题、内容分区、光学高光边框和固定操作栏。"""
 import base64
 from html import escape
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import (QDesktopServices, QGuiApplication, QImage, QKeySequence,
-                           QPainter, QPainterPath, QPixmap, QShortcut)
+from PySide6.QtCore import QRectF, Qt, QTimer, QUrl
+from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QGuiApplication, QImage,
+                           QKeySequence, QLinearGradient, QPainter, QPainterPath,
+                           QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView, QDialog, QFrame,
                                QHBoxLayout, QLabel, QListWidget, QPushButton, QScrollArea,
                                QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 from qfluentwidgets import PrimaryPushButton, PushButton, isDarkTheme, setCustomStyleSheet
 import cds_tokens as T
+import glass_engine as GE
 import update_check
 
 
@@ -63,6 +65,28 @@ class DialogHeader(QFrame):
         super().mousePressEvent(event)
 
 
+class _GlassCardFrame(QFrame):
+    """带顶部镜面高光线与细腻折射描边的 Apple 玻璃分组卡片。"""
+
+    def __init__(self, parent=None, *, radius: float = 12.0, elevated: bool = False):
+        super().__init__(parent)
+        self._radius = float(radius)
+        self._elevated = bool(elevated)
+        self.setAttribute(Qt.WA_StyledBackground, False)
+
+    def paintEvent(self, _event):
+        dark = isDarkTheme()
+        p = QPainter(self)
+        GE.paint_glass_surface(
+            p, self.rect(), dark,
+            radius=self._radius,
+            fill_color=T.c(dark, T.T.glass_elevated if self._elevated else T.T.glass_card),
+            top_specular=True,
+            elevated=False,
+            accent_rgb=T.accent_rgb(dark),
+        )
+
+
 class WorkbenchDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)
@@ -100,6 +124,40 @@ class WorkbenchDialog(QDialog):
         self._escape = QShortcut(QKeySequence('Esc'), self)
         self._escape.setContext(Qt.WidgetWithChildrenShortcut)
         self._escape.activated.connect(self._on_escape)
+
+    def paintEvent(self, _event):
+        dark = isDarkTheme()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rf = QRectF(self.rect())
+        if rf.width() <= 2 or rf.height() <= 2:
+            return
+        # 绘制底层环境微光画布，让弹窗内的玻璃分区卡片呈现出真实景深与层次
+        clip = QPainterPath()
+        clip.addRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), 14.0, 14.0)
+        p.save()
+        p.setClipPath(clip)
+        GE.paint_ambient_canvas(p, rf, dark)
+        tint = GE.parse_color(T.c(dark, T.T.glass_elevated))
+        tint.setAlphaF(0.62 if dark else 0.58)
+        p.fillRect(rf, tint)
+        # 顶部 1px 镜面高光细线
+        spec = GE.parse_color(T.c(dark, T.T.glass_specular))
+        spec_edge = QColor(spec)
+        spec_edge.setAlpha(0)
+        hg = QLinearGradient(rf.left() + 14, 0, rf.right() - 14, 0)
+        hg.setColorAt(0.0, spec_edge)
+        hg.setColorAt(0.22, spec)
+        hg.setColorAt(0.78, spec)
+        hg.setColorAt(1.0, spec_edge)
+        p.setPen(QPen(QBrush(hg), 1.0))
+        p.drawLine(int(rf.left() + 14), 1, int(rf.right() - 14), 1)
+        p.restore()
+        # 折射外框
+        rim = GE.parse_color(T.c(dark, T.T.border_strong if dark else T.T.border))
+        p.setPen(QPen(rim, 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), 14.0, 14.0)
 
     def _on_escape(self):
         # 表格/列表单元格正在编辑时，按 Esc 仅取消当前编辑而不关闭整个弹窗
@@ -147,6 +205,7 @@ class WorkbenchDialog(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        GE.apply_window_glass(self, isDarkTheme())
         parent = self.parentWidget()
         if parent:
             center = parent.mapToGlobal(parent.rect().center())
@@ -161,7 +220,7 @@ class WorkbenchDialog(QDialog):
 
 
 def section(title, description='', parent=None):
-    frame = QFrame(parent)
+    frame = _GlassCardFrame(parent, radius=12.0)
     frame.setObjectName('settingsSection')
     layout = QVBoxLayout(frame)
     layout.setContentsMargins(18, 16, 18, 18)
@@ -185,7 +244,7 @@ def navigation(dialog, entries):
     layout.setSpacing(20)
     nav = QListWidget(body)
     nav.setObjectName('dialogNavigation')
-    nav.setFixedWidth(144)
+    nav.setFixedWidth(148)
     nav.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     stack = QStackedWidget(body)
     for title, page in entries:
@@ -200,50 +259,111 @@ def navigation(dialog, entries):
     return body
 
 
+def _spin_arrow_urls(color_hex):
+    """生成并缓存 QSpinBox 上下小三角 PNG 文件路径（跨平台兼容 QSS url()）。"""
+    import tempfile
+    from pathlib import Path
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QColor, QImage, QPainter, QPen
+    cache = getattr(_spin_arrow_urls, '_cache', {})
+    if color_hex in cache and all(Path(p).exists() for p in cache[color_hex]):
+        return cache[color_hex]
+    base = Path(tempfile.gettempdir()) / 'ad_filter_spin_icons'
+    base.mkdir(parents=True, exist_ok=True)
+    safe = ''.join(ch for ch in color_hex if ch.isalnum()) or 'default'
+    paths = []
+    for direction in ('up', 'down'):
+        out = base / f'arrow_{direction}_{safe}.png'
+        img = QImage(16, 16, QImage.Format_ARGB32_Premultiplied)
+        img.fill(Qt.transparent)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(QColor(color_hex), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        if direction == 'up':
+            p.drawPolyline([QPointF(3.5, 10.2), QPointF(8.0, 5.6), QPointF(12.5, 10.2)])
+        else:
+            p.drawPolyline([QPointF(3.5, 5.8), QPointF(8.0, 10.4), QPointF(12.5, 5.8)])
+        p.end()
+        img.save(str(out), 'PNG')
+        paths.append(out.as_posix())
+    cache[color_hex] = (paths[0], paths[1])
+    _spin_arrow_urls._cache = cache
+    return cache[color_hex]
+
+
 def refresh_dialog_theme(dialog):
-    """刷新配套弹窗的表面色、输入控件与主操作按钮样式（可安全重复调用）。"""
+    """刷新配套弹窗的液态玻璃表面、输入控件与主操作按钮样式（可安全重复调用）。"""
     dark = isDarkTheme()
+    GE.apply_window_glass(dialog, dark)
     c = lambda token: T.c(dark, token)
-    surface, panel, text, muted, border = [c(x) for x in
-        (T.T.surface0, T.T.surface1, T.T.text, T.T.text_2, T.T.border)]
+    text, muted, border = c(T.T.text), c(T.T.text_2), c(T.T.border)
     accent = c(T.T.clay)
     accent_hover = c(T.CLAY_HOVER)
     on_accent = c(T.T.text_on_clay)
+    spec_soft = c(T.T.glass_specular_soft)
+    glass_bar = c(T.T.glass_bar)
+    glass_card = c(T.T.glass_card)
+    glass_input = c(T.T.seg_track) if dark else 'rgba(255,255,255,0.72)'
+    border_clay = c(T.T.border_clay)
+    spin_btn_bg = 'rgba(255,255,255,0.03)' if dark else 'rgba(0,0,0,0.02)'
+    up_url, dn_url = _spin_arrow_urls(muted)
     dialog.setStyleSheet(
-        f'QDialog#dialogWindow {{ background:{surface}; border:1px solid {border}; border-radius:16px; }}'
+        f'QDialog#dialogWindow {{ background:{c(T.T.surface0)}; border:1px solid {border}; border-radius:14px; }}'
         f'QLabel {{ color:{text}; font-family:"Microsoft YaHei UI"; background:transparent; }}'
         f'QLabel#mutedText {{ color:{muted}; font-size:12px; }}'
         f'QLabel#sectionTitle {{ font-size:14px; font-weight:600; }}'
         f'QLabel#dialogTitle {{ font-size:19px; font-weight:600; }}'
-        f'QFrame#settingsSection {{ background:{panel}; border:1px solid {border}; border-radius:12px; }}'
-        f'QFrame#dialogHeader {{ background:transparent; border-bottom:1px solid {border}; margin:1px 1px 0 1px;'
-        f' border-top-left-radius:15px; border-top-right-radius:15px; }}'
-        f'QFrame#dialogFooter {{ background:{panel}; border-top:1px solid {border}; margin:0 1px 1px 1px;'
-        f' border-bottom-left-radius:15px; border-bottom-right-radius:15px; }}'
-        f'QListWidget#dialogNavigation {{ background:{panel}; border:none; border-radius:10px; padding:6px; color:{text}; outline:none; }}'
-        f'QListWidget#dialogNavigation::item {{ padding:11px 10px; border-radius:7px; margin:2px 0; }}'
-        f'QListWidget#dialogNavigation::item:selected {{ background:{c(T.T.clay_fill)}; color:{accent}; font-weight:600; }}'
-        f'QPushButton#dialogClose {{ background:transparent; border:none; border-radius:8px; color:{muted}; font-size:20px; }}'
-        f'QPushButton#dialogClose:hover {{ background:{c(T.T.surface3)}; color:{text}; }}'
-        f'QLineEdit {{ background:{c(T.T.surface2)}; color:{text}; border:1px solid {border}; border-radius:7px; padding:7px 10px; selection-background-color:{accent}; }}'
-        f'QLineEdit:focus {{ border-color:{accent}; }}'
-        f'QSpinBox, QDoubleSpinBox {{ background:{c(T.T.surface2)}; color:{text}; border:1px solid {border}; border-radius:6px; padding:5px; }}'
+        f'QFrame#settingsSection {{ background:transparent; border:none; }}'
+        f'QFrame#dialogHeader {{ background:{glass_bar}; border-bottom:1px solid {border}; margin:1px 1px 0 1px;'
+        f' border-top-left-radius:13px; border-top-right-radius:13px; }}'
+        f'QFrame#dialogFooter {{ background:{glass_bar}; border-top:1px solid {border}; margin:0 1px 1px 1px;'
+        f' border-bottom-left-radius:13px; border-bottom-right-radius:13px; }}'
+        f'QListWidget#dialogNavigation {{ background:{glass_card}; border:1px solid {border}; border-radius:12px; padding:6px; color:{text}; outline:none; }}'
+        f'QListWidget#dialogNavigation::item {{ padding:10px 10px; border-radius:8px; margin:2px 0; }}'
+        f'QListWidget#dialogNavigation::item:hover {{ background:{c(T.T.hover)}; }}'
+        f'QListWidget#dialogNavigation::item:selected {{ background:{c(T.T.clay_fill)}; color:{accent}; font-weight:600; border:1px solid {border_clay}; }}'
+        f'QPushButton#dialogClose {{ background:transparent; border:1px solid transparent; border-radius:9px; color:{muted}; font-size:20px; }}'
+        f'QPushButton#dialogClose:hover {{ background:{c(T.T.hover)}; border-color:{spec_soft}; color:{text}; }}'
+        f'QLineEdit {{ background:{glass_input}; color:{text};'
+        f' border-top:1px solid {spec_soft}; border-left:1px solid {border};'
+        f' border-right:1px solid {border}; border-bottom:1px solid {border};'
+        f' border-radius:8px; padding:7px 10px; selection-background-color:{accent}; }}'
+        f'QLineEdit:focus {{ border:1px solid {accent}; background:{c(T.T.surface2)}; }}'
+        f'QSpinBox, QDoubleSpinBox {{ background:{glass_input}; color:{text};'
+        f' border-top:1px solid {spec_soft}; border-left:1px solid {border};'
+        f' border-right:1px solid {border}; border-bottom:1px solid {border};'
+        f' border-radius:8px; padding:5px 24px 5px 10px; }}'
+        f'QSpinBox:focus, QDoubleSpinBox:focus {{ border:1px solid {accent}; background:{c(T.T.surface2)}; }}'
+        f'QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-origin:border; subcontrol-position:top right;'
+        f' width:22px; border-left:1px solid {border}; border-bottom:1px solid {c(T.T.border_soft)}; border-top-right-radius:7px; background:{spin_btn_bg}; }}'
+        f'QSpinBox::down-button, QDoubleSpinBox::down-button {{ subcontrol-origin:border; subcontrol-position:bottom right;'
+        f' width:22px; border-left:1px solid {border}; border-bottom-right-radius:7px; background:{spin_btn_bg}; }}'
+        f'QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,'
+        f'QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{ background:{c(T.T.hover)}; }}'
+        f'QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ width:8px; height:8px; image:url("{up_url}"); }}'
+        f'QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ width:8px; height:8px; image:url("{dn_url}"); }}'
         f'QScrollArea {{ background:transparent; border:none; margin:0 1px; }}'
         f'QScrollArea > QWidget > QWidget {{ background:transparent; border:none; }}'
         f'QScrollBar:vertical {{ background:transparent; width:8px; margin:4px 2px 4px 0; }}'
-        f'QScrollBar::handle:vertical {{ background:{c(T.T.border_strong)}; min-height:28px; border-radius:3px; }}'
+        f'QScrollBar::handle:vertical {{ background:{c(T.T.border_strong)}; min-height:28px; border-radius:4px; }}'
         f'QScrollBar::handle:vertical:hover {{ background:{muted}; }}'
         f'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,'
         f'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background:none; height:0px; }}'
     )
     primary_qss = (
-        f'PrimaryPushButton {{ background:{accent}; color:{on_accent}; border:none; border-radius:8px; padding:6px 16px; }}'
+        f'PrimaryPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {accent_hover},stop:1 {accent});'
+        f' color:{on_accent}; border:none; border-top:1px solid rgba(255,255,255,0.36);'
+        f' border-radius:9px; padding:6px 16px; font-weight:600; }}'
         f'PrimaryPushButton:hover {{ background:{accent_hover}; }}'
         f'PrimaryPushButton:pressed {{ background:{accent}; }}'
-        f'PrimaryPushButton:disabled {{ background:{c(T.T.muted)}; color:{c(T.T.text_3)}; }}'
+        f'PrimaryPushButton:disabled {{ background:{c(T.T.muted)}; color:{c(T.T.text_3)}; border-top:none; }}'
     )
     if not getattr(dialog, '_custom_yes_style', False):
         setCustomStyleSheet(dialog.yesButton, primary_qss, primary_qss)
+    if hasattr(dialog, 'refresh_custom_theme'):
+        dialog.refresh_custom_theme()
+    dialog.update()
 
 
 def style_dialog(dialog):
@@ -316,40 +436,25 @@ def style_dialog(dialog):
 
 
 class AboutDialog(WorkbenchDialog):
-    """重构版「关于」窗口：品牌视觉主卡 + 引擎/隐私概览条 + 在线更新检查与快捷入口。"""
+    """Apple 液态玻璃版「关于」窗口：品牌视觉主卡 + 引擎/隐私概览条 + 在线更新检查与快捷入口。"""
 
     def __init__(self, parent, version):
         super().__init__(parent)
-        self.setFixedWidth(560)
-        self.preferred_height = 496
+        self.setFixedWidth(568)
+        self.preferred_height = 502
         ver = str(version).lstrip('vV')
         self.version = ver
         self.header_description = False
+        self._last_status_role = 'gray'
         self.viewLayout.setContentsMargins(22, 16, 22, 14)
         self.viewLayout.setSpacing(12)
-
-        dark = isDarkTheme()
-        c = lambda tok: T.c(dark, tok)
-        accent = c(T.T.clay)
-        accent_hover = c(T.CLAY_HOVER)
-        on_accent = c(T.T.text_on_clay)
-        surf2 = c(T.T.surface2)
-        surf3 = c(T.T.surface3)
-        bdr = c(T.T.border)
-        bdr_soft = c(T.T.border_soft)
-        txt = c(T.T.text)
-        txt2 = c(T.T.text_2)
-        txt3 = c(T.T.text_3)
 
         # 页头标题（由 style_dialog 提取至顶部可拖拽栏）
         self.viewLayout.addWidget(QLabel('关于广告图过滤', self))
 
-        # ---- 1. 品牌主视觉卡片 ----
-        hero = QFrame(self)
+        # ---- 1. 品牌主视觉玻璃卡片 ----
+        hero = _GlassCardFrame(self, radius=14.0, elevated=True)
         hero.setObjectName('aboutHeroCard')
-        hero.setStyleSheet(
-            f'QFrame#aboutHeroCard {{ background:{surf2}; border:1px solid {bdr}; border-radius:14px; }}'
-        )
         hero_row = QHBoxLayout(hero)
         hero_row.setContentsMargins(16, 15, 16, 15)
         hero_row.setSpacing(14)
@@ -365,19 +470,16 @@ class AboutDialog(WorkbenchDialog):
         title_row = QHBoxLayout()
         title_row.setContentsMargins(0, 0, 0, 0)
         title_row.setSpacing(8)
-        app_title = QLabel('广告图过滤', hero)
-        app_title.setStyleSheet(f'font-size:17px; font-weight:700; color:{txt};')
-        app_en = QLabel('Ad Image Filter GUI', hero)
-        app_en.setStyleSheet(f'font-size:12px; color:{txt3};')
-        title_row.addWidget(app_title)
-        title_row.addWidget(app_en, 0, Qt.AlignBottom)
+        self._app_title_lbl = QLabel('广告图过滤', hero)
+        self._app_en_lbl = QLabel('Ad Image Filter GUI', hero)
+        title_row.addWidget(self._app_title_lbl)
+        title_row.addWidget(self._app_en_lbl, 0, Qt.AlignBottom)
         title_row.addStretch()
         brand_col.addLayout(title_row)
 
-        tagline = QLabel('本地批量筛查相册引流广告、推广水印与二维码，支持可逆隔离审查。', hero)
-        tagline.setWordWrap(True)
-        tagline.setStyleSheet(f'font-size:12px; color:{txt2};')
-        brand_col.addWidget(tagline)
+        self._tagline_lbl = QLabel('本地批量筛查相册引流广告、推广水印与二维码，支持可逆隔离审查。', hero)
+        self._tagline_lbl.setWordWrap(True)
+        brand_col.addWidget(self._tagline_lbl)
 
         badge_row = QHBoxLayout()
         badge_row.setContentsMargins(0, 3, 0, 0)
@@ -385,23 +487,13 @@ class AboutDialog(WorkbenchDialog):
         self.version_label = QLabel(f'版本 v{ver}', hero)
         self.version_label.setObjectName('versionBadge')
         self.version_label.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
-        self.version_label.setStyleSheet(
-            f'QLabel#versionBadge {{ {T.pill_qss(dark, "clay", radius=10, pad="2px 10px", border=True)}'
-            f' font-size:12px; font-weight:600; }}'
-        )
         badge_row.addWidget(self.version_label)
 
-        offline_pill = QLabel('纯本地离线', hero)
-        offline_pill.setStyleSheet(
-            f'QLabel {{ {T.pill_qss(dark, "ok", radius=10, pad="2px 9px")} font-size:11px; font-weight:600; }}'
-        )
-        badge_row.addWidget(offline_pill)
+        self._offline_pill = QLabel('纯本地离线', hero)
+        badge_row.addWidget(self._offline_pill)
 
         self.license_badge = QLabel('CC BY-NC 4.0', hero)
         self.license_badge.setToolTip('知识共享 署名-非商业性使用 4.0 国际许可协议（CC BY-NC 4.0）')
-        self.license_badge.setStyleSheet(
-            f'QLabel {{ {T.pill_qss(dark, "gray", radius=10, pad="2px 9px")} font-size:11px; font-weight:600; }}'
-        )
         badge_row.addWidget(self.license_badge)
         badge_row.addStretch()
 
@@ -416,40 +508,36 @@ class AboutDialog(WorkbenchDialog):
         hero_row.addLayout(brand_col, 1)
         self.viewLayout.addWidget(hero)
 
-        # ---- 2. 三列关键信息条 ----
+        # ---- 2. 三列关键信息玻璃条 ----
         specs_row = QHBoxLayout()
         specs_row.setContentsMargins(0, 0, 0, 0)
         specs_row.setSpacing(8)
-        pal_label = f"{T.palette_label(T.get_palette())} · {'深色' if dark else '浅色'}"
+        self._spec_labels = []
+        self._theme_val_lbl = None
         for head, val in (
             ('识别通道', '文件名·形状·二维码·OCR'),
             ('隐私策略', '零上传 · 本地缓存与隔离'),
-            ('当前主题', pal_label),
+            ('当前主题', ''),
         ):
-            cell = QFrame(self)
+            cell = _GlassCardFrame(self, radius=11.0)
             cell.setObjectName('aboutSpecCard')
-            cell.setStyleSheet(
-                f'QFrame#aboutSpecCard {{ background:{surf3}; border:1px solid {bdr_soft}; border-radius:10px; }}'
-            )
             cl = QVBoxLayout(cell)
             cl.setContentsMargins(11, 8, 11, 9)
             cl.setSpacing(3)
             h_lbl = QLabel(head, cell)
-            h_lbl.setStyleSheet(f'font-size:11px; color:{txt3}; font-weight:600;')
             v_lbl = QLabel(val, cell)
             v_lbl.setWordWrap(True)
-            v_lbl.setStyleSheet(f'font-size:11px; color:{txt};')
             cl.addWidget(h_lbl)
             cl.addWidget(v_lbl)
+            self._spec_labels.append((h_lbl, v_lbl))
+            if head == '当前主题':
+                self._theme_val_lbl = v_lbl
             specs_row.addWidget(cell, 1)
         self.viewLayout.addLayout(specs_row)
 
-        # ---- 3. 在线更新检查与快捷入口卡片 ----
-        upd_card = QFrame(self)
+        # ---- 3. 在线更新检查与快捷入口玻璃卡片 ----
+        upd_card = _GlassCardFrame(self, radius=12.0, elevated=True)
         upd_card.setObjectName('aboutUpdateCard')
-        upd_card.setStyleSheet(
-            f'QFrame#aboutUpdateCard {{ background:{surf2}; border:1px solid {bdr}; border-radius:12px; }}'
-        )
         upd_lay = QVBoxLayout(upd_card)
         upd_lay.setContentsMargins(16, 13, 16, 13)
         upd_lay.setSpacing(10)
@@ -460,25 +548,16 @@ class AboutDialog(WorkbenchDialog):
         upd_titles = QVBoxLayout()
         upd_titles.setContentsMargins(0, 0, 0, 0)
         upd_titles.setSpacing(2)
-        upd_head = QLabel('版本检查与链接', upd_card)
-        upd_head.setStyleSheet(f'font-size:13px; font-weight:600; color:{txt};')
-        upd_sub = QLabel('仅按需请求 GitHub 发行版元数据，下载与替换由你手动确认', upd_card)
-        upd_sub.setStyleSheet(f'font-size:11px; color:{txt3};')
-        upd_titles.addWidget(upd_head)
-        upd_titles.addWidget(upd_sub)
+        self._upd_head_lbl = QLabel('版本检查与链接', upd_card)
+        self._upd_sub_lbl = QLabel('仅按需请求 GitHub 发行版元数据，下载与替换由你手动确认', upd_card)
+        upd_titles.addWidget(self._upd_head_lbl)
+        upd_titles.addWidget(self._upd_sub_lbl)
         upd_top.addLayout(upd_titles, 1)
 
         self.check_button = PrimaryPushButton('检查更新', upd_card)
         self.check_button.setFixedHeight(32)
         self.check_button.setMinimumWidth(92)
         self.check_button.setCursor(Qt.PointingHandCursor)
-        chk_qss = (
-            f'PrimaryPushButton {{ background:{accent}; color:{on_accent}; border:none; border-radius:8px; padding:4px 14px; font-size:12px; font-weight:600; }}'
-            f'PrimaryPushButton:hover {{ background:{accent_hover}; }}'
-            f'PrimaryPushButton:pressed {{ background:{accent}; }}'
-            f'PrimaryPushButton:disabled {{ background:{c(T.T.muted)}; color:{txt3}; }}'
-        )
-        setCustomStyleSheet(self.check_button, chk_qss, chk_qss)
         self.check_button.clicked.connect(self._check_updates)
         upd_top.addWidget(self.check_button, 0, Qt.AlignVCenter)
         upd_lay.addLayout(upd_top)
@@ -526,7 +605,6 @@ class AboutDialog(WorkbenchDialog):
         self.yesButton.hide()
         self.cancelButton.setText('关闭')
         style_dialog(self)
-        self._style_status_box('gray')
 
         self._copy_reset_timer = QTimer(self)
         self._copy_reset_timer.setSingleShot(True)
@@ -539,12 +617,55 @@ class AboutDialog(WorkbenchDialog):
         self.finished.connect(self._update_timer.stop)
         self.finished.connect(self._copy_reset_timer.stop)
 
+    def refresh_custom_theme(self):
+        dark = isDarkTheme()
+        c = lambda tok: T.c(dark, tok)
+        accent = c(T.T.clay)
+        accent_hover = c(T.CLAY_HOVER)
+        on_accent = c(T.T.text_on_clay)
+        txt, txt2, txt3 = c(T.T.text), c(T.T.text_2), c(T.T.text_3)
+
+        self._app_title_lbl.setStyleSheet(f'font-size:17px; font-weight:700; color:{txt}; background:transparent;')
+        self._app_en_lbl.setStyleSheet(f'font-size:12px; color:{txt3}; background:transparent;')
+        self._tagline_lbl.setStyleSheet(f'font-size:12px; color:{txt2}; background:transparent;')
+        self.version_label.setStyleSheet(
+            f'QLabel#versionBadge {{ {T.glass_pill_qss(dark, "clay", radius=10, pad="2px 10px")}'
+            f' font-size:12px; font-weight:600; }}'
+        )
+        self._offline_pill.setStyleSheet(
+            f'QLabel {{ {T.glass_pill_qss(dark, "ok", radius=10, pad="2px 9px")} font-size:11px; font-weight:600; }}'
+        )
+        self.license_badge.setStyleSheet(
+            f'QLabel {{ {T.glass_pill_qss(dark, "gray", radius=10, pad="2px 9px")} font-size:11px; font-weight:600; }}'
+        )
+        for h_lbl, v_lbl in self._spec_labels:
+            h_lbl.setStyleSheet(f'font-size:11px; color:{txt3}; font-weight:600; background:transparent;')
+            v_lbl.setStyleSheet(f'font-size:11px; color:{txt}; background:transparent;')
+        if self._theme_val_lbl is not None:
+            self._theme_val_lbl.setText(f"{T.palette_label(T.get_palette())} · {'深色' if dark else '浅色'}")
+        self._upd_head_lbl.setStyleSheet(f'font-size:13px; font-weight:600; color:{txt}; background:transparent;')
+        self._upd_sub_lbl.setStyleSheet(f'font-size:11px; color:{txt3}; background:transparent;')
+        chk_qss = (
+            f'PrimaryPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {accent_hover},stop:1 {accent});'
+            f' color:{on_accent}; border:none; border-top:1px solid rgba(255,255,255,0.36);'
+            f' border-radius:9px; padding:4px 14px; font-size:12px; font-weight:600; }}'
+            f'PrimaryPushButton:hover {{ background:{accent_hover}; }}'
+            f'PrimaryPushButton:pressed {{ background:{accent}; }}'
+            f'PrimaryPushButton:disabled {{ background:{c(T.T.muted)}; color:{txt3}; border-top:none; }}'
+        )
+        setCustomStyleSheet(self.check_button, chk_qss, chk_qss)
+        self._style_status_box(self._last_status_role)
+
     def _style_status_box(self, role: str):
+        self._last_status_role = role
         dark = isDarkTheme()
         fg, fill, edge = T.sem(dark, role)
+        spec_soft = T.c(dark, T.T.glass_specular_soft)
         text_color = T.c(dark, T.T.text_2) if role == 'gray' else fg
         self.status_box.setStyleSheet(
-            f'QFrame#aboutStatusBox {{ background:{fill}; border:1px solid {edge}; border-radius:8px; }}'
+            f'QFrame#aboutStatusBox {{ background:{fill};'
+            f' border-top:1px solid {spec_soft}; border-left:1px solid {edge};'
+            f' border-right:1px solid {edge}; border-bottom:1px solid {edge}; border-radius:9px; }}'
         )
         self.update_status.setStyleSheet(f'font-size:12px; color:{text_color}; background:transparent;')
 
@@ -647,13 +768,17 @@ class NoticeDialog(WorkbenchDialog):
             self._custom_yes_style = True
             dark = isDarkTheme()
             danger = T.c(dark, T.T.danger)
+            d_col = GE.parse_color(danger)
+            danger_top = d_col.lighter(118).name()
             dis_bg = T.c(dark, T.T.muted)
             dis_fg = T.c(dark, T.T.text_3)
             danger_qss = (
-                f'PrimaryPushButton {{ background:{danger}; color:#ffffff; border:none; border-radius:8px; padding:6px 16px; }}'
-                f'PrimaryPushButton:hover {{ background:{danger}; }}'
+                f'PrimaryPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {danger_top},stop:1 {danger});'
+                f' color:#ffffff; border:none; border-top:1px solid rgba(255,255,255,0.34);'
+                f' border-radius:9px; padding:6px 16px; font-weight:600; }}'
+                f'PrimaryPushButton:hover {{ background:{danger_top}; }}'
                 f'PrimaryPushButton:pressed {{ background:{danger}; }}'
-                f'PrimaryPushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; }}'
+                f'PrimaryPushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; border-top:none; }}'
             )
             setCustomStyleSheet(self.yesButton, danger_qss, danger_qss)
         style_dialog(self)

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
-"""统一主题工作台的视图构造；扫描和文件操作仍由 App 协调。"""
-from PySide6.QtCore import Qt, QSize, QTimer
+"""Apple 液态玻璃工作台的视图构造；扫描和文件操作仍由 App 协调。"""
+from PySide6.QtCore import QEvent, QObject, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListView, QAbstractItemView,
     QSplitter, QSizePolicy, QScrollArea, QPushButton, QButtonGroup, QGridLayout,
@@ -10,10 +11,89 @@ from qfluentwidgets import (
     SearchLineEdit, TextEdit, CaptionLabel, FluentIcon as FIF, isDarkTheme,
 )
 import cds_tokens as T
+import glass_engine as GE
+
+
+class _GlassTrackIndicator(QWidget):
+    """分段轨道内可平滑滑动的液态玻璃滑块（带顶部镜面高光与柔和语义描边）。"""
+
+    def __init__(self, parent=None, radius: float = 6.5):
+        super().__init__(parent)
+        self._radius = float(radius)
+        self._role = 'gray'
+        self._dark = False
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_StyledBackground, False)
+
+    def set_style_state(self, dark: bool, role: str):
+        self._dark = bool(dark)
+        self._role = role
+        self.update()
+
+    def paintEvent(self, _event):
+        rf = QRectF(self.rect())
+        if rf.width() <= 2 or rf.height() <= 2:
+            return
+        dark = self._dark
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+
+        # 微弱投影
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 48 if dark else 22))
+        p.drawRoundedRect(rf.adjusted(0.5, 1.5, -0.5, 0.5), self._radius, self._radius)
+
+        pill_rect = rf.adjusted(0.5, 0.5, -0.5, -0.5)
+        clip = QPainterPath()
+        clip.addRoundedRect(pill_rect, self._radius, self._radius)
+        p.save()
+        p.setClipPath(clip)
+
+        base = GE.parse_color(T.c(dark, T.T.seg_pill))
+        p.fillRect(pill_rect, base)
+
+        sheen = QLinearGradient(pill_rect.left(), pill_rect.top(), pill_rect.left(), pill_rect.bottom())
+        if dark:
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 38))
+            sheen.setColorAt(0.45, QColor(255, 255, 255, 8))
+            sheen.setColorAt(1.0, QColor(0, 0, 0, 26))
+        else:
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 175))
+            sheen.setColorAt(0.5, QColor(255, 255, 255, 55))
+            sheen.setColorAt(1.0, QColor(20, 24, 32, 10))
+        p.fillRect(pill_rect, sheen)
+
+        # 语义微光底染
+        if self._role not in ('gray', 'clay', ''):
+            _, fill, _ = T.sem(dark, self._role)
+            tint = GE.parse_color(fill)
+            tint.setAlpha(int(tint.alpha() * 0.55))
+            p.fillRect(pill_rect, tint)
+
+        # 顶部镜面高光线
+        spec = GE.parse_color(T.c(dark, T.T.glass_specular))
+        p.setPen(QPen(spec, 1.0))
+        inset = max(4.0, self._radius * 0.65)
+        if pill_rect.width() - inset * 2 > 2:
+            p.drawLine(
+                int(pill_rect.left() + inset), int(pill_rect.top() + 1),
+                int(pill_rect.right() - inset), int(pill_rect.top() + 1),
+            )
+        p.restore()
+
+        # 折射边框
+        if self._role not in ('gray', 'clay', ''):
+            _, _, edge = T.sem(dark, self._role)
+            border_col = GE.parse_color(edge)
+        else:
+            border_col = GE.parse_color(T.c(dark, T.T.border))
+        p.setPen(QPen(border_col, 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(pill_rect, self._radius, self._radius)
 
 
 class ReviewCategories(QWidget):
-    """可见的审查分类分段胶囊；原 ComboBox 继续提供兼容索引和变更信号。"""
+    """可见的审查分类分段胶囊（带平滑滑动液态玻璃指示器）；原 ComboBox 继续提供兼容索引和变更信号。"""
     LABELS = ('全部待审', '广告', '疑似', '异常')
     ROLES = ('clay', 'ad', 'suspect', 'error')
 
@@ -21,13 +101,16 @@ class ReviewCategories(QWidget):
         super().__init__(parent)
         self.control = control
         self.setObjectName('categoryTrack')
-        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_StyledBackground, False)
         self.setFixedHeight(32)
         self.counts = (0, 0, 0, 0)
         self._rendered = None
+        self._slide = None
         layout = QHBoxLayout(self)
         layout.setContentsMargins(3, 3, 3, 3)
         layout.setSpacing(2)
+        self._indicator = _GlassTrackIndicator(self, radius=6.5)
+        self._indicator.lower()
         self.group = QButtonGroup(self)
         self.buttons = []
         for index, label in enumerate(self.LABELS):
@@ -39,13 +122,13 @@ class ReviewCategories(QWidget):
             layout.addWidget(button)
             self.buttons.append(button)
         self.group.idClicked.connect(self._on_clicked)
-        control.currentIndexChanged.connect(lambda _: self.update_counts(self.counts))
-        self.update_counts(self.counts)
+        control.currentIndexChanged.connect(lambda _: self.update_counts(self.counts, animate=True))
+        self.update_counts(self.counts, animate=False)
 
     def _on_clicked(self, index):
         win = self.window()
-        if getattr(win, '_selected_only', False) and not any(
-                it.get('path') in getattr(win, 'checked', ()) for it in getattr(win, 'items', ())):
+        # 无论是否已勾选图片，在「查看已选」态点击任意分类胶囊都立即退出「查看已选」并切换至目标分类
+        if getattr(win, '_selected_only', False):
             win._selected_only = False
             win._filters_before_selected = None
             if self.control.currentIndex() == index and hasattr(win, 'refresh'):
@@ -54,32 +137,82 @@ class ReviewCategories(QWidget):
 
     def refresh_theme(self):
         self._rendered = None
-        self.update_counts(self.counts)
+        self.update_counts(self.counts, animate=False)
+        self.update()
 
-    def update_counts(self, counts):
+    def paintEvent(self, _event):
+        dark = isDarkTheme()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rf = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(GE.parse_color(T.c(dark, T.T.border_soft)), 1.0))
+        p.setBrush(GE.parse_color(T.c(dark, T.T.seg_track)))
+        p.drawRoundedRect(rf, 9.0, 9.0)
+
+    def _position_indicator(self, animate: bool = False):
+        idx = self.control.currentIndex()
+        if not (0 <= idx < len(self.buttons)):
+            self._indicator.hide()
+            return
+        if self.layout() is not None:
+            self.layout().activate()
+        target_btn = self.buttons[idx]
+        target = target_btn.geometry()
+        if target.width() <= 0 or target.height() <= 0:
+            return
+        dark = isDarkTheme()
+        role = self.ROLES[idx] if idx > 0 else 'gray'
+        self._indicator.set_style_state(dark, role)
+        self._indicator.show()
+        self._indicator.lower()
+        slide = self._slide
+        if slide is not None:
+            try:
+                slide.stop()
+            except RuntimeError:
+                pass
+            self._slide = None
+        if animate and self.isVisible() and self._indicator.geometry().width() > 0:
+            anim = QPropertyAnimation(self._indicator, b'geometry', self)
+            anim.setDuration(220)
+            anim.setEasingCurve(T.EASE_OUT)
+            anim.setStartValue(self._indicator.geometry())
+            anim.setEndValue(target)
+            anim.finished.connect(lambda: setattr(self, '_slide', None))
+            self._slide = anim
+            anim.start()
+        else:
+            self._indicator.setGeometry(target)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_indicator(animate=False)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._position_indicator(animate=False)
+
+    def update_counts(self, counts, animate: bool = False):
         self.counts = tuple(counts)
         dark = isDarkTheme()
-        key = (self.counts, self.control.currentIndex(), dark, T.get_palette())
+        cur_idx = self.control.currentIndex()
+        key = (self.counts, cur_idx, dark, T.get_palette())
         if key == self._rendered:
             return
         self._rendered = key
-        track_bg = T.c(dark, T.T.seg_track)
-        pill_bg = T.c(dark, T.T.seg_pill)
-        border = T.c(dark, T.T.border)
         accent = T.c(dark, T.T.clay)
-        self.setStyleSheet(
-            f'#categoryTrack {{ background:{track_bg}; border-radius:9px; }}')
+        self.setStyleSheet('#categoryTrack { background: transparent; border: none; }')
         for index, (label, role, count, button) in enumerate(zip(self.LABELS, self.ROLES, counts, self.buttons)):
-            active = self.control.currentIndex() == index
+            active = cur_idx == index
             button.setChecked(active)
             button.setText(f'{label} {count}')
             button.setAccessibleName(f'{label}，{count} 张')
             button.setToolTip(f'{label}：{count} 张；正常图片不进入待审列表')
-            fg, fill, edge = T.sem(dark, role)
+            fg, fill, _ = T.sem(dark, role)
             if active:
                 button.setStyleSheet(
-                    f'QPushButton {{ color:{fg}; background:{pill_bg};'
-                    f' border:1px solid {edge if index > 0 else border};'
+                    f'QPushButton {{ color:{fg}; background:transparent;'
+                    f' border:1px solid transparent;'
                     f' border-radius:6px; padding:0 8px; font-size:12px; font-weight:600; }}'
                     f'QPushButton:focus {{ border:1.5px solid {accent}; }}')
             else:
@@ -90,21 +223,33 @@ class ReviewCategories(QWidget):
                     f' border-radius:6px; padding:0 8px; font-size:12px; font-weight:400; }}'
                     f'QPushButton:hover {{ background:{fill}; color:{fg}; }}'
                     f'QPushButton:focus {{ border:1.5px solid {accent}; }}')
+        self._position_indicator(animate=animate)
+        QTimer.singleShot(0, lambda: self._safe_sync_indicator())
+
+    def _safe_sync_indicator(self):
+        try:
+            if self._slide is None:
+                self._position_indicator(animate=False)
+        except RuntimeError:
+            pass
 
 
 class DensitySwitcher(QWidget):
-    """三档卡片网格密度切换器（紧凑 / 标准 / 大图）。"""
+    """三档卡片网格密度切换器（带平滑滑动液态玻璃滑块）。"""
 
     def __init__(self, on_change, parent=None):
         super().__init__(parent)
         self._on_change = on_change
         self._current = T.DEFAULT_DENSITY
+        self._slide = None
         self.setObjectName('densityTrack')
-        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_StyledBackground, False)
         self.setFixedHeight(28)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setSpacing(2)
+        self._indicator = _GlassTrackIndicator(self, radius=5.5)
+        self._indicator.lower()
         self.buttons = {}
         for key in T.DENSITY_ORDER:
             spec = T.DENSITIES[key]
@@ -117,35 +262,102 @@ class DensitySwitcher(QWidget):
             btn.clicked.connect(lambda _=False, k=key: self._on_change(k))
             lay.addWidget(btn)
             self.buttons[key] = btn
-        self.refresh_theme()
+        self.refresh_theme(animate=False)
+
+    def paintEvent(self, _event):
+        dark = isDarkTheme()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rf = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(GE.parse_color(T.c(dark, T.T.border_soft)), 1.0))
+        p.setBrush(GE.parse_color(T.c(dark, T.T.seg_track)))
+        p.drawRoundedRect(rf, 7.5, 7.5)
+
+    def _position_indicator(self, animate: bool = False):
+        btn = self.buttons.get(self._current)
+        if btn is None:
+            return
+        if self.layout() is not None:
+            self.layout().activate()
+        target = btn.geometry()
+        if target.width() <= 0:
+            return
+        self._indicator.set_style_state(isDarkTheme(), 'gray')
+        self._indicator.show()
+        self._indicator.lower()
+        slide = self._slide
+        if slide is not None:
+            try:
+                slide.stop()
+            except RuntimeError:
+                pass
+            self._slide = None
+        if animate and self.isVisible() and self._indicator.geometry().width() > 0:
+            anim = QPropertyAnimation(self._indicator, b'geometry', self)
+            anim.setDuration(200)
+            anim.setEasingCurve(T.EASE_OUT)
+            anim.setStartValue(self._indicator.geometry())
+            anim.setEndValue(target)
+            anim.finished.connect(lambda: setattr(self, '_slide', None))
+            self._slide = anim
+            anim.start()
+        else:
+            self._indicator.setGeometry(target)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_indicator(animate=False)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._position_indicator(animate=False)
 
     def set_density(self, key: str):
         if key not in self.buttons:
             key = T.DEFAULT_DENSITY
+        changed = key != self._current
         self._current = key
-        self.refresh_theme()
+        self.refresh_theme(animate=changed)
 
-    def refresh_theme(self):
+    def refresh_theme(self, animate: bool = False):
         dark = isDarkTheme()
-        track = T.c(dark, T.T.seg_track)
-        pill = T.c(dark, T.T.seg_pill)
-        border = T.c(dark, T.T.border)
         accent = T.c(dark, T.T.clay)
         txt2 = T.c(dark, T.T.text_2)
         hov = T.c(dark, T.T.hover)
-        self.setStyleSheet(f'#densityTrack {{ background:{track}; border-radius:7px; }}')
+        self.setStyleSheet('#densityTrack { background: transparent; border: none; }')
         for key, btn in self.buttons.items():
             active = key == self._current
             btn.setChecked(active)
             if active:
                 btn.setStyleSheet(
-                    f'QPushButton {{ background:{pill}; color:{accent}; border:1px solid {border};'
+                    f'QPushButton {{ background:transparent; color:{accent}; border:none;'
                     f' border-radius:5px; font-size:11px; font-weight:600; padding:0; }}')
             else:
                 btn.setStyleSheet(
                     f'QPushButton {{ background:transparent; color:{txt2}; border:none;'
                     f' border-radius:5px; font-size:11px; font-weight:400; padding:0; }}'
                     f'QPushButton:hover {{ background:{hov}; color:{accent}; }}')
+        self._position_indicator(animate=animate)
+        self.update()
+
+
+class _SearchEscFilter(QObject):
+    """搜索框 Esc 交互：有词时清空并刷新，空时交还焦点给图片网格。"""
+
+    def __init__(self, app, search_edit):
+        super().__init__(search_edit)
+        self._app = app
+        self._edit = search_edit
+
+    def eventFilter(self, watched, event):
+        if watched is self._edit and event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+            if self._edit.text():
+                self._edit.clear()
+                self._app.refresh()
+            elif hasattr(self._app, 'grid'):
+                self._app.grid.setFocus(Qt.OtherFocusReason)
+            return True
+        return super().eventFilter(watched, event)
 
 
 def adapt_workbench(app):
@@ -169,7 +381,11 @@ def adapt_workbench(app):
         app.lbl_disposal.setVisible(app.width() >= 1200)
     if hasattr(app, 'results_scope'):
         app.results_scope.setVisible(app.width() >= 1020)
-    app.status.setMaximumWidth(max(160, app.width() - 410))
+    # 按底栏实际可见元素计算状态胶囊最大宽度，避免中宽窗口被无谓挤压截断
+    reserved = 300 if not narrow else 230
+    if app.local_notice.isVisible():
+        reserved += 96
+    app.status.setMaximumWidth(max(160, app.width() - reserved))
 
 
 def configure_fonts():
@@ -210,8 +426,8 @@ def build_workbench(app):
         setattr(app, name, w)
         return w
 
-    # ---- Layer 1: 紧凑顶栏 (48px) ----
-    top = QWidget(app)
+    # ---- Layer 1: 紧凑液态玻璃顶栏 (48px) ----
+    top = GE.GlassPanel(app, role='bar', borders=('bottom',), top_specular=True, pointer_glow=True)
     top.setObjectName('topBar')
     top.setFixedHeight(48)
     app.top_bar = top
@@ -237,7 +453,7 @@ def build_workbench(app):
     tl.addWidget(button('btn_more_actions', '更多', app.open_workbench_menu, top, FIF.MORE))
     root.addWidget(top)
 
-    # ---- Layer 2: 紧凑来源文件夹条 (38px) ----
+    # ---- Layer 2: 紧凑来源文件夹玻璃条 (38px) ----
     app.folder_bar = FolderBar(app)
     app.folder_bar.rebuild()
     root.addWidget(app.folder_bar)
@@ -261,8 +477,8 @@ def build_workbench(app):
     ll.setSpacing(0)
     app.results_panel = left
 
-    # ---- 精简双行筛选工具带 (88px，原 144px 省 56px) ----
-    fbar = QWidget(left)
+    # ---- 精简双行玻璃筛选工具带 (88px) ----
+    fbar = GE.GlassPanel(left, role='panel', borders=('bottom',), top_specular=False, pointer_glow=True)
     fbar.setObjectName('filterBar')
     fbar.setFixedHeight(88)
     app.filter_bar = fbar
@@ -270,7 +486,7 @@ def build_workbench(app):
     fl.setContentsMargins(16, 8, 16, 6)
     fl.setSpacing(6)
 
-    # 第 1 行：分类分段胶囊 + 清除筛选 | 显示范围 + 三档密度 + 导出
+    # 第 1 行：分类滑动玻璃胶囊 + 清除筛选 | 显示范围 + 三档密度 + 导出
     heading = QHBoxLayout()
     heading.setSpacing(6)
     app.f_verdict = ComboBox(fbar)
@@ -297,9 +513,11 @@ def build_workbench(app):
     filters = QHBoxLayout()
     filters.setSpacing(6)
     app.f_search = SearchLineEdit(fbar)
-    app.f_search.setPlaceholderText('搜索文件名或路径')
+    app.f_search.setPlaceholderText('搜索文件名或路径（Esc 清空）')
     app.f_search.setMinimumWidth(96)
     app.f_search.setFixedHeight(30)
+    app._search_esc_filter = _SearchEscFilter(app, app.f_search)
+    app.f_search.installEventFilter(app._search_esc_filter)
     app._search_timer = QTimer(app)
     app._search_timer.setSingleShot(True)
     app._search_timer.setInterval(250)
@@ -355,6 +573,7 @@ def build_workbench(app):
     grid.setGridSize(QSize(dspec['grid_w'], dspec['grid_h']))
     grid.setSelectionMode(QAbstractItemView.ExtendedSelection)
     grid.setSelectionRectVisible(False)
+    grid.setMouseTracking(True)
     grid.setModel(app.model)
     grid.setFrameShape(QListView.NoFrame)
     grid.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -370,6 +589,7 @@ def build_workbench(app):
     grid.doubleClicked.connect(lambda _: app.open_big())
     grid.setContextMenuPolicy(Qt.CustomContextMenu)
     grid.customContextMenuRequested.connect(app._on_context_menu)
+    grid.viewport().setMouseTracking(True)
     grid.viewport().installEventFilter(app)
     grid.installEventFilter(app)
     app._band_start = None
@@ -388,8 +608,8 @@ def build_workbench(app):
     gl.addWidget(grid)
     ll.addWidget(gwrap, 1)
 
-    # ---- 右侧详情面板 ----
-    detail = QWidget(splitter)
+    # ---- 右侧玻璃详情面板 ----
+    detail = GE.GlassPanel(splitter, role='panel', borders=('left',), top_specular=True, pointer_glow=True)
     detail.setObjectName('detailPanel')
     detail.setMinimumWidth(320)
     detail.setMaximumWidth(520)
@@ -422,7 +642,7 @@ def build_workbench(app):
     app.preview.setAlignment(Qt.AlignCenter)
     app.preview.setMinimumHeight(130)
     app.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
-    body_layout.addWidget(app.preview, 2)
+    body_layout.addWidget(app.preview, 1)
     app.detail_filename = QLabel('尚未选择图片', detail)
     app.detail_filename.setObjectName('detailFilename')
     app.detail_filename.setWordWrap(True)
@@ -437,8 +657,8 @@ def build_workbench(app):
     body_layout.addWidget(app.detail_path)
     app.info = TextEdit(detail)
     app.info.setReadOnly(True)
-    app.info.setMinimumHeight(96)
-    app.info.setMaximumHeight(240)
+    app.info.setMinimumHeight(112)
+    app.info.setMaximumHeight(260)
     body_layout.addWidget(app.info, 1)
     nav = QHBoxLayout()
     nav.setSpacing(4)
@@ -466,8 +686,8 @@ def build_workbench(app):
     splitter.setSizes([1020, 340])
     splitter.splitterMoved.connect(lambda *_: app._resize_timer.start())
 
-    # ---- 紧凑底部处置条 (60px / 窄屏 96px) ----
-    bot = QWidget(app)
+    # ---- 紧凑底部玻璃处置条 (60px / 窄屏 96px) ----
+    bot = GE.GlassPanel(app, role='bar', borders=('top',), top_specular=True, pointer_glow=True)
     bot.setObjectName('bottomBar')
     bot.setFixedHeight(60)
     app.bot = bot
@@ -518,8 +738,8 @@ def build_workbench(app):
     app.btn_dispose.setMinimumWidth(128)
     root.addWidget(bot)
 
-    # ---- 极简底栏状态 (30px) ----
-    footer = QWidget(app)
+    # ---- 极简玻璃底栏状态 (30px) ----
+    footer = GE.GlassPanel(app, role='footer', borders=('top',), top_specular=False, pointer_glow=False)
     footer.setObjectName('footerBar')
     footer.setFixedHeight(30)
     app.footer = footer

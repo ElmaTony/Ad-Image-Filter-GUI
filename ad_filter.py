@@ -2145,7 +2145,7 @@ def _safe_move(src: Path, dst: Path) -> None:
                     pass
             raise
     except Exception:
-        if dst.exists() and src.exists():
+        if not dst_existed and dst.exists() and src.exists():
             try:
                 if not os.path.samefile(src, dst) and not _files_identical(src, dst):
                     _safe_unlink(dst)

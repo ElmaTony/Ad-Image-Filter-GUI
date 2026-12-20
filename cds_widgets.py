@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""暖陶工作台基础交互组件：空状态、Toast 提示与快捷命令面板。"""
-from PySide6.QtCore import Qt, QEvent, QPropertyAnimation, QTimer
-from PySide6.QtGui import QFont, QKeySequence, QShortcut
+"""Apple 液态玻璃基础交互组件：空状态、真实模糊折射 Toast 与快捷命令面板。"""
+from PySide6.QtCore import Qt, QEvent, QPointF, QPropertyAnimation, QRect, QRectF, QSize, QTimer
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QPushButton, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QPushButton, QStyle, QStyledItemDelegate,
+    QVBoxLayout, QWidget,
 )
 
 import cds_tokens as T
 from cds_tokens import T as TT
+import glass_engine as GE
 
 
 def _font(px=13, bold=False):
@@ -19,44 +21,77 @@ def _font(px=13, bold=False):
     return f
 
 
-# ============================================================ 空状态
+# ============================================================ 空状态（居中磨砂玻璃卡）
 class CDSEmptyState(QWidget):
     def __init__(self, glyph="", title="", desc="", parent=None):
         super().__init__(parent)
         self.dark = True
+        self.setAttribute(Qt.WA_StyledBackground, False)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 32, 24, 32)
-        lay.setSpacing(6)
+        lay.setContentsMargins(32, 32, 32, 32)
+        lay.setSpacing(8)
+        lay.addStretch(1)
         self.title = QLabel(title, self)
         self.title.setAlignment(Qt.AlignCenter)
-        self.title.setFont(_font(13, bold=True))
-        lay.addWidget(self.title)
+        self.title.setFont(_font(15, bold=True))
+        self.title.setMaximumWidth(400)
+        lay.addWidget(self.title, 0, Qt.AlignHCenter)
         self.desc = QLabel(desc, self)
         self.desc.setAlignment(Qt.AlignCenter)
         self.desc.setFont(_font(12))
         self.desc.setWordWrap(True)
-        lay.addWidget(self.desc)
+        self.desc.setMaximumWidth(380)
+        lay.addWidget(self.desc, 0, Qt.AlignHCenter)
+        lay.addStretch(1)
         self.refresh_theme(True)
 
     def refresh_theme(self, dark: bool):
         self.dark = dark
-        self.title.setStyleSheet(f"color: {T.c(dark, TT.text)};")
-        self.desc.setStyleSheet(f"color: {T.c(dark, TT.text_2)};")
+        self.title.setStyleSheet(f"color: {T.c(dark, TT.text)}; background: transparent;")
+        self.desc.setStyleSheet(f"color: {T.c(dark, TT.text_2)}; background: transparent;")
+        self.update()
+
+    def paintEvent(self, _event):
+        if self.width() < 120 or self.height() < 100:
+            return
+        t_geo = self.title.geometry()
+        d_geo = self.desc.geometry()
+        content_rect = t_geo.united(d_geo)
+        if content_rect.isEmpty():
+            return
+        pad_x, pad_y = 36, 26
+        card_w = min(max(240, self.width() - 32), max(300, content_rect.width() + pad_x * 2))
+        card_h = min(max(100, self.height() - 32), max(108, content_rect.height() + pad_y * 2))
+        cx = (self.width() - card_w) * 0.5
+        cy = (self.height() - card_h) * 0.5
+        card_rect = QRectF(cx, cy, card_w, card_h)
+        p = QPainter(self)
+        GE.paint_glass_surface(
+            p, card_rect, self.dark,
+            radius=T.R_XL,
+            fill_color=T.c(self.dark, TT.glass_card),
+            top_specular=True,
+            elevated=True,
+            accent_rgb=T.accent_rgb(self.dark),
+        )
 
 
-# ============================================================ Toast（右下角自消失）
+# ============================================================ Toast（右下角液态玻璃自消失）
 class CDSToast(QFrame):
     _stack = []
 
     def __init__(self, parent, text, kind="ok"):
         super().__init__(parent)
-        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_StyledBackground, False)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.kind = kind
+        self.dark = getattr(parent, "theme", "dark") == "dark"
         self._closing = False
         self._raw_text = text
+        self._backdrop_pix = None
         lay = QHBoxLayout(self)
         lay.setContentsMargins(14, 0, 14, 0)
+        lay.setSpacing(8)
         icon = {"ok": "✓", "warn": "!", "err": "✕"}.get(kind, "✓")
         self.ico = QLabel(icon, self)
         self.ico.setFont(_font(12, bold=True))
@@ -64,9 +99,9 @@ class CDSToast(QFrame):
         self.lbl.setFont(_font(12))
         lay.addWidget(self.ico)
         lay.addWidget(self.lbl)
-        self.setFixedHeight(36)
+        self.setFixedHeight(38)
         self.adjustSize()
-        self.refresh_theme(getattr(parent, "theme", "dark") == "dark")
+        self.refresh_theme(self.dark)
         self._effect = QGraphicsOpacityEffect(self)
         self._effect.setOpacity(0.0)
         self.setGraphicsEffect(self._effect)
@@ -81,14 +116,51 @@ class CDSToast(QFrame):
         self._dismiss_timer.timeout.connect(self._fade_out)
         self.destroyed.connect(self._on_destroyed)
 
+    def _capture_backdrop(self):
+        host = self.parent()
+        if host is None or not isinstance(host, QWidget):
+            self._backdrop_pix = None
+            return
+        try:
+            if not host.isVisible() or self.width() <= 4 or self.height() <= 4:
+                self._backdrop_pix = None
+                return
+            img = GE.capture_backdrop(host, self.geometry(), hide_widgets=tuple(CDSToast._stack))
+            if not img.isNull():
+                self._backdrop_pix = GE.blur_and_refract(
+                    img,
+                    radius=18.0,
+                    saturate=1.30,
+                    refract_px=3.5,
+                    tint=T.c(self.dark, TT.glass_elevated),
+                    corner_radius=12.0,
+                )
+            else:
+                self._backdrop_pix = None
+        except RuntimeError:
+            self._backdrop_pix = None
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        GE.paint_glass_surface(
+            p, self.rect(), self.dark,
+            radius=12.0,
+            fill_color=T.c(self.dark, TT.glass_elevated),
+            top_specular=True,
+            elevated=True,
+            backdrop_pix=self._backdrop_pix,
+            accent_rgb=T.accent_rgb(self.dark),
+        )
+
     def refresh_theme(self, dark: bool):
+        self.dark = bool(dark)
         color = {"ok": T.c(dark, TT.ok), "warn": T.c(dark, TT.warn), "err": T.c(dark, TT.danger)}.get(
             self.kind, T.c(dark, TT.ok))
-        self.setStyleSheet(
-            f"CDSToast {{ background: {T.c(dark, TT.surface2)}; border: 1px solid {T.c(dark, TT.border)};"
-            f" border-radius: {T.R_MD}px; }}")
+        self.setStyleSheet("CDSToast { background: transparent; border: none; }")
         self.ico.setStyleSheet(f"color: {color}; background: transparent;")
         self.lbl.setStyleSheet(f"color: {T.c(dark, TT.text)}; background: transparent;")
+        self._capture_backdrop()
+        self.update()
 
     @classmethod
     def _layout_stack(cls, host):
@@ -111,7 +183,7 @@ class CDSToast(QFrame):
             max_w = max(120, hw - T.TOAST_MARGIN * 2)
             toast.setMaximumWidth(max_w)
             raw = getattr(toast, "_raw_text", toast.lbl.text())
-            text_budget = max(60, max_w - 56)
+            text_budget = max(60, max_w - 58)
             elided = toast.lbl.fontMetrics().elidedText(raw, Qt.ElideRight, text_budget)
             if toast.lbl.text() != elided:
                 toast.lbl.setText(elided)
@@ -119,6 +191,7 @@ class CDSToast(QFrame):
             x = max(T.TOAST_MARGIN, hw - T.TOAST_MARGIN - toast.width())
             y = hh - T.TOAST_MARGIN - toast.height() - idx * (toast.height() + 8)
             toast.move(x, max(T.TOAST_MARGIN + 48, y))
+            toast._capture_backdrop()
 
     @classmethod
     def close_for_host(cls, host):
@@ -185,40 +258,115 @@ class CDSToast(QFrame):
             CDSToast._layout_stack(host)
 
 
-# ============================================================ 命令面板（Ctrl+K）
+# ============================================================ 命令面板行绘制委托（支持快捷键徽章）
+class _PaletteItemDelegate(QStyledItemDelegate):
+    def __init__(self, palette_widget):
+        super().__init__(palette_widget)
+        self._pal = palette_widget
+        self._f_main = _font(13)
+        self._f_main_sel = _font(13, bold=True)
+        self._f_key = _font(11)
+
+    def sizeHint(self, option, index):
+        return QSize(option.rect.width(), 34)
+
+    def paint(self, painter, option, index):
+        dark = self._pal.dark
+        rect = option.rect.adjusted(2, 1, -2, -1)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        enabled = bool(index.data(Qt.UserRole + 1) is not False)
+        text = str(index.data(Qt.DisplayRole) or "")
+        shortcut = str(index.data(Qt.UserRole + 2) or "")
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        accent_hex = T.c(dark, TT.clay)
+        if selected and enabled:
+            painter.setPen(QPen(GE.parse_color(T.c(dark, TT.border_clay)), 1.0))
+            painter.setBrush(GE.parse_color(T.c(dark, TT.clay_fill)))
+            painter.drawRoundedRect(QRectF(rect), 8.0, 8.0)
+            # 顶部微高光线
+            spec = GE.parse_color(T.c(dark, TT.glass_specular_soft))
+            spec.setAlpha(min(spec.alpha(), 110 if not dark else 60))
+            painter.setPen(QPen(spec, 1.0))
+            painter.drawLine(rect.left() + 8, rect.top() + 1, rect.right() - 8, rect.top() + 1)
+        elif hovered and enabled:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(GE.parse_color(T.c(dark, TT.hover)))
+            painter.drawRoundedRect(QRectF(rect), 8.0, 8.0)
+
+        right_pad = 12
+        if shortcut:
+            fm_k = painter.fontMetrics()
+            painter.setFont(self._f_key)
+            fm_k = painter.fontMetrics()
+            kw = fm_k.horizontalAdvance(shortcut) + 12
+            kr = QRectF(rect.right() - kw - 8, rect.center().y() - 9.5, kw, 19.0)
+            painter.setPen(QPen(GE.parse_color(T.c(dark, TT.border)), 1.0))
+            painter.setBrush(GE.parse_color(T.c(dark, TT.seg_track)))
+            painter.drawRoundedRect(kr, 5.0, 5.0)
+            painter.setPen(GE.parse_color(T.c(dark, TT.text_2 if enabled else TT.text_3)))
+            painter.drawText(kr, Qt.AlignCenter, shortcut)
+            right_pad = int(kw + 20)
+
+        painter.setFont(self._f_main_sel if (selected and enabled) else self._f_main)
+        if not enabled:
+            fg = GE.parse_color(T.c(dark, TT.text_3))
+        elif selected:
+            fg = GE.parse_color(accent_hex)
+        else:
+            fg = GE.parse_color(T.c(dark, TT.text))
+        painter.setPen(fg)
+        text_rect = rect.adjusted(12, 0, -right_pad, 0)
+        elided = painter.fontMetrics().elidedText(text, Qt.ElideRight, max(20, text_rect.width()))
+        painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
+        painter.restore()
+
+
+# ============================================================ 命令面板（Ctrl+K，真实玻璃模糊折射）
 class CDSCommandPalette(QWidget):
     """浮层：输入框 + 结果列表；↑↓ 选择，Enter/单击 执行，Esc 或点击外部关闭。"""
 
     def __init__(self, parent, commands):
         super().__init__(parent)
-        self.cmds = commands          # [(显示名, 回调), ...] 或 [(显示名, 回调, 是否可用), ...]
+        self.cmds = commands  # [(显示名, 回调), (显示名, 回调, 可用), (显示名, 回调, 可用, 快捷键)]
         self.dark = getattr(parent, 'theme', 'light') == 'dark'
-        self.setAttribute(Qt.WA_StyledBackground, True)
+        self._backdrop_pix = None
+        self._cursor_pos: QPointF | None = None
+        self._prev_focus = QApplication.focusWidget()
+        self._running_command = False
+        self._restored_focus = False
+        self.setAttribute(Qt.WA_StyledBackground, False)
+        self.setMouseTracking(True)
         self.setWindowFlags(Qt.Widget)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 16, 16, 12)
-        lay.setSpacing(12)
+        lay.setContentsMargins(16, 15, 16, 12)
+        lay.setSpacing(10)
         header = QHBoxLayout()
-        title = QLabel('快捷命令', self)
-        title.setFont(_font(14, True))
-        header.addWidget(title)
+        self._title_lbl = QLabel('快捷命令', self)
+        self._title_lbl.setFont(_font(14, True))
+        header.addWidget(self._title_lbl)
         header.addStretch()
-        close = QPushButton('×', self)
-        close.setAccessibleName('关闭命令面板')
-        close.setCursor(Qt.PointingHandCursor)
-        close.setFixedSize(28, 28)
-        close.clicked.connect(self.close)
-        header.addWidget(close)
+        self._close_btn = QPushButton('×', self)
+        self._close_btn.setAccessibleName('关闭命令面板')
+        self._close_btn.setCursor(Qt.PointingHandCursor)
+        self._close_btn.setFixedSize(28, 28)
+        self._close_btn.clicked.connect(self.close)
+        header.addWidget(self._close_btn)
         lay.addLayout(header)
         self.edit = QLineEdit(self)
-        self.edit.setPlaceholderText("输入命令…（Esc 关闭）")
-        self.edit.setFixedHeight(T.H_MD)
+        self.edit.setPlaceholderText("搜索命令…（支持空格分词，Esc 关闭）")
+        self.edit.setFixedHeight(34)
         self.edit.textChanged.connect(self._filter)
         self.edit.returnPressed.connect(self._run_current)
         self.edit.installEventFilter(self)
         lay.addWidget(self.edit)
         self.list = QListWidget(self)
         self.list.setFrameShape(QListWidget.NoFrame)
+        self.list.setMouseTracking(True)
+        self.list.setItemDelegate(_PaletteItemDelegate(self))
         self.list.itemClicked.connect(self._run_current)
         self.list.itemActivated.connect(self._run_current)
         self.list.installEventFilter(self)
@@ -241,6 +389,54 @@ class CDSCommandPalette(QWidget):
         self.reposition(parent)
         self.edit.setFocus()
 
+    def _capture_backdrop(self):
+        host = getattr(self, "_host", None)
+        if host is None:
+            self._backdrop_pix = None
+            return
+        try:
+            if not host.isVisible() or self.width() <= 8 or self.height() <= 8:
+                self._backdrop_pix = None
+                return
+            img = GE.capture_backdrop(host, self.geometry(), hide_widgets=(self,))
+            if not img.isNull():
+                self._backdrop_pix = GE.blur_and_refract(
+                    img,
+                    radius=26.0,
+                    saturate=1.35,
+                    refract_px=5.5,
+                    tint=T.c(self.dark, TT.glass_elevated),
+                    corner_radius=float(T.R_XL),
+                )
+            else:
+                self._backdrop_pix = None
+        except RuntimeError:
+            self._backdrop_pix = None
+
+    def mouseMoveEvent(self, event):
+        self._cursor_pos = event.position()
+        self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if self._cursor_pos is not None:
+            self._cursor_pos = None
+            self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        GE.paint_glass_surface(
+            p, self.rect(), self.dark,
+            radius=float(T.R_XL),
+            fill_color=T.c(self.dark, TT.glass_elevated),
+            top_specular=True,
+            elevated=True,
+            cursor_pos=self._cursor_pos,
+            accent_rgb=T.accent_rgb(self.dark),
+            backdrop_pix=self._backdrop_pix,
+        )
+
     def _remove_app_filter(self, *_args):
         if getattr(self, "_app_filter_installed", False):
             qapp = QApplication.instance()
@@ -251,6 +447,30 @@ class CDSCommandPalette(QWidget):
                     pass
             self._app_filter_installed = False
 
+    def _restore_host_focus(self):
+        if self._restored_focus or self._running_command:
+            return
+        self._restored_focus = True
+        host = getattr(self, "_host", None)
+        if QApplication.activeModalWidget() is not None:
+            return
+        prev = self._prev_focus
+        if prev is not None and prev is not self and not self.isAncestorOf(prev):
+            try:
+                if prev.isVisible() and prev.isEnabled():
+                    prev.setFocus(Qt.OtherFocusReason)
+                    return
+            except RuntimeError:
+                pass
+        if host is not None:
+            grid = getattr(host, "grid", None)
+            if grid is not None:
+                try:
+                    if grid.isVisible():
+                        grid.setFocus(Qt.OtherFocusReason)
+                except RuntimeError:
+                    pass
+
     def showEvent(self, event):
         super().showEvent(event)
         if not getattr(self, "_app_filter_installed", False):
@@ -258,6 +478,7 @@ class CDSCommandPalette(QWidget):
             if qapp is not None:
                 qapp.installEventFilter(self)
                 self._app_filter_installed = True
+        self._capture_backdrop()
 
     def hideEvent(self, event):
         self._remove_app_filter()
@@ -265,52 +486,67 @@ class CDSCommandPalette(QWidget):
 
     def closeEvent(self, event):
         self._remove_app_filter()
+        self._restore_host_focus()
         self._host = None
         super().closeEvent(event)
 
     def reposition(self, parent):
         if parent is None:
-            self.resize(540, 430)
+            self.resize(560, 440)
             return
-        w = max(280, min(540, parent.width() - 32))
+        w = max(280, min(560, parent.width() - 32))
         top_margin = min(96, max(44, (parent.height() - 260) // 4))
-        h = max(220, min(430, parent.height() - top_margin - 20))
+        h = max(220, min(440, parent.height() - top_margin - 20))
         self.resize(w, h)
         x = max(16, (parent.width() - w) // 2)
         y = max(44, min(top_margin, parent.height() - h - 16))
         self.move(x, y)
+        if self.isVisible():
+            self._capture_backdrop()
+            self.update()
 
     def refresh_theme(self, dark: bool):
         self.dark = dark
         accent = T.c(dark, TT.clay)
+        spec_soft = T.c(dark, TT.glass_specular_soft)
         self.setStyleSheet(
-            f"CDSCommandPalette {{ background: {T.c(dark, TT.surface2)};"
-            f" border: 1px solid {T.c(dark, TT.border)}; border-radius: {T.R_XL}px; }}"
+            f"CDSCommandPalette {{ background: transparent; border: none; }}"
             f"QLabel {{ color:{T.c(dark, TT.text)}; background:transparent; }}"
             f"QLabel#commandHint {{ color:{T.c(dark, TT.text_2)}; font-size:11px; }}"
-            f"QPushButton {{ color:{T.c(dark, TT.text_2)}; border:none; border-radius:6px; }}"
+            f"QPushButton {{ color:{T.c(dark, TT.text_2)}; background:transparent; border:none; border-radius:8px; font-size:16px; }}"
             f"QPushButton:hover {{ background:{T.c(dark, TT.clay_fill)}; color:{accent}; }}")
         self.edit.setStyleSheet(
-            f"QLineEdit {{ background: {T.c(dark, TT.surface3)}; border: 1px solid {T.c(dark, TT.border)};"
-            f" border-radius: {T.R_MD}px; padding: 0 10px; color: {T.c(dark, TT.text)}; }}"
-            f"QLineEdit:focus {{ border-color: {accent}; }}")
+            f"QLineEdit {{ background: {T.c(dark, TT.seg_track)};"
+            f" border-top: 1px solid {spec_soft};"
+            f" border-left: 1px solid {T.c(dark, TT.border)};"
+            f" border-right: 1px solid {T.c(dark, TT.border)};"
+            f" border-bottom: 1px solid {T.c(dark, TT.border)};"
+            f" border-radius: {T.R_LG}px; padding: 0 12px; color: {T.c(dark, TT.text)}; }}"
+            f"QLineEdit:focus {{ border: 1px solid {accent}; background: {T.c(dark, TT.glass_card)}; }}")
         self.list.setStyleSheet(
-            f"QListWidget {{ background: transparent; color: {T.c(dark, TT.text)}; }}"
-            f"QListWidget::item {{ padding: 7px 10px; border-radius: {T.R_SM}px; }}"
-            f"QListWidget::item:selected {{ background: {T.c(dark, TT.clay_fill)}; color: {accent}; font-weight: 600; }}")
+            f"QListWidget {{ background: transparent; color: {T.c(dark, TT.text)}; outline: none; }}"
+            f"QListWidget::item {{ padding: 0; border: none; }}")
+        self._capture_backdrop()
+        self.list.viewport().update()
+        self.update()
 
     def _filter(self, q):
         self.list.clear()
         ql = q.strip().lower()
+        tokens = [tok for tok in ql.split() if tok]
         first_enabled = -1
         for entry in self.cmds:
             name, fn = entry[0], entry[1]
             enabled = bool(entry[2]) if len(entry) > 2 else True
-            if ql and ql not in name.lower():
-                continue
+            shortcut = str(entry[3]) if len(entry) > 3 and entry[3] else ""
+            if tokens:
+                hay = f"{name} {shortcut}".lower()
+                if not all(tok in hay for tok in tokens):
+                    continue
             it = QListWidgetItem(name if enabled else f"{name}（当前不可用）")
             it.setData(Qt.UserRole, fn)
             it.setData(Qt.UserRole + 1, enabled)
+            it.setData(Qt.UserRole + 2, shortcut)
             if not enabled:
                 it.setFlags(it.flags() & ~Qt.ItemIsEnabled)
             elif first_enabled < 0:
@@ -330,6 +566,7 @@ class CDSCommandPalette(QWidget):
         count = self.list.count()
         if count <= 0:
             return
+
         def _enabled(row: int) -> bool:
             it = self.list.item(row)
             return bool(it is not None and it.data(Qt.UserRole + 1) is not False and (it.flags() & Qt.ItemIsEnabled))
@@ -352,9 +589,22 @@ class CDSCommandPalette(QWidget):
         if it is None or it.data(Qt.UserRole + 1) is False or not (it.flags() & Qt.ItemIsEnabled):
             return
         fn = it.data(Qt.UserRole)
+        self._running_command = True
+        host = getattr(self, "_host", None)
         self.close()
         if callable(fn):
             fn()
+        # 命令未弹出模态窗口或未切走焦点时，尝试归还焦点以便继续键盘操作
+        if QApplication.activeModalWidget() is None and host is not None:
+            fw = QApplication.focusWidget()
+            if fw is None or fw is host:
+                grid = getattr(host, "grid", None)
+                if grid is not None:
+                    try:
+                        if grid.isVisible():
+                            grid.setFocus(Qt.OtherFocusReason)
+                    except RuntimeError:
+                        pass
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
@@ -375,6 +625,7 @@ class CDSCommandPalette(QWidget):
                     return False
                 if watched.window() is self.window():
                     self.close()
+                    return True  # 吞掉本次外部点击，防止穿透误触底下按钮或卡片勾选
             return False
         if watched is self.edit and event.type() == QEvent.KeyPress:
             if event.key() == Qt.Key_Escape:
@@ -406,5 +657,6 @@ class CDSCommandPalette(QWidget):
         p = cls(parent, commands)
         p.show()
         p.raise_()
+        p._capture_backdrop()
         p.edit.setFocus(Qt.ShortcutFocusReason)
         return p
