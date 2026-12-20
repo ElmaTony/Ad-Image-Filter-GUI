@@ -746,17 +746,20 @@ def _create_ocr():
 
 
 def _ocr_ndarray(img) -> list[str]:
-    """img: PIL.Image → RapidOCR 文本列表（识别失败返回空）"""
+    """img: PIL.Image 或 np.ndarray（RGB/GRAY）→ RapidOCR 文本列表（识别失败返回空）"""
     import cv2
     import numpy as np
 
-    mode = getattr(img, "mode", None)
-    if mode == "RGB":
-        arr = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
-    elif mode == "L":
-        arr = cv2.cvtColor(np.asarray(img), cv2.COLOR_GRAY2BGR)
+    if isinstance(img, np.ndarray):
+        arr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR) if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
     else:
-        arr = cv2.cvtColor(np.asarray(img.convert("RGB")), cv2.COLOR_RGB2BGR)
+        mode = getattr(img, "mode", None)
+        if mode == "RGB":
+            arr = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
+        elif mode == "L":
+            arr = cv2.cvtColor(np.asarray(img), cv2.COLOR_GRAY2BGR)
+        else:
+            arr = cv2.cvtColor(np.asarray(img.convert("RGB")), cv2.COLOR_RGB2BGR)
     try:
         result, _elapse = get_ocr()(arr)
     except Exception as e:
@@ -766,14 +769,17 @@ def _ocr_ndarray(img) -> list[str]:
     return [str(item[1]) for item in result]
 
 
-def _bright_from_mask(mask) -> Image.Image:
+def _bright_dilated_array(mask):
     import cv2
     import numpy as np
 
     out = np.where(mask, np.uint8(0), np.uint8(255))  # 笔画黑字白底
     # 单通道形态学膨胀与原 3 通道 Pillow MaxFilter(3) 像素级 100% 等价，耗时从 ~38ms 降至 <1ms
-    dilated = cv2.dilate(out, np.ones((3, 3), dtype=np.uint8))
-    return Image.fromarray(dilated)
+    return cv2.dilate(out, np.ones((3, 3), dtype=np.uint8))
+
+
+def _bright_from_mask(mask) -> Image.Image:
+    return Image.fromarray(_bright_dilated_array(mask))
 
 
 def is_blank_image(img: Image.Image) -> bool:
@@ -851,6 +857,22 @@ def _apply_orientation(im: Image.Image, orient: int) -> Image.Image:
         return im
 
 
+def _resize_rgb_bounded(img: Image.Image, max_dim: int) -> Image.Image:
+    w, h = img.size
+    long_side = max(w, h)
+    if long_side <= max_dim:
+        return img
+    scale = max_dim / long_side
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    try:
+        import cv2
+        import numpy as np
+        return Image.fromarray(cv2.resize(np.asarray(img), (nw, nh), interpolation=cv2.INTER_AREA))
+    except Exception:
+        return ImageOps.contain(img, (max_dim, max_dim))
+
+
 def _decode_bounded_rgb(im: Image.Image, max_dim: int | None, transpose_exif: bool = False,
                         orient: int | None = None) -> Image.Image:
     """在安全内存边界内将图像转为 8-bit RGB（按需先做 JPEG draft 与快速整数降采样再转正/合成）。"""
@@ -872,9 +894,12 @@ def _decode_bounded_rgb(im: Image.Image, max_dim: int | None, transpose_exif: bo
                     pass
     if transpose_exif and orient and orient != 1:
         im = _apply_orientation(im, orient)
+    # RGB 大图直接缩小并生成新数组，省去 _pil_to_rgb 内多余的整图 copy
+    if max_dim is not None and im.mode == "RGB" and max(im.size) > max_dim:
+        return _resize_rgb_bounded(im, max_dim)
     img = _pil_to_rgb(im)
     if max_dim is not None and max(img.size) > max_dim:
-        img = ImageOps.contain(img, (max_dim, max_dim))
+        img = _resize_rgb_bounded(img, max_dim)
     return img
 
 
@@ -952,8 +977,8 @@ def _has_qr_structure(gray, corners) -> bool:
 _QR_LOCAL = threading.local()
 
 
-def detect_qr(img: Image.Image, *, retry_image: Image.Image | None = None) -> tuple[list[str], bool]:
-    """返回已解码的内容及可信二维码证据，候选轮廓本身不计入。"""
+def detect_qr(img, *, retry_image=None) -> tuple[list[str], bool]:
+    """返回已解码的内容及可信二维码证据，候选轮廓本身不计入。支持 PIL.Image 或 2D ndarray 灰度图。"""
     import cv2
     import numpy as np
 
@@ -965,7 +990,9 @@ def detect_qr(img: Image.Image, *, retry_image: Image.Image | None = None) -> tu
     for pass_idx, image in enumerate((img, retry_image)):
         if image is None:
             break
-        if image.mode == "L":
+        if isinstance(image, np.ndarray):
+            gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+        elif image.mode == "L":
             gray = np.asarray(image)
         else:
             rgb = image if image.mode == "RGB" else image.convert("RGB")
@@ -1223,20 +1250,34 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
 
         if enable.get("qr"):
             try:
+                import cv2
+                import numpy as np
                 qr_targets = [frame_img] + ([frame_edge] if frame_edge is not None else [])
                 all_texts: list[str] = []
                 link = None
                 structure = False
                 for qtarget in qr_targets:
-                    gray_img = qtarget if qtarget.mode == "L" else qtarget.convert("L")
-                    texts = decode_qr_texts(gray_img)
+                    if qtarget.mode == "L":
+                        gray_arr = np.asarray(qtarget)
+                    else:
+                        rgb_q = qtarget if qtarget.mode == "RGB" else qtarget.convert("RGB")
+                        gray_arr = cv2.cvtColor(np.asarray(rgb_q), cv2.COLOR_RGB2GRAY)
+                    texts = decode_qr_texts(gray_arr)
                     all_texts.extend(texts)
                     link = _qr_link(texts)
                     if link:
                         break
-                    qr_img = (ImageOps.contain(gray_img, (1100, 1100))
-                              if max(gray_img.size) > 1100 else gray_img)
-                    decoded, st_hit = detect_qr(qr_img, retry_image=gray_img if qr_img is not gray_img else None)
+                    gh, gw = gray_arr.shape[:2]
+                    if max(gh, gw) > 1100:
+                        scale = 1100.0 / max(gh, gw)
+                        qr_arr = cv2.resize(
+                            gray_arr,
+                            (max(1, int(round(gw * scale))), max(1, int(round(gh * scale)))),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                    else:
+                        qr_arr = gray_arr
+                    decoded, st_hit = detect_qr(qr_arr, retry_image=gray_arr if qr_arr is not gray_arr else None)
                     all_texts.extend(decoded)
                     structure = structure or st_hit
                     link = _qr_link(decoded)
@@ -1258,15 +1299,20 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
 
         if verdict == "clean" and enable.get("ocr"):
             try:
+                full_fallback = bool(cfg["ocr"]["full_image_if_nothing"])
+                already_full = False
+                fallback_region = None
                 if frame_edge is not None:
                     regions = [frame_edge]
                 else:
                     W, H = frame_img.size
                     strip = int(H * cfg["ocr"]["strip_ratio"])
-                    if max(W, H) <= 1000:
+                    band = max(24, strip)
+                    # 小图、短高横条（上下条带覆盖全高避免腰斩插白缝）以及开启全图兜底且长边 <= 1600 的普通图，直接一次整图扫完
+                    if max(W, H) <= 1000 or H <= max(band * 2, 128) or (full_fallback and max(W, H) <= 1600):
                         regions = [frame_img]
+                        already_full = True
                     else:
-                        band = max(24, strip)
                         top = frame_img.crop((0, 0, W, min(H, band)))
                         bot = frame_img.crop((0, max(0, H - band), W, H))
                         gap = 16
@@ -1274,6 +1320,12 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                         combo.paste(top, (0, 0))
                         combo.paste(bot, (0, top.height + gap))
                         regions = [combo]
+                        if full_fallback:
+                            overlap = max(48, int(H * 0.05))
+                            y0, y1 = max(0, band - overlap), min(H, H - band + overlap)
+                            if y1 - y0 >= 24:
+                                mid = frame_img.crop((0, y0, W, y1))
+                                fallback_region = _resize_rgb_bounded(mid, 1100)
                 texts: list[str] = []
                 hits_left: list[dict] = []
                 ocr_score, joined = 0.0, ""
@@ -1281,23 +1333,33 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
 
                 def _scan_region(reg, acc):
                     nonlocal hits_left, ocr_score, joined
+                    import numpy as np
+                    rgb_arr = np.asarray(reg) if getattr(reg, "mode", None) == "RGB" else None
                     key = (id(reg), None)
                     if key not in region_results:
-                        region_results[key] = _ocr_ndarray(reg)
+                        region_results[key] = _ocr_ndarray(rgb_arr if rgb_arr is not None else reg)
                     acc += region_results[key]
                     hits_left, ocr_score, joined = score_ocr_texts(acc, cfg["ocr_keywords"])
                     if ocr_score >= cfg["ocr"]["score_high"]:
                         return acc, True
-                    rgb_arr = vmax = vmin = None
+                    vmax = vmin = None
                     for thr in cfg["ocr"]["bright_thresholds"]:
                         key = (id(reg), thr)
                         if key not in region_results:
-                            import numpy as np
                             if rgb_arr is None:
                                 rgb_arr = np.asarray(reg if reg.mode == "RGB" else reg.convert("RGB"))
                             mask, vmax, vmin = _bright_stroke_mask(rgb_arr, thr, vmax, vmin)
-                            region_results[key] = (_ocr_ndarray(_bright_from_mask(mask))
-                                                   if mask is not None else [])
+                            if mask is None:
+                                region_results[key] = []
+                            else:
+                                dilated = _bright_dilated_array(mask)
+                                n_black = int(np.count_nonzero(dilated == 0))
+                                min_px = dilated.size * 0.0005
+                                # 膨胀后全白（仅剩孤立噪点）或几乎全黑（纯白底翻转）时无损跳过 OCR 推理
+                                if n_black < min_px or n_black > dilated.size * 0.998:
+                                    region_results[key] = []
+                                else:
+                                    region_results[key] = _ocr_ndarray(dilated)
                         acc += region_results[key]
                         hits_left, ocr_score, joined = score_ocr_texts(acc, cfg["ocr_keywords"])
                         if ocr_score >= cfg["ocr"]["score_high"]:
@@ -1309,10 +1371,10 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                     texts, hit = _scan_region(reg, texts)
                     if hit:
                         break
-                if ocr_score < cfg["ocr"]["score_high"] and cfg["ocr"]["full_image_if_nothing"]:
-                    small = _get_1100()
-                    if id(small) not in scanned_ids:
-                        texts, _ = _scan_region(small, texts)
+                if ocr_score < cfg["ocr"]["score_high"] and full_fallback and not already_full:
+                    extra = fallback_region if fallback_region is not None else _get_1100()
+                    if id(extra) not in scanned_ids:
+                        texts, _ = _scan_region(extra, texts)
                 frame_ocr = joined
                 if hits_left:
                     frame_reasons += hits_left
@@ -1388,6 +1450,45 @@ def _path_is_within(path_str: str, root_str: str) -> bool:
 _GATHER_STAT_TLS = threading.local()
 _ORIG_OS_WALK = os.walk
 _WIN_ROOT_SKIP_DIRS = {"$recycle.bin", "system volume information"}
+_CV2_THREAD_LOCK = threading.Lock()
+_CV2_THREAD_DEPTH = 0
+_CV2_ORIG_THREADS = None
+
+
+@contextmanager
+def _limit_cv2_threads(enable: bool):
+    """多线程扫描期间临时将 OpenCV 内部线程数限为 1，防止与工作池/ONNX 过订阅竞争。"""
+    global _CV2_THREAD_DEPTH, _CV2_ORIG_THREADS
+    if not enable:
+        yield
+        return
+    cv2_mod = None
+    try:
+        import cv2 as cv2_mod
+    except Exception:
+        cv2_mod = None
+    if cv2_mod is None:
+        yield
+        return
+    with _CV2_THREAD_LOCK:
+        if _CV2_THREAD_DEPTH == 0:
+            try:
+                _CV2_ORIG_THREADS = cv2_mod.getNumThreads()
+                cv2_mod.setNumThreads(1)
+            except Exception:
+                _CV2_ORIG_THREADS = None
+        _CV2_THREAD_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _CV2_THREAD_LOCK:
+            _CV2_THREAD_DEPTH = max(0, _CV2_THREAD_DEPTH - 1)
+            if _CV2_THREAD_DEPTH == 0 and _CV2_ORIG_THREADS is not None:
+                try:
+                    cv2_mod.setNumThreads(_CV2_ORIG_THREADS)
+                except Exception:
+                    pass
+                _CV2_ORIG_THREADS = None
 
 
 def gather_images(roots: list[str], cfg: dict, *,
@@ -1395,6 +1496,7 @@ def gather_images(roots: list[str], cfg: dict, *,
                   pause: threading.Event | None = None) -> list[Path]:
     files: list[Path] = []
     stats_cache: dict[str, tuple[int, float]] = {}
+    symlinks_set: set[str] | None = set() if os.walk is _ORIG_OS_WALK else None
 
     def _is_cancelled() -> bool:
         while pause is not None and pause.is_set() and (cancel is None or not cancel.is_set()):
@@ -1435,6 +1537,7 @@ def gather_images(roots: list[str], cfg: dict, *,
     for root in roots:
         if _is_cancelled():
             _GATHER_STAT_TLS.stats = None
+            _GATHER_STAT_TLS.symlinks = None
             return []
         rootp = Path(root)
         if is_quarantined(rootp):
@@ -1447,6 +1550,7 @@ def gather_images(roots: list[str], cfg: dict, *,
             for dirpath, dirnames, filenames in os.walk(rootp, onerror=walk_error):
                 if _is_cancelled():
                     _GATHER_STAT_TLS.stats = None
+                    _GATHER_STAT_TLS.symlinks = None
                     return []
                 dp = Path(dirpath)
                 is_drive_root = os.name == 'nt' and bool(dp.anchor) and os.path.normcase(str(dp)) == os.path.normcase(dp.anchor)
@@ -1467,6 +1571,7 @@ def gather_images(roots: list[str], cfg: dict, *,
         while stack:
             if _is_cancelled():
                 _GATHER_STAT_TLS.stats = None
+                _GATHER_STAT_TLS.symlinks = None
                 return []
             dp = stack.pop()
             is_drive_root = os.name == 'nt' and bool(dp.anchor) and os.path.normcase(str(dp)) == os.path.normcase(dp.anchor)
@@ -1476,6 +1581,7 @@ def gather_images(roots: list[str], cfg: dict, *,
                     for idx, entry in enumerate(entries):
                         if idx and idx % 256 == 0 and _is_cancelled():
                             _GATHER_STAT_TLS.stats = None
+                            _GATHER_STAT_TLS.symlinks = None
                             return []
                         name = entry.name
                         if is_drive_root and os.path.normcase(name) in _WIN_ROOT_SKIP_DIRS:
@@ -1498,11 +1604,16 @@ def gather_images(roots: list[str], cfg: dict, *,
                             except OSError:
                                 continue
                             fp = dp / name
+                            fp_str = str(fp)
                             files.append(fp)
                             try:
-                                if not entry.is_symlink():
+                                is_sym = entry.is_symlink()
+                                if is_sym:
+                                    if symlinks_set is not None:
+                                        symlinks_set.add(fp_str)
+                                else:
                                     st = entry.stat(follow_symlinks=False)
-                                    stats_cache[str(fp)] = (st.st_size, st.st_mtime)
+                                    stats_cache[fp_str] = (st.st_size, st.st_mtime)
                             except OSError:
                                 pass
                     if subdirs:
@@ -1510,6 +1621,7 @@ def gather_images(roots: list[str], cfg: dict, *,
             except OSError as error:
                 raise OSError(f'无法读取扫描目录：{dp}：{error}') from error
     _GATHER_STAT_TLS.stats = stats_cache
+    _GATHER_STAT_TLS.symlinks = symlinks_set
     return files
 
 
@@ -1547,9 +1659,12 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
 
     # 文件收集放后台线程：大目录收集会卡住 UI
     _GATHER_STAT_TLS.stats = None
+    _GATHER_STAT_TLS.symlinks = None
     files = gather_images(roots, cfg, cancel=cancel, pause=pause)
     pre_stats = getattr(_GATHER_STAT_TLS, 'stats', None) or {}
+    pre_symlinks = getattr(_GATHER_STAT_TLS, 'symlinks', None)
     _GATHER_STAT_TLS.stats = None
+    _GATHER_STAT_TLS.symlinks = None
     if stopped():
         out_q.put(('cancelled', None))
         return
@@ -1561,7 +1676,8 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
             out_q.put(('cancelled', None))
             return
         try:
-            if p.is_symlink():
+            is_sym = (str(p) in pre_symlinks) if pre_symlinks is not None else p.is_symlink()
+            if is_sym:
                 key = os.path.normcase(str(p.resolve()))
             else:
                 parent_str = str(p.parent)
@@ -1686,58 +1802,77 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
     futs = {}
     exhausted = False
     paused_committed = False
+    cur_lock = threading.Lock()
+    last_cur_emit = [0.0]
 
     def _analyze(p_):
         p_str = str(p_)
         try:
-            out_q.put(("current", (file_root.get(p_str), Path(p_).name)))
+            now = time.monotonic()
+            emit_cur = False
+            with cur_lock:
+                if last_cur_emit[0] == 0.0 or now - last_cur_emit[0] >= 0.04:
+                    last_cur_emit[0] = now
+                    emit_cur = True
+            if emit_cur:
+                out_q.put(("current", (file_root.get(p_str), Path(p_).name)))
         except Exception:
             pass
         return analyze_file(p_, cfg, cache, enable, stat_by_path.get(p_str), sig, True)
 
-    try:
-        while futs or not exhausted:
-            if cancel.is_set():
-                cancelled_scan = True
-                break
-            if pause is None or not pause.is_set():
-                paused_committed = False
-                while len(futs) < workers and not exhausted and not cancel.is_set():
-                    if pause is not None and pause.is_set():
-                        break
-                    p_ = next(pending, None)
-                    if p_ is None:
-                        exhausted = True
-                        break
-                    futs[ex.submit(_analyze, p_)] = p_
-            if not futs:
-                if not paused_committed:
-                    cache.commit()  # 暂停期间主动释放写事务锁，避免阻塞其他进程
-                    paused_committed = True
-                cancel.wait(.05)
-                continue
-            completed, _ = wait(futs, timeout=.05, return_when=FIRST_COMPLETED)
-            for fut in completed:
-                p_ = futs.pop(fut)
+    with _limit_cv2_threads(workers >= 2):
+        try:
+            while futs or not exhausted:
                 if cancel.is_set():
                     cancelled_scan = True
                     break
-                done += 1
-                try:
-                    res = fut.result()
-                except Exception as e:
-                    res = {"path": str(p_), "verdict": "error", "score": 0,
-                           "reasons": [{"type": "error", "label": f"分析异常 {e}"}], "ocr_text": ""}
-                out_q.put(("item", res))
-                out_q.put(("progress", done))
-                _bump(res["path"])
-                if done % 50 == 0:
-                    cache.commit()  # 中途退出/崩溃时少丢缓存
-                if cancel.is_set():
-                    cancelled_scan = True
-                    break
-    finally:
-        ex.shutdown(wait=True, cancel_futures=True)
+                if pause is None or not pause.is_set():
+                    paused_committed = False
+                    while len(futs) < workers and not exhausted and not cancel.is_set():
+                        if pause is not None and pause.is_set():
+                            break
+                        p_ = next(pending, None)
+                        if p_ is None:
+                            exhausted = True
+                            break
+                        futs[ex.submit(_analyze, p_)] = p_
+                if not futs:
+                    if not paused_committed:
+                        cache.commit()  # 暂停期间主动释放写事务锁，避免阻塞其他进程
+                        paused_committed = True
+                    cancel.wait(.05)
+                    continue
+                completed, _ = wait(futs, timeout=.05, return_when=FIRST_COMPLETED)
+                batch_dirty_roots: set[str] = set()
+                batch_progressed = False
+                for fut in completed:
+                    p_ = futs.pop(fut)
+                    if cancel.is_set():
+                        cancelled_scan = True
+                        break
+                    done += 1
+                    try:
+                        res = fut.result()
+                    except Exception as e:
+                        res = {"path": str(p_), "verdict": "error", "score": 0,
+                               "reasons": [{"type": "error", "label": f"分析异常 {e}"}], "ocr_text": ""}
+                    out_q.put(("item", res))
+                    _bump(res["path"], emit=False)
+                    r_key = file_root.get(res["path"])
+                    if r_key is not None:
+                        batch_dirty_roots.add(r_key)
+                    batch_progressed = True
+                    if done % 50 == 0:
+                        cache.commit()  # 中途退出/崩溃时少丢缓存
+                    if cancel.is_set():
+                        cancelled_scan = True
+                        break
+                if batch_progressed:
+                    out_q.put(("progress", done))
+                    for dr in batch_dirty_roots:
+                        out_q.put(("folder_progress", (dr, folder_done[dr], folder_total[dr])))
+        finally:
+            ex.shutdown(wait=True, cancel_futures=True)
     cache.commit()
     if cancelled_scan or cancel.is_set():
         out_q.put(('cancelled', None))
@@ -2489,8 +2624,15 @@ def cluster_similar(paths: list[str], threshold: int = 6, cache: Cache | None = 
             cache.put_hashes_batch(to_store)
         cache.commit()
     else:
-        for p in unique_paths:
-            hash_map[p] = dhash_bits(Path(p), None)
+        workers = min(len(unique_paths), os.cpu_count() or 4, 8)
+        if workers >= 2 and len(unique_paths) >= 4:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                computed = list(ex.map(lambda p_: dhash_bits(Path(p_), None), unique_paths))
+            for p, h in zip(unique_paths, computed):
+                hash_map[p] = h
+        else:
+            for p in unique_paths:
+                hash_map[p] = dhash_bits(Path(p), None)
 
     groups: list[tuple[int, list[str]]] = []
     # 汉明距离 <= t 的两个 64 位数，分成 t+1 段后至少一段完全相同。

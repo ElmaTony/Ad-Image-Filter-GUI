@@ -489,6 +489,7 @@ class WorkbenchTests(unittest.TestCase):
         self.app._scan_active = False
         dialog.refresh_sources()
         dialog.remove_buttons[0].click()
+        self.pump(0.05)
         self.assertEqual(len(self.app.get_roots()), 11)
         self.assertEqual(dialog.table.rowCount(), 11)
         dialog.close()
@@ -1808,6 +1809,222 @@ class WorkbenchTests(unittest.TestCase):
             self.app._qdlg = None
             qd2.close()
             qd2.deleteLater()
+
+    def test_lightbox_keep_single_step_and_selected_only_sync(self):
+        # 3 图列表保留第 0 张时，仅跳到第 1 张（不双跳）
+        p0, p1, p2 = self.rows[0]['path'], self.rows[1]['path'], self.rows[2]['path']
+        self.app.items = list(self.rows[:3])
+        self.app.refresh()
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.open_big()
+        lb = self.app._big_win
+        try:
+            self.assertTrue(self.pump(until=lambda: lb._pix is not None, timeout=5))
+            lb._mark(False)
+            self.pump(0.1)
+            self.assertEqual(lb.path, p1)
+            # 再保留第 1 张，只剩 p2 时不得提前关闭
+            lb._mark(False)
+            self.pump(0.1)
+            self.assertIsNotNone(self.app._big_win)
+            self.assertEqual(lb.path, p2)
+        finally:
+            if self.app._big_win is not None:
+                self.app._big_win.close()
+                self.pump(0.05)
+
+        # 查看已选模式下，主窗取消勾选某项，Lightbox 自动同步切到剩余已选项
+        self.app.items = list(self.rows[:3])
+        self.app.checked.clear()
+        self.app.checked.update({p0, p1})
+        self.app.set_selected_only(True)
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.open_big()
+        lb2 = self.app._big_win
+        try:
+            self.assertTrue(self.pump(until=lambda: lb2._pix is not None, timeout=5))
+            self.assertEqual(lb2.path, p0)
+            self.app.mark_path(p0, False, toggle_check=True)
+            self.pump(0.1)
+            self.assertEqual(lb2.path, p1)
+        finally:
+            if self.app._big_win is not None:
+                self.app._big_win.close()
+                self.pump(0.05)
+            self.app.set_selected_only(False)
+
+    def test_rule_editor_esc_cancels_cell_edit_and_rejects_blank_pattern_with_label(self):
+        from PySide6.QtWidgets import QLineEdit, QTableWidgetItem
+        from PySide6.QtTest import QTest
+        rd = self.app.build_rule_editor()
+        try:
+            rd.show()
+            self.qt.processEvents()
+            tbl = rd._pages['filename_rules']['table']
+            orig = tbl.item(0, 0).text()
+            tbl.setCurrentCell(0, 0)
+            tbl.editItem(tbl.item(0, 0))
+            self.qt.processEvents()
+            eds = tbl.viewport().findChildren(QLineEdit)
+            if eds:
+                eds[0].setText('temp_unsaved_edit')
+            # 编辑态按 Esc 仅取消编辑，不关闭弹窗
+            rd._on_escape()
+            self.qt.processEvents()
+            self.assertTrue(rd.isVisible())
+            self.assertEqual(tbl.item(0, 0).text(), orig)
+            # 非编辑态按 Esc 正常关闭
+            rd._on_escape()
+            self.qt.processEvents()
+            self.assertFalse(rd.isVisible())
+        finally:
+            rd.close()
+            rd.deleteLater()
+
+        rd2 = self.app.build_rule_editor()
+        rd2.show_errors = False
+        try:
+            tbl2 = rd2._pages['filename_rules']['table']
+            r = tbl2.rowCount()
+            tbl2.setRowCount(r + 1)
+            tbl2.setItem(r, 0, QTableWidgetItem(''))
+            tbl2.setItem(r, 1, QTableWidgetItem('有标签无正则'))
+            self.assertFalse(rd2.do_save())
+        finally:
+            rd2.close()
+            rd2.deleteLater()
+
+    def test_selected_only_exit_boundary_nav_selection_deselect_config_and_quarantine(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import QItemSelection, QItemSelectionModel
+
+        # 查看已选模式下保留最后一张自动退回原筛选
+        p0 = self.rows[0]['path']
+        self.app.checked.clear()
+        self.app.checked.add(p0)
+        self.app.f_verdict.setCurrentIndex(1)
+        self.app.set_selected_only(True)
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.mark_current(False)
+        self.assertFalse(self.app._selected_only)
+        self.assertEqual(self.app.f_verdict.currentIndex(), 1)
+        self.app.f_verdict.setCurrentIndex(0)
+
+        # 上一张 / 下一张按钮边界禁用
+        self.app.items = list(self.rows)
+        self.app.refresh()
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.assertFalse(self.app.btn_prev.isEnabled())
+        self.assertTrue(self.app.btn_next.isEnabled())
+        self.app.grid.setCurrentIndex(self.app.model.index(len(self.rows) - 1, 0))
+        self.assertTrue(self.app.btn_prev.isEnabled())
+        self.assertFalse(self.app.btn_next.isEnabled())
+
+        # 取消全选与反选清理 Qt 选中高亮
+        sm = self.app.grid.selectionModel()
+        sel = QItemSelection(self.app.model.index(0, 0), self.app.model.index(1, 0))
+        sm.select(sel, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+        self.app.select_all()
+        self.assertEqual(len(self.app.checked), len(self.rows))
+        self.app.select_all()
+        self.assertEqual(len(self.app.checked), 0)
+        self.assertEqual(len(sm.selectedRows()), 0)
+        self.app.select_all()
+        self.app.invert_sel()
+        self.assertEqual(len(sm.selectedRows()), 0)
+
+        # ConfigDialog 开关联动禁用与导入不污染不存在的默认隔离目录
+        cd = self.app.build_config()
+        try:
+            cd.cb_shape.setChecked(False)
+            cd.cb_ocr.setChecked(False)
+            cd.cb_sim.setChecked(False)
+            self.assertFalse(cd.shape_min_side.isEnabled())
+            self.assertFalse(cd.shape_max_ratio.isEnabled())
+            self.assertFalse(cd.ocr_scope.isEnabled())
+            self.assertFalse(cd.ocr_score_high.isEnabled())
+            self.assertFalse(cd.sim_threshold.isEnabled())
+            imp_file = self.root / 'imp_no_q.json'
+            imp_file.write_text(json.dumps({'ocr_keywords': [{'pattern': 'demo', 'weight': 1, 'label': '测'}]}), encoding='utf-8')
+            fake_missing = self.root / 'never_created_default_q'
+            self.app._quarantine_override = fake_missing
+            with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(imp_file), 'json')):
+                cd._import_cfg()
+            self.assertNotIn(af._norm_root(fake_missing), self.app.cfg.get('quarantine_locations', []))
+            self.app._quarantine_override = self.root / 'quarantine'
+        finally:
+            cd.close()
+            cd.deleteLater()
+
+        # QuarantineDialog：切目录清搜索、Ctrl+A 不选隐藏行、全丢失还原友好提示、打开目录按钮存在
+        qa = self.root / 'qa_dir'
+        qb = self.root / 'qb_dir'
+        qa.mkdir(); qb.mkdir()
+        (qa / 'live.jpg').write_bytes(b'1')
+        (qa / 'manifest.json').write_text(json.dumps({'items': [
+            {'src': str(self.root / 'live.jpg'), 'dst': str(qa / 'live.jpg'), 'time': '2026-12-20 00:00:00'},
+            {'src': str(self.root / 'gone.jpg'), 'dst': str(qa / 'gone.jpg'), 'time': '2026-12-20 00:00:01'},
+        ]}), encoding='utf-8')
+        (qb / 'other.jpg').write_bytes(b'2')
+        (qb / 'manifest.json').write_text(json.dumps({'items': [
+            {'src': str(self.root / 'other.jpg'), 'dst': str(qb / 'other.jpg'), 'time': '2026-12-20 00:00:02'},
+        ]}), encoding='utf-8')
+        qd = gui.QuarantineDialog(self.app, qa)
+        try:
+            self.assertTrue(hasattr(qd, 'btn_open_dir'))
+            qd.search.setText('gone')
+            self.qt.processEvents()
+            qd.table.setFocus()
+            QTest.keyClick(qd.table, Qt.Key_A, Qt.ControlModifier)
+            self.qt.processEvents()
+            self.assertEqual([Path(d).name for d in qd._selected_dsts()], ['gone.jpg'])
+            infos = []
+            orig_info = self.app._info
+            self.app._info = lambda t, c: infos.append((t, c))
+            try:
+                qd._restore_selected()
+            finally:
+                self.app._info = orig_info
+            self.assertTrue(any('已丢失' in c for _, c in infos))
+            qd._switch_location(str(qb))
+            self.assertEqual(qd.search.text(), '')
+            self.assertEqual(qd.table.rowCount(), 1)
+            self.assertFalse(qd.table.isRowHidden(0))
+        finally:
+            qd.close()
+            qd.deleteLater()
+
+        # FolderBar 「更多文件夹」全删空提示
+        d1 = self.root / 'fb_dir'
+        d1.mkdir()
+        self.app._roots = [str(d1)]
+        self.app.folder_bar.rebuild()
+        more_dlg = self.app.folder_bar.build_more()
+        try:
+            more_dlg.show()
+            self.qt.processEvents()
+            self.assertFalse(more_dlg.empty_label.isVisible())
+            self.app.remove_folder(str(d1))
+            more_dlg.refresh_sources()
+            self.qt.processEvents()
+            self.assertTrue(more_dlg.empty_label.isVisible())
+        finally:
+            more_dlg.close()
+            more_dlg.deleteLater()
+
+    def test_thumb_cache_lifo_eviction(self):
+        tc = gui.ThumbCache(max_items=10)
+        try:
+            tc.stop()  # 停掉工作线程，直接检验队列顺序与上限淘汰
+            tc._max_queue = 3
+            for i in range(5):
+                tc.get(f'img_{i}.jpg')
+            queued = [item[2] for item in tc._q]
+            self.assertEqual(queued, ['img_2.jpg', 'img_3.jpg', 'img_4.jpg'])
+            self.assertNotIn('img_0.jpg', tc._pending)
+            self.assertIn('img_4.jpg', tc._pending)
+        finally:
+            tc.stop()
 
 
 if __name__ == '__main__':

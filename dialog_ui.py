@@ -9,9 +9,9 @@ from threading import Thread
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import (QDesktopServices, QGuiApplication, QImage, QKeySequence,
                            QPainter, QPainterPath, QPixmap, QShortcut)
-from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QListWidget,
-                               QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView, QDialog, QFrame,
+                               QHBoxLayout, QLabel, QListWidget, QPushButton, QScrollArea,
+                               QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 from qfluentwidgets import PrimaryPushButton, PushButton, isDarkTheme, setCustomStyleSheet
 import cds_tokens as T
 import update_check
@@ -99,7 +99,29 @@ class WorkbenchDialog(QDialog):
         self.yesButton.clicked.connect(self._confirm)
         self._escape = QShortcut(QKeySequence('Esc'), self)
         self._escape.setContext(Qt.WidgetWithChildrenShortcut)
-        self._escape.activated.connect(self.reject)
+        self._escape.activated.connect(self._on_escape)
+
+    def _on_escape(self):
+        # 表格/列表单元格正在编辑时，按 Esc 仅取消当前编辑而不关闭整个弹窗
+        for view in self.findChildren(QAbstractItemView):
+            if view.state() == QAbstractItemView.EditingState:
+                editor = self.focusWidget()
+                if editor is None or editor is view or editor is view.viewport():
+                    idx = view.currentIndex()
+                    editor = view.indexWidget(idx) if idx.isValid() else None
+                if editor is not None and editor is not view and editor is not view.viewport():
+                    try:
+                        view.closeEditor(editor, QAbstractItemDelegate.RevertModelCache)
+                        view.setFocus()
+                        return
+                    except Exception:
+                        pass
+                try:
+                    view.setFocus()
+                except Exception:
+                    pass
+                return
+        self.reject()
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and event.modifiers() in (Qt.NoModifier, Qt.KeypadModifier):

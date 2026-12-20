@@ -938,6 +938,117 @@ class ScanEngineTests(unittest.TestCase):
         )
         self.assertEqual(ev_mixed[-1][0], 'done')
 
+    def test_short_banner_not_split_and_default_full_fallback_avoids_duplicate_ocr(self):
+        # 短高广告横条在关闭全图兜底时也必须整图识别，不得被腰斩插入白缝
+        banner = self.root / 'short_banner.png'
+        im = Image.new('RGB', (1600, 60), (216, 216, 216))
+        ImageDraw.Draw(im).text((14, 10), '本资源由 https://t.me/demo 免费发布 不收费没有门槛',
+                                font=af._load_font(36), fill=(70, 70, 70))
+        im.save(banner)
+        cfg_strip = copy.deepcopy(self.cfg)
+        cfg_strip['ocr']['enabled'] = True
+        cfg_strip['ocr']['full_image_if_nothing'] = False
+        sizes_seen = []
+        real_ocr = af._ocr_ndarray
+
+        def spy_ocr(target):
+            h, w = target.shape[:2] if hasattr(target, 'shape') else (target.height, target.width)
+            sizes_seen.append((w, h))
+            return real_ocr(target)
+
+        with patch.object(af, '_ocr_ndarray', side_effect=spy_ocr):
+            res_b = af.analyze_file(banner, cfg_strip, self.cache, dict(filename=False, shape=True, qr=False, ocr=True))
+        self.assertEqual(res_b['verdict'], 'ad', f'res_b={res_b}, sizes={sizes_seen}')
+        self.assertEqual(sizes_seen[0], (1600, 60))
+
+        # 默认 full_image_if_nothing=True 下，1400x900 普通图只做单区域直扫（<=2 次推理而非 4 次）
+        normal = self.root / 'normal_1400.jpg'
+        import numpy as np
+        arr = np.zeros((900, 1400, 3), dtype=np.uint8)
+        arr[:, :, 0] = np.linspace(40, 235, 900, dtype=np.uint8)[:, None]
+        arr[:, :, 1] = np.linspace(60, 230, 900, dtype=np.uint8)[:, None]
+        arr[:, :, 2] = np.linspace(80, 225, 900, dtype=np.uint8)[:, None]
+        Image.fromarray(arr).save(normal, quality=88)
+        cfg_full = copy.deepcopy(self.cfg)
+        cfg_full['ocr']['enabled'] = True
+        cfg_full['ocr']['full_image_if_nothing'] = True
+        call_cnt = [0]
+
+        def count_ocr(target):
+            call_cnt[0] += 1
+            return []
+
+        with patch.object(af, '_ocr_ndarray', side_effect=count_ocr):
+            res_n = af.analyze_file(normal, cfg_full, self.cache, dict(filename=False, shape=False, qr=False, ocr=True))
+        self.assertEqual(res_n['verdict'], 'clean')
+        self.assertLessEqual(call_cnt[0], 2)
+
+        # 20px 边缘小字与中央透明水印仍可准确命中
+        edge_txt = self.root / 'edge_20px.png'
+        im_e = Image.new('RGB', (1600, 1200), 'white')
+        ImageDraw.Draw(im_e).text((40, 40), 'https://t.me/demo', font=af._load_font(20), fill='black')
+        im_e.save(edge_txt)
+        res_e = af.analyze_file(edge_txt, cfg_full, self.cache, dict(filename=False, shape=False, qr=False, ocr=True))
+        self.assertIn(res_e['verdict'], ('ad', 'suspect'))
+
+        wm = self.root / 'center_wm.png'
+        base = Image.new('RGB', (1600, 1200), (60, 70, 90)).convert('RGBA')
+        ov = Image.new('RGBA', base.size, (0, 0, 0, 0))
+        ImageDraw.Draw(ov).text((500, 580), 'https://t.me/demo 免费发布',
+                                font=af._load_font(32), fill=(255, 255, 255, 50),
+                                stroke_width=2, stroke_fill=(255, 255, 255, 190))
+        Image.alpha_composite(base, ov).convert('RGB').save(wm)
+        res_w = af.analyze_file(wm, cfg_full, self.cache, dict(filename=False, shape=False, qr=False, ocr=True))
+        self.assertEqual(res_w['verdict'], 'ad')
+
+    def test_bright_dilated_all_white_or_all_black_short_circuits_ocr(self):
+        import numpy as np
+        # 纯白底图：反色膨胀后几乎全黑（>99.8%），应跳过提亮分支 OCR
+        white = self.root / 'almost_white.png'
+        im = Image.new('RGB', (600, 400), (255, 255, 255))
+        ImageDraw.Draw(im).point((10, 10), fill=(10, 10, 10))
+        im.save(white)
+        cfg_o = copy.deepcopy(self.cfg)
+        cfg_o['ocr']['enabled'] = True
+        calls = []
+
+        def spy(target):
+            calls.append(getattr(target, 'ndim', 0))
+            return []
+
+        with patch.object(af, '_ocr_ndarray', side_effect=spy):
+            af.analyze_file(white, cfg_o, self.cache, dict(filename=False, shape=False, qr=False, ocr=True))
+        self.assertEqual(calls, [3])
+
+    def test_qr_ndarray_matches_pil_and_cluster_similar_without_cache_parallel(self):
+        import cv2
+        import numpy as np
+        import qrcode
+        qr = qrcode.QRCode(border=4, box_size=8)
+        qr.add_data('https://t.me/ndarray_test')
+        qr.make(fit=True)
+        pil_im = qr.make_image(fill_color='black', back_color='white').convert('RGB').resize((320, 320))
+        gray_arr = cv2.cvtColor(np.asarray(pil_im), cv2.COLOR_RGB2GRAY)
+        self.assertEqual(af.decode_qr_texts(pil_im), af.decode_qr_texts(gray_arr))
+        self.assertEqual(af.detect_qr(pil_im), af.detect_qr(gray_arr))
+
+        paths = []
+        base = Image.new('RGB', (320, 240), (30, 60, 90))
+        ImageDraw.Draw(base).rectangle((40, 40, 200, 180), fill=(240, 180, 60))
+        for i in range(6):
+            p = self.root / f'par_sim_{i}.png'
+            if i in (0, 2, 4):
+                base.save(p)
+            else:
+                distinct = Image.new('RGB', (320, 240), (20, 20, 20))
+                draw = ImageDraw.Draw(distinct)
+                for k in range(i):
+                    draw.rectangle((k * 45, 20, k * 45 + 30, 220), fill=(230, 230, 230))
+                distinct.save(p)
+            paths.append(str(p))
+        groups = af.cluster_similar(paths, threshold=6, cache=None)
+        self.assertEqual(groups, [[paths[0], paths[2], paths[4]]])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
