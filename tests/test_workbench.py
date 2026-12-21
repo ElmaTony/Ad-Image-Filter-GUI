@@ -2544,6 +2544,119 @@ class WorkbenchTests(unittest.TestCase):
         mgr_keys = list(_ss.styleSheetManager.widgets.keys())
         self.assertFalse(any((r() is not None and r() in mgr_keys) for r in tmp_refs))
 
+    def test_v111_2_ui_polish_empty_state_lightbox_and_uniform_styles(self):
+        import re
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QImage, QPainter
+        import cds_tokens as CDST
+        import glass_engine as GE
+        from cds_widgets import CDSToast
+        from dialog_ui import AboutDialog
+
+        # 1) 空状态文案在各常见宽度下绝不裁切
+        cases = [
+            ('开始一次图片审查', '添加本地文件夹，或把文件夹拖入窗口。\n所有识别均在本机完成。'),
+            ('没有符合筛选条件的图片', '调整判定、命中原因或路径搜索。\n隐藏的已选图片仍保留在待处置集合中。'),
+            ('本次扫描没有待审图片', '本次扫描 1234 张图片。可重新扫描或添加其他文件夹。'),
+            ('扫描已取消', '已处理 120/500 张，已产生的待审结果和勾选予以保留。'),
+            ('扫描未完成', '检查扫描目录和错误提示后重试；已产生的结果仍可审查。'),
+            ('已添加 3 个文件夹', '点击“开始扫描”，广告、疑似和异常图片会显示在这里。'),
+        ]
+        self.app.items = []
+        self.app.refresh()
+        self.app.show()
+        for width in (920, 1280, 1440):
+            self.app.resize(width, 760)
+            self.pump(0.08)
+            for title, desc in cases:
+                self.app._empty.show()
+                self.app._empty.title.setText(title)
+                self.app._empty.desc.setText(desc)
+                self.app._empty.sync_layout()
+                self.qt.processEvents()
+                dw = self.app._empty.desc.width()
+                dh = self.app._empty.desc.height()
+                need_h = self.app._empty.desc.heightForWidth(dw)
+                self.assertGreaterEqual(dh, need_h, f'w={width} desc={desc!r} dh={dh} need={need_h}')
+                self.assertLessEqual(self.app._empty.desc.geometry().bottom(), self.app._empty._card.height())
+
+        # 2) Lightbox._draw_chrome 绘制带证据图片时无 NameError 且成功画出证据胶囊
+        self.app.items = list(self.rows)
+        self.app.refresh()
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.open_big()
+        lb = self.app._big_win
+        try:
+            self.assertTrue(self.pump(until=lambda: lb._pix is not None, timeout=5))
+            img = QImage(lb.width(), lb.height(), QImage.Format_ARGB32_Premultiplied)
+            img.fill(0)
+            p = QPainter(img)
+            lb._draw_chrome(p)
+            p.end()
+        finally:
+            if self.app._big_win is not None:
+                self.app._big_win.close()
+                self.pump(0.05)
+
+        # 3) 胶囊徽标圆角 <= 高度一半（杜绝 Qt 退化为直角方框）
+        for name in ('status_pill', 'pill_hit', 'pill_sel', 'detail_badge'):
+            w = getattr(self.app, name)
+            m = re.search(r'border-radius:\s*(\d+(?:\.\d+)?)px', w.styleSheet())
+            self.assertIsNotNone(m, f'{name} 缺少 border-radius')
+            self.assertLessEqual(float(m.group(1)), w.height() / 2.0 + 0.01,
+                                 f'{name} radius={m.group(1)} h={w.height()}')
+
+        # 4) 4 套色盘 × 深/浅 × 删除态 PrimaryPushButton 图标色与文字色同步
+        for pal in CDST.PALETTE_ORDER:
+            self.app.set_palette(pal, save=False)
+            for dark in (False, True):
+                if (self.app.theme == 'dark') != dark:
+                    self.app.toggle_theme()
+                    self.pump(0.05)
+                expected_fg = CDST.c(dark, CDST.T.text_on_clay)
+                self.assertEqual(self.app.btn_scan.property('adIconColor'), expected_fg)
+                self.app.seg_disposal.set_index(0, animate=False)
+                self.app._update_count_label()
+                self.assertEqual(self.app.btn_dispose.property('adIconColor'), expected_fg)
+                self.app.seg_disposal.set_index(2, animate=False)
+                self.app._update_count_label()
+                self.assertEqual(self.app.btn_dispose.property('adIconColor'), '#ffffff')
+        if self.app.theme != 'light':
+            self.app.toggle_theme()
+        self.app.set_palette('atelier', save=False)
+        self.app.seg_disposal.set_index(0, animate=False)
+
+        # 5) 展开操作日志时 CDSToast 自动避让 footer 与 log 区域
+        CDSToast.close_for_host(self.app)
+        self.app.resize(1280, 800)
+        self.app.btn_log.setChecked(True)
+        self.pump(0.08)
+        toast = CDSToast.show(self.app, '避让测试提示', 'ok')
+        self.pump(0.05)
+        self.assertLessEqual(toast.y() + toast.height(), self.app.footer.y())
+        CDSToast.close_for_host(self.app)
+        self.app.btn_log.setChecked(False)
+
+        # 6) 关键按钮与弹窗无异色 border-top + border-radius 混用且统一 8px 圆角
+        for w in (self.app.btn_scan, self.app.btn_dispose, self.app.btn_mark, self.app.btn_keep, self.app.btn_big):
+            qss = (w.property('lightCustomQss') or '') + (w.styleSheet() or '')
+            self.assertNotIn('border-top:', qss, w.objectName())
+            self.assertIn('border-radius: 8px', qss.replace('border-radius:8px', 'border-radius: 8px'))
+        for name in ('status_pill', 'pill_hit', 'pill_sel', 'detail_badge'):
+            self.assertNotIn('border-top:', getattr(self.app, name).styleSheet(), name)
+        dlg = AboutDialog(self.app, af.APP_VERSION)
+        try:
+            self.assertTrue(dlg.testAttribute(Qt.WA_TranslucentBackground))
+            self.assertNotIn('border-top:', (dlg.check_button.property('lightCustomQss') or ''))
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+        self.assertIn('QMenu {', GE.glass_menu_qss(False))
+        self.assertNotIn('border-top:', GE.glass_menu_qss(False))
+        self.assertNotIn('border-top:', GE.glass_menu_qss(True))
+        self.assertNotIn('border-top:', CDST.glass_pill_qss(False, 'ok'))
+        self.assertNotIn('border-top:', CDST.glass_pill_qss(True, 'danger'))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

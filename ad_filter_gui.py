@@ -486,22 +486,22 @@ class CardDelegate(QStyledItemDelegate):
         accent_hex = CDST.c(dark, CDSTT.clay)
         accent_rgb = CDST.accent_rgb(dark)
 
-        # 卡片平滑悬停抬升 + 柔和空间投影（静止态亦有 1px 轻影营造悬浮空间感）
+        # —— 单层极淡投影（消除双层脏影）——
         h_prog = self._hover_prog.get(it["path"], 1.0 if hovered else 0.0)
         if hovered and h_prog < 0.2:
             h_prog = 1.0
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 26 if dark else 14))
-        p.drawRoundedRect(QRectF(r.left() + 2, r.top() + 2.5, r.width() - 4, r.height() - 1),
+        p.setBrush(QColor(0, 0, 0, 14 if dark else 8))
+        p.drawRoundedRect(QRectF(r.left() + 1.5, r.top() + 2.0, r.width() - 3, r.height() - 1.5),
                           CDST.R_CARD, CDST.R_CARD)
         if h_prog > 0.01:
-            for dy, spread, al in ((7, 4, 30 if dark else 16), (3, 2, 34 if dark else 20)):
-                p.setBrush(QColor(0, 0, 0, int(al * h_prog)))
-                p.drawRoundedRect(QRectF(r.left() + 5 - spread * 0.5, r.bottom() - 4 + dy * h_prog,
-                                         r.width() - 10 + spread, 10), 6, 6)
+            p.setBrush(QColor(0, 0, 0, int((18 if dark else 10) * h_prog)))
+            p.drawRoundedRect(QRectF(r.left() + 2, r.top() + 3.5 + 2.0 * h_prog,
+                                     r.width() - 4, r.height() - 2),
+                              CDST.R_CARD, CDST.R_CARD)
             p.translate(0, CDST.CARD_HOVER_LIFT * h_prog)
 
-        # Apple 液态玻璃卡片底层 + 顶部 1px 镜面高光线 + 跟随光标动态高光
+        # —— 单层简洁圆角底板 + 清晰选中/勾选边框（消除多层外环重影与毛边）——
         rf = QRectF(r)
         local_cursor = None
         if self._cursor_pos is not None and rf.adjusted(-36, -36, 36, 36).contains(self._cursor_pos):
@@ -511,7 +511,7 @@ class CardDelegate(QStyledItemDelegate):
             p, rf, dark,
             radius=float(CDST.R_CARD),
             fill_color=card_fill,
-            top_specular=True,
+            top_specular=False,
             rim_width=0.0,
             draw_border=False,
             cursor_pos=local_cursor,
@@ -519,32 +519,25 @@ class CardDelegate(QStyledItemDelegate):
         )
         if checked or selected:
             p.setPen(Qt.NoPen)
-            p.setBrush(_qc(CDST.c(dark, CDSTT.clay_fill)))
+            tint = _qc(CDST.c(dark, CDSTT.clay_fill))
+            tint.setAlpha(int(tint.alpha() * (0.85 if checked else 0.55)))
+            p.setBrush(tint)
             p.drawRoundedRect(rf, CDST.R_CARD, CDST.R_CARD)
 
-        # 折射玻璃边框与聚焦光环
+        # 单层抗锯齿边框（无重影叠加外环）
         p.setBrush(Qt.NoBrush)
         if checked:
-            p.setPen(QPen(_qc(accent_hex), 1.6))
+            p.setPen(QPen(_qc(accent_hex), 2.0))
+            p.drawRoundedRect(rf.adjusted(1.0, 1.0, -1.0, -1.0), CDST.R_CARD - 1.0, CDST.R_CARD - 1.0)
         elif selected:
-            p.setPen(QPen(_qc(CDST.c(dark, CDSTT.border_clay)), 1.5))
+            p.setPen(QPen(_qc(accent_hex), 1.5))
+            p.drawRoundedRect(rf.adjusted(0.75, 0.75, -0.75, -0.75), CDST.R_CARD - 0.75, CDST.R_CARD - 0.75)
         elif hovered or h_prog > 0.25:
-            p.setPen(QPen(_qc(CDST.c(dark, CDSTT.glass_rim_hover)), 1.15))
+            p.setPen(QPen(_qc(CDST.c(dark, CDSTT.glass_rim_hover)), 1.2))
+            p.drawRoundedRect(rf.adjusted(0.6, 0.6, -0.6, -0.6), CDST.R_CARD - 0.6, CDST.R_CARD - 0.6)
         else:
             p.setPen(QPen(_qc(CDST.c(dark, CDSTT.glass_rim)), 1.0))
-        p.drawRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), CDST.R_CARD, CDST.R_CARD)
-        if local_cursor is not None and not checked:
-            eg = QRadialGradient(local_cursor, max(76.0, r.width() * 0.65))
-            eg.setColorAt(0.0, QColor(255, 255, 255, 195 if dark else 235))
-            eg.setColorAt(0.42, QColor(*accent_rgb, 110 if dark else 95))
-            eg.setColorAt(1.0, QColor(255, 255, 255, 0))
-            p.setPen(QPen(QBrush(eg), 1.25))
-            p.drawRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), CDST.R_CARD, CDST.R_CARD)
-        if selected:
-            p.setPen(QPen(QColor(*accent_rgb, 68 if dark else 54), 2.6))
-            p.drawRoundedRect(rf.adjusted(-1.5, -1.5, 1.5, 1.5), CDST.R_CARD + 1.5, CDST.R_CARD + 1.5)
-            p.setPen(QPen(QColor(255, 255, 255, 76 if dark else 140), 0.9))
-            p.drawRoundedRect(rf.adjusted(-0.5, -0.5, 0.5, 0.5), CDST.R_CARD + 0.5, CDST.R_CARD + 0.5)
+            p.drawRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), CDST.R_CARD - 0.5, CDST.R_CARD - 0.5)
 
         # —— 满幅圆角预览区 ——
         footer_h = self._dspec["footer_h"]
@@ -582,12 +575,10 @@ class CardDelegate(QStyledItemDelegate):
             g.setColorAt(1.0, QColor(0, 0, 0, 0))
             p.fillRect(img_r, QBrush(g))
         p.restore()
-        # 缩略图内框 1px 细腻玻璃内切边，衔接图片与卡片底衬
+        # 缩略图单层极淡 1px 内切边
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, 28 if dark else 150), 1.0))
-        p.drawRoundedRect(QRectF(img_r).adjusted(0.5, 0.5, -0.5, -0.5), CDST.R_LG, CDST.R_LG)
-        p.setPen(QPen(QColor(0, 0, 0, 56 if dark else 18), 0.9))
-        p.drawRoundedRect(QRectF(img_r), CDST.R_LG, CDST.R_LG)
+        p.setPen(QPen(QColor(255, 255, 255, 24) if dark else QColor(0, 0, 0, 14), 1.0))
+        p.drawRoundedRect(QRectF(img_r).adjusted(0.5, 0.5, -0.5, -0.5), CDST.R_LG - 0.5, CDST.R_LG - 0.5)
 
         # —— 左上角液态玻璃勾选圆圈（保持 r.left()+8, r.top()+8, 22×22 精确热区，带弹性微缩放）——
         cr = QRect(r.left() + 8, r.top() + 8, 22, 22)
@@ -630,24 +621,18 @@ class CardDelegate(QStyledItemDelegate):
                 p.drawLine(cr.center().x() - 1, cr.bottom() - 7, cr.right() - 5, cr.top() + 7)
         p.restore()
 
-        # —— 右上角语义判定悬浮磨砂玻璃胶囊（广告/疑似/异常）——
+        # —— 右上角语义判定清晰胶囊（广告/疑似/异常）——
         vrole = CDST.ROLE_BY_VERDICT.get(it["verdict"], "info")
         vc, _, vedge = CDST.sem(dark, vrole)
         vtext = VERDICT_TEXT.get(it["verdict"], it["verdict"])
         vtw = self._fm_badge.horizontalAdvance(vtext)
         vbw = vtw + 20
         vbr = QRectF(img_r.right() - vbw - 5, img_r.top() + 5, vbw, 19)
-        # 胶囊轻微浮起阴影
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 52 if dark else 22))
-        p.drawRoundedRect(vbr.adjusted(0.0, 1.2, 0.0, 1.2), 9.5, 9.5)
-        p.setBrush(QColor(16, 18, 22, 206) if dark else QColor(255, 255, 255, 232))
-        p.drawRoundedRect(vbr, 9.5, 9.5)
-        # 顶部弧面双层高光
-        p.setPen(QPen(QColor(255, 255, 255, 130 if dark else 235), 0.9))
-        p.drawLine(QPointF(vbr.left() + 6, vbr.top() + 1), QPointF(vbr.right() - 6, vbr.top() + 1))
+        p.setBrush(QColor(0, 0, 0, 32 if dark else 16))
+        p.drawRoundedRect(vbr.adjusted(0.0, 1.0, 0.0, 1.0), 9.5, 9.5)
+        p.setBrush(QColor(20, 22, 27, 224) if dark else QColor(255, 255, 255, 240))
         p.setPen(QPen(_qc(vedge), 1.0))
-        p.setBrush(Qt.NoBrush)
         p.drawRoundedRect(vbr, 9.5, 9.5)
         dot_col = _qc(vc)
         glow_col = QColor(dot_col)
@@ -908,10 +893,13 @@ class FolderBar(GE.GlassPanel):
         table.setHorizontalHeaderLabels(['完整路径', '扫描进度', '操作'])
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         table.setColumnWidth(1, 110)
-        table.setColumnWidth(2, 140)
+        table.setColumnWidth(2, 150)
         table.verticalHeader().hide()
+        table.setWordWrap(False)
+        table.setTextElideMode(Qt.ElideMiddle)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        table.setMinimumHeight(240)
+        table.setMinimumHeight(260)
+        table.setRowCount(0)
         dialog.table = table
         dialog._paths = None
         dialog.remove_buttons = []
@@ -930,7 +918,7 @@ class FolderBar(GE.GlassPanel):
                     actions = QWidget(table)
                     actions.setStyleSheet('background: transparent;')
                     layout = QHBoxLayout(actions)
-                    layout.setContentsMargins(4, 0, 4, 0)
+                    layout.setContentsMargins(6, 4, 6, 4)
                     layout.setAlignment(Qt.AlignCenter)
                     layout.setSpacing(6)
                     def _open_folder(_, p=path):
@@ -954,13 +942,16 @@ class FolderBar(GE.GlassPanel):
                         ('移除', _remove_deferred),
                     ):
                         button = PushButton(text, actions)
-                        button.setFixedHeight(28)
+                        button.setFixedSize(56, 28)
                         button.clicked.connect(callback)
                         layout.addWidget(button)
                         if text == '移除':
                             dialog.remove_buttons.append(button)
                     table.setCellWidget(row, 2, actions)
-                    table.setRowHeight(row, 36)
+                    table.setRowHeight(row, 40)
+                if getattr(dialog, '_chrome_built', False):
+                    from dialog_ui import refresh_dialog_theme
+                    refresh_dialog_theme(dialog)
             if hasattr(dialog, 'empty_label'):
                 dialog.empty_label.setVisible(not paths)
             busy = self.app._scan_running() or self.app._disposing or self.app._file_busy
@@ -980,15 +971,15 @@ class FolderBar(GE.GlassPanel):
         dialog.viewLayout.addWidget(dialog.empty_label)
         dialog.yesButton.hide()
         dialog.cancelButton.setText('关闭')
+        dialog.refresh_sources = refresh
         from workbench_ui import style_dialog
         style_dialog(dialog)
-        dialog.refresh_sources = refresh
+        refresh()
         timer = QTimer(dialog)
         timer.setInterval(200)
         timer.timeout.connect(refresh)
         dialog.finished.connect(timer.stop)
         timer.start()
-        refresh()
         return dialog
 
     def open_more(self):
@@ -1179,7 +1170,7 @@ class TitleBar(QWidget):
         btn_fg = CDST.c(dark, CDSTT.text_2)
         btn_hov = CDST.c(dark, CDSTT.hover)
         self.setStyleSheet(
-            f"#titleBar {{ background: {bg}; border-top: 1px solid {spec}; border-bottom: 1px solid {border}; }}"
+            f"#titleBar {{ background: {bg}; border-bottom: 1px solid {border}; }}"
             f"#titleBtn, #titleClose {{ background: transparent; border: none; color: {btn_fg};"
             f" font-size: 13px; font-family: 'Segoe UI', 'Microsoft YaHei UI'; }}"
             f"#titleBtn:hover {{ background: {btn_hov}; }}"
@@ -1301,9 +1292,8 @@ class Lightbox(QWidget):
         self.btn_keep.setFocusPolicy(Qt.NoFocus)
         self.btn_keep.setStyleSheet(
             "QPushButton { background: rgba(255,255,255,0.14); color: #f5f5f5;"
-            " border-top: 1px solid rgba(255,255,255,0.34); border-left: 1px solid rgba(255,255,255,0.18);"
-            " border-right: 1px solid rgba(255,255,255,0.18); border-bottom: 1px solid rgba(255,255,255,0.14);"
-            " border-radius: 15px; padding: 6px 14px; font-size: 12px; }"
+            " border: 1px solid rgba(255,255,255,0.24);"
+            " border-radius: 8px; padding: 6px 14px; font-size: 12px; outline: none; }"
             "QPushButton:hover { background: rgba(255,255,255,0.24); }")
         self.btn_keep.clicked.connect(lambda: self._mark(False))
         self.btn_clean = QPushButton('纯净查看 (F)', self)
@@ -1353,15 +1343,15 @@ class Lightbox(QWidget):
         ad_fg = CDST.c(True, CDSTT.text_on_clay)
         ad_hov = CDST.c(True, CDST.CLAY_HOVER)
         self.btn_ad.setStyleSheet(
-            f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {ad_hov},stop:1 rgba({ar},{ag},{ab},0.94));"
-            f" color: {ad_fg}; border: none; border-top: 1px solid rgba(255,255,255,0.38);"
-            f" border-radius: 15px; padding: 6px 14px; font-size: 12px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background: {ad_hov}; }}")
+            f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {ad_hov},stop:1 rgba({ar},{ag},{ab},0.96));"
+            f" color: {ad_fg}; border: 1px solid rgba({ar},{ag},{ab},0.96);"
+            f" border-radius: 8px; padding: 6px 14px; font-size: 12px; font-weight: 600; outline: none; }}"
+            f"QPushButton:hover {{ background: {ad_hov}; border-color: {ad_hov}; }}")
         self._capture_chrome_glass()
         self.update()
 
     def _capture_chrome_glass(self):
-        """对主窗口顶/底边缘做轻量模糊折射抓帧，赋予 Lightbox 控制条真实玻璃透光感。"""
+        """对主窗口顶/底边缘做轻量模糊折射抓帧，赋予 Lightbox 控制条均匀柔和透光感。"""
         host = self.parentWidget()
         if host is None or not host.isVisible() or self.width() <= 60 or self.height() <= 140:
             self._top_glass_pix = self._bot_glass_pix = None
@@ -1369,12 +1359,12 @@ class Lightbox(QWidget):
         try:
             top_img = GE.capture_backdrop(host, QRect(0, 0, self.width(), 58))
             bot_img = GE.capture_backdrop(host, QRect(0, max(0, self.height() - 62), self.width(), 62))
-            tint = QColor(20, 20, 24, 188)
+            tint = QColor(18, 19, 24, 214)
             self._top_glass_pix = GE.blur_and_refract(
-                top_img, radius=20.0, saturate=1.25, refract_px=3.0, tint=tint, corner_radius=0.0
+                top_img, radius=20.0, saturate=1.18, refract_px=2.0, tint=tint, corner_radius=0.0
             ) if not top_img.isNull() else None
             self._bot_glass_pix = GE.blur_and_refract(
-                bot_img, radius=20.0, saturate=1.25, refract_px=3.0, tint=tint, corner_radius=0.0
+                bot_img, radius=20.0, saturate=1.18, refract_px=2.0, tint=tint, corner_radius=0.0
             ) if not bot_img.isNull() else None
         except Exception:
             self._top_glass_pix = self._bot_glass_pix = None
@@ -1611,20 +1601,17 @@ class Lightbox(QWidget):
             if reasons:
                 line += f"  |  {reasons}"
             max_pill_w = max(80, self.width() - 278)
+            badge_font = QFont("Microsoft YaHei UI", 9)
+            fm = QFontMetrics(badge_font)
             txt = fm.elidedText(line, Qt.ElideMiddle, max(80, max_pill_w - 32))
             tw = min(max_pill_w, fm.horizontalAdvance(txt) + 32)
             bx = 18
             pill = QRectF(bx, self.height() - 46, tw, 32)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(255, 255, 255, 26))
-            p.drawRoundedRect(pill, 16.0, 16.0)
             p.setPen(QPen(QColor(255, 255, 255, 58), 1.0))
-            p.setBrush(Qt.NoBrush)
+            p.setBrush(QColor(255, 255, 255, 24))
             p.drawRoundedRect(pill, 16.0, 16.0)
-            p.setPen(QPen(QColor(255, 255, 255, 118), 1.0))
-            p.drawLine(QPointF(pill.left() + 14, pill.top() + 1), QPointF(pill.right() - 14, pill.top() + 1))
             p.setPen(QColor("#f5f5f5"))
-            p.setFont(QFont("Microsoft YaHei UI", 9))
+            p.setFont(badge_font)
             p.drawText(pill, Qt.AlignCenter, txt)
         # 左右磨砂玻璃翻页圆钮（严格置于 52px 热区内，尖点朝外）
         mid_y = self.height() // 2
@@ -1890,7 +1877,7 @@ class _SegButton(QPushButton):
 
 
 class Segmented(QWidget):
-    """处置方式分段胶囊：轨道（999px 圆角 + 半透明底）+ 几何等分滑动指示器。"""
+    """处置方式分段控件：与顶部分段器统一的 8px 圆角轨道 + 6px 滑动指示器。"""
 
     valueChanged = Signal(int)
 
@@ -1898,10 +1885,10 @@ class Segmented(QWidget):
         super().__init__(parent)
         self._options = options
         self._index = 0
-        self.setFixedHeight(30)
+        self.setFixedHeight(32)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(2, 2, 2, 2)
-        lay.setSpacing(0)
+        lay.setContentsMargins(3, 3, 3, 3)
+        lay.setSpacing(2)
         self._btns = []
         for i, (label, _val) in enumerate(options):
             b = _SegButton(label, self, i, self)
@@ -1913,42 +1900,37 @@ class Segmented(QWidget):
             b.clicked.connect(lambda _c=False, i=i: self.set_index(i))
             self._btns.append(b)
             lay.addWidget(b, 1)
-        self._indicator = QWidget(self)
+        from workbench_ui import _GlassTrackIndicator
+        self._indicator = _GlassTrackIndicator(self, radius=6.0)
         self._indicator.setObjectName("segIndicator")
         self._indicator.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self._indicator.setAttribute(Qt.WA_StyledBackground, True)
         self._indicator.lower()
-        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_StyledBackground, False)
         self._apply_style()
         self._position_indicator(animate=False)
 
+    def paintEvent(self, _event):
+        d = isDarkTheme()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rf = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(GE.parse_color(CDST.c(d, CDSTT.border_soft)), 1.0))
+        p.setBrush(GE.parse_color(CDST.c(d, CDSTT.seg_track)))
+        p.drawRoundedRect(rf, 8.0, 8.0)
+
     def _apply_style(self):
         d = isDarkTheme()
-        track = CDST.c(d, CDSTT.seg_track)
-        pill = CDST.c(d, CDSTT.seg_pill)
-        spec_top = CDST.c(d, CDSTT.glass_specular)
-        border = CDST.c(d, CDSTT.border)
         txt = CDST.c(d, CDSTT.text)
         txt2 = CDST.c(d, CDSTT.text_2)
-        is_del = (self._index == 2)
-        if is_del:
-            _, ind_fill, ind_edge = CDST.sem(d, "danger")
-            ind_bg = ind_fill
-            ind_bdr = ind_edge
-        else:
-            ind_bg = pill
-            ind_bdr = border
         self.setStyleSheet(f"""
-            Segmented {{ background: {track}; border: 1px solid {CDST.c(d, CDSTT.border_soft)}; border-radius: 15px; }}
-            Segmented QPushButton {{ background: transparent; border: none; color: {txt2};
-                font-size: 12px; padding: 0 10px; }}
+            Segmented {{ background: transparent; border: none; }}
+            Segmented QPushButton {{ background: transparent; border: none; outline: none; color: {txt2};
+                font-size: 12px; padding: 0 10px; border-radius: 6px; }}
             Segmented QPushButton[active="true"] {{ color: {txt}; font-weight: 600; }}
-            #segIndicator {{ background: {ind_bg}; border-radius: 12px;
-                border-top: 1px solid {spec_top};
-                border-left: 1px solid {ind_bdr};
-                border-right: 1px solid {ind_bdr};
-                border-bottom: 1px solid {ind_bdr}; }}
         """)
+        if hasattr(self, "_indicator"):
+            self._indicator.set_style_state(d, "danger" if self._index == 2 else "gray")
+        self.update()
 
     def set_index(self, i, animate=True):
         if i == self._index:
@@ -1968,12 +1950,13 @@ class Segmented(QWidget):
         n = len(self._btns)
         if not n or self.width() <= 0:
             return
-        w = (self.width() - 4) / n
-        x = 2 + self._index * w
-        from PySide6.QtCore import QPropertyAnimation, QRect, QEasingCurve
-        # 停掉进行中的动画。**不能**用 DeleteWhenStopped：它会在动画结束时直接回收
-        # C++ 对象，Python 侧 self._slide 变成僵尸引用，下一次点击 stop() 立即
-        # RuntimeError——用户报"切到回收站后点不了其他两种方式"的根因。
+        if self.layout() is not None:
+            self.layout().activate()
+        target = self._btns[self._index].geometry()
+        if target.width() <= 0 or target.height() <= 0:
+            w = (self.width() - 6) / n
+            target = QRect(int(3 + self._index * w), 3, max(1, int(w)), max(1, self.height() - 6))
+        from PySide6.QtCore import QPropertyAnimation, QEasingCurve
         slide = getattr(self, "_slide", None)
         if slide is not None:
             try:
@@ -1981,27 +1964,26 @@ class Segmented(QWidget):
             except RuntimeError:
                 pass
             self._slide = None
-        if animate:
+        if animate and self.isVisible() and self._indicator.geometry().width() > 0:
             self._slide = QPropertyAnimation(self._indicator, b"geometry")
-            self._slide.setDuration(300)   # CDS ease-snap 档
+            self._slide.setDuration(220)
             self._slide.setEasingCurve(QEasingCurve.OutCubic)
             self._slide.setStartValue(self._indicator.geometry())
-            self._slide.setEndValue(QRect(int(x), 2, int(w), self.height() - 4))
-            # 结束只清引用不删对象（删对象正是上面的僵尸引用陷阱）
+            self._slide.setEndValue(target)
             self._slide.finished.connect(lambda: setattr(self, "_slide", None))
             self._slide.start()
         else:
-            self._indicator.setGeometry(int(x), 2, int(w), self.height() - 4)
-        # 按钮文字态（全部由当前主题色盘派生；删除态透出红宝石微光）
+            self._indicator.setGeometry(target)
+        self._indicator.lower()
+        # 按钮文字态（全部由当前主题色盘派生；删除态透出红宝石文字）
         self._apply_style()
         d = isDarkTheme()
         fg_a = CDST.c(d, CDSTT.danger if self._index == 2 else CDSTT.text)
-        fg_text_keep = CDST.c(d, CDSTT.text)
         fg_n = CDST.c(d, CDSTT.text_2)
-        qss_a = (f"QPushButton {{ background: transparent; border: none; color: {fg_a if self._index == 2 else fg_text_keep};"
-                 f" font-size: 12px; font-weight: 600; padding: 0 10px; font-family: 'Microsoft YaHei UI'; }}")
-        qss_n = (f"QPushButton {{ background: transparent; border: none; color: {fg_n};"
-                 f" font-size: 12px; padding: 0 10px; font-family: 'Microsoft YaHei UI'; }}")
+        qss_a = (f"QPushButton {{ background: transparent; border: none; outline: none; color: {fg_a};"
+                 f" font-size: 12px; font-weight: 600; padding: 0 10px; border-radius: 6px; font-family: 'Microsoft YaHei UI'; }}")
+        qss_n = (f"QPushButton {{ background: transparent; border: none; outline: none; color: {fg_n};"
+                 f" font-size: 12px; padding: 0 10px; border-radius: 6px; font-family: 'Microsoft YaHei UI'; }}")
         for i, b in enumerate(self._btns):
             b.setProperty("active", i == self._index)
             b.setStyleSheet(qss_a if i == self._index else qss_n)
@@ -2075,30 +2057,22 @@ class ScrollFade(QWidget):
     def __init__(self, edge, parent=None):
         super().__init__(parent)
         self._edge = edge  # "top" | "bottom"
-        self.setFixedHeight(28)
+        self.setFixedHeight(16)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WA_StyledBackground, False)
 
     def paintEvent(self, _e):
         dark = isDarkTheme()
         base = GE.parse_color(CDST.c(dark, CDSTT.root_bg))
-        amb = GE.parse_color(CDST.c(dark, CDSTT.ambient_a if self._edge == "top" else CDSTT.ambient_c))
-        # 融合少量环境光色调，使滚动上下渐隐过渡柔和融入画布
-        a_mix = min(0.28, amb.alphaF() * 0.55)
-        blended = QColor(
-            int(round(base.red() * (1 - a_mix) + amb.red() * a_mix)),
-            int(round(base.green() * (1 - a_mix) + amb.green() * a_mix)),
-            int(round(base.blue() * (1 - a_mix) + amb.blue() * a_mix)),
-        )
         p = QPainter(self)
         p.setPen(Qt.NoPen)
         if self._edge == "top":
-            g = QLinearGradient(0, self.height(), 0, 0)  # 底(透明) -> 顶(实)
+            g = QLinearGradient(0, self.height(), 0, 0)  # 底(透明) -> 顶(柔和)
         else:
             g = QLinearGradient(0, 0, 0, self.height())
         for pos, a in self.STOPS:
-            c = QColor(blended)
-            c.setAlphaF(a * 0.86)
+            c = QColor(base)
+            c.setAlphaF(a * 0.55)
             g.setColorAt(1.0 - pos, c)
         p.fillRect(self.rect(), QBrush(g))
 
@@ -2269,25 +2243,23 @@ class App(FramelessWindow):
         GE.paint_ambient_canvas(p, self.rect(), d)
 
     def _apply_theme(self):
-        """统一 Apple 液态玻璃主题引擎驱动的 QSS：全部表面、折射边与强调色均由当前激活色盘动态生成。"""
+        """统一主题引擎驱动的 QSS：全部表面、边框与强调色均由当前激活色盘动态生成，四边单色无毛边。"""
         d = self.theme == 'dark'
         setThemeColor(CDST.c(d, CDSTT.clay))
-        GE.apply_window_glass(self, d, backdrop=True)
+        GE.apply_window_glass(self, d, backdrop=False)
         TT = CDSTT
         bdr = CDST.c(d, TT.border)
         bdr_soft = CDST.c(d, TT.border_soft)
         txt = CDST.c(d, TT.text)
         txt2 = CDST.c(d, TT.text_2)
         txt3 = CDST.c(d, TT.text_3)
-        hov = CDST.c(d, TT.hover)
         clay = CDST.c(d, TT.clay)
         clay_fill = CDST.c(d, TT.clay_fill)
         clay_edge = CDST.c(d, TT.border_clay)
         glass_card = CDST.c(d, TT.glass_card)
-        spec_soft = CDST.c(d, TT.glass_specular_soft)
-        ok_fg, ok_fill, _ = CDST.sem(d, "ok")
-        sb = "rgba(20,24,32,0.22)" if not d else "rgba(255,255,255,0.22)"
-        sb_h = "rgba(20,24,32,0.40)" if not d else "rgba(255,255,255,0.38)"
+        ok_fg, ok_fill, ok_edge = CDST.sem(d, "ok")
+        sb = "rgba(28,24,20,0.20)" if not d else "rgba(255,255,255,0.20)"
+        sb_h = "rgba(28,24,20,0.38)" if not d else "rgba(255,255,255,0.36)"
 
         self.setStyleSheet(f"""
             #mainWindow {{ background: transparent; }}
@@ -2299,27 +2271,25 @@ class App(FramelessWindow):
             #sectionTitle {{ color: {txt}; font-size: 20px; font-weight: 600; }}
             #detailFilename {{ color: {txt}; font-size: 13px; font-weight: 600; background: transparent; }}
             #detailPath {{ color: {txt2}; font-size: 11px; background: transparent; }}
-            #workbenchSplitter::handle {{ background: {CDST.c(d, TT.glass_rim)}; }}
+            #workbenchSplitter::handle {{ background: {CDST.c(d, TT.border)}; }}
             #grid {{ background: transparent; border: none; }}
             #detailHead {{ background: transparent; border-bottom: 1px solid {bdr_soft}; }}
             #gridWrap {{ background: transparent; }}
             #folderBar {{ background: transparent; border: none; }}
             #previewCanvas {{ background: {glass_card};
-                border-top: 1px solid {spec_soft}; border-left: 1px solid {bdr};
-                border-right: 1px solid {bdr}; border-bottom: 1px solid {bdr};
+                border: 1px solid {bdr};
                 border-radius: {CDST.R_CARD}px; color: {txt3}; }}
             #vsep {{ background: {bdr}; }}
-            #folderChip {{ background: {hov}; border-top: 1px solid {spec_soft};
-                border-left: 1px solid transparent; border-right: 1px solid transparent;
-                border-bottom: 1px solid transparent; border-radius: {CDST.R_MD}px; }}
+            #folderChip {{ background: {glass_card}; border: 1px solid {bdr};
+                border-radius: {CDST.R_SM}px; }}
             #folderChip QLabel {{ background: transparent; color: {txt2}; font-size: 12px; }}
             #folderChip QToolButton {{
                 border: none; background: transparent; color: {txt3};
-                font-size: 11px; border-radius: {CDST.R_LG}px;
+                font-size: 11px; border-radius: {CDST.R_SM}px; outline: none;
             }}
             #folderChip QToolButton:hover {{ color: {clay}; background: {clay_fill}; }}
             #folderChip QToolButton:disabled {{ color: transparent; }}
-            #folderChip[done="true"] {{ background: {ok_fill}; border-color: transparent; }}
+            #folderChip[done="true"] {{ background: {ok_fill}; border: 1px solid {ok_edge}; }}
             #folderChip[done="true"] QLabel {{ color: {ok_fg}; }}
             #folderChip[active="true"] {{ border: 1px solid {clay_edge}; background: {clay_fill}; }}
             #folderChip[active="true"] QLabel {{ color: {clay}; }}
@@ -2461,10 +2431,7 @@ class App(FramelessWindow):
     def _apply_info_bg(self):
         d = isDarkTheme()
         qss = (f"TextEdit {{ background: {CDST.c(d, CDSTT.glass_card)};"
-               f" border-top: 1px solid {CDST.c(d, CDSTT.glass_specular_soft)};"
-               f" border-left: 1px solid {CDST.c(d, CDSTT.border)};"
-               f" border-right: 1px solid {CDST.c(d, CDSTT.border)};"
-               f" border-bottom: 1px solid {CDST.c(d, CDSTT.border)};"
+               f" border: 1px solid {CDST.c(d, CDSTT.border)};"
                f" border-radius: {CDST.R_PANEL}px; color: {CDST.c(d, CDSTT.text_2)}; }}")
         setCustomStyleSheet(self.info, qss, qss)
 
@@ -2508,12 +2475,10 @@ class App(FramelessWindow):
         d = isDarkTheme()
         role = getattr(self, "_status_role", "gray")
         fg, fill, edge = CDST.sem(d, role)
-        spec_top = CDST.c(d, CDSTT.glass_specular_soft)
-        # 光学玻璃语义胶囊（保留 fill 原串兼容断言，叠加镜面顶边）
+        # 22px 高徽标使用 10px 圆角（<= 11px）与四边单色边框，避免 Qt 退化为直角方框
         self.status_pill.setStyleSheet(
-            f"#statusPill {{ background: {fill}; border-top: 1px solid {spec_top};"
-            f" border-left: 1px solid {edge}; border-right: 1px solid {edge};"
-            f" border-bottom: 1px solid {edge}; border-radius: {CDST.R_PILL}px; }}")
+            f"#statusPill {{ background: {fill}; border: 1px solid {edge};"
+            f" border-radius: {CDST.R_PILL}px; }}")
         self.status.setStyleSheet(f"color: {fg}; background: transparent;")
         self.dot.set_state(self._DOT_BY_ROLE.get(role, "ready"))
 
@@ -2583,8 +2548,7 @@ class App(FramelessWindow):
         build_workbench(self)
 
     def _apply_styles(self):
-        """全部按 Apple 液态玻璃令牌生成，且按「角色」上色：
-        主题色=主动作 / 红宝石=破坏性+广告 / 翡翠=保留+完成 / 琥珀=疑似 / 冰蓝=异常 / 中性玻璃=次要动作。"""
+        """统一 8px 圆角按钮语言，四边单色描边零毛边，图标与文字颜色严格同步。"""
         d = isDarkTheme()
         TT = CDSTT
         txt = CDST.c(d, TT.text)
@@ -2594,102 +2558,108 @@ class App(FramelessWindow):
         clay_h = CDST.c(d, CDST.CLAY_HOVER)
         hov = CDST.c(d, TT.hover)
         bdr = CDST.c(d, TT.border)
-        spec_soft = CDST.c(d, TT.glass_specular_soft)
-        glass_inp = CDST.c(d, TT.seg_track) if d else "rgba(255,255,255,0.68)"
-        dis_bg = "rgba(20,24,32,0.06)" if not d else "rgba(255,255,255,0.06)"
-        dis_fg = "rgba(20,24,32,0.32)" if not d else "rgba(255,255,255,0.30)"
+        glass_inp = CDST.c(d, TT.seg_track) if d else "rgba(255,255,255,0.88)"
+        btn_bg = "rgba(255,255,255,0.06)" if d else "rgba(255,255,255,0.82)"
+        dis_bg = "rgba(255,255,255,0.05)" if d else "rgba(28,24,20,0.05)"
+        dis_fg = "rgba(255,255,255,0.32)" if d else "rgba(28,24,20,0.34)"
         dang_fg, dang_fill, dang_edge = CDST.sem(d, "danger")
         dang_top = GE.parse_color(dang_fg).lighter(112).name()
         ok_fg, ok_fill, ok_edge = CDST.sem(d, "ok")
         _, gray_fill, gray_edge = CDST.sem(d, "gray")
 
-        # 主题主动作液态光泽按钮（开始扫描）
+        # 主题主动作按钮（开始扫描）
         primary = (f"""PrimaryPushButton {{
-            background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {clay_h},stop:1 {clay});
-            border: none; border-top: 1px solid rgba(255,255,255,0.38);
-            border-radius: {CDST.R_LG}px; padding: 6px 16px; color: {on}; font-weight: 600; }}
-            PrimaryPushButton:hover {{ background: {clay_h}; }}
-            PrimaryPushButton:pressed {{ background: {clay}; }}
-            PrimaryPushButton:disabled {{ background: {dis_bg}; color: {dis_fg}; border-top: none; }}""")
-        # 语义红宝石实底（执行处置：破坏性动作）
+            background: {clay};
+            border: 1px solid {clay};
+            border-radius: {CDST.R_LG}px; padding: 5px 16px; color: {on}; font-weight: 600; outline: none; }}
+            PrimaryPushButton:hover {{ background: {clay_h}; border-color: {clay_h}; }}
+            PrimaryPushButton:pressed {{ background: {clay}; border-color: {clay}; }}
+            PrimaryPushButton:disabled {{ background: {dis_bg}; color: {dis_fg}; border-color: {bdr}; }}""")
+        # 语义红宝石实底（执行处置：删除模式）
         danger = (f"""PrimaryPushButton {{
-            background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {dang_top},stop:1 {dang_fg});
-            border: none; border-top: 1px solid rgba(255,255,255,0.36);
-            border-radius: {CDST.R_LG}px; padding: 6px 16px; color: #ffffff; font-weight: 600; }}
-            PrimaryPushButton:hover {{ background: {dang_fg}; }}
-            PrimaryPushButton:disabled {{ background: {dis_bg}; color: {dis_fg}; border-top: none; }}""")
-        # 中性透明玻璃悬停胶囊（次要动作）
+            background: {dang_fg};
+            border: 1px solid {dang_fg};
+            border-radius: {CDST.R_LG}px; padding: 5px 16px; color: #ffffff; font-weight: 600; outline: none; }}
+            PrimaryPushButton:hover {{ background: {dang_top}; border-color: {dang_top}; }}
+            PrimaryPushButton:pressed {{ background: {dang_fg}; border-color: {dang_fg}; }}
+            PrimaryPushButton:disabled {{ background: {dis_bg}; color: {dis_fg}; border-color: {bdr}; }}""")
+        # 中性透明工具栏按钮（次要动作）
         trans = (f"""TransparentPushButton {{ background: transparent; border: 1px solid transparent;
-            border-radius: {CDST.R_LG}px; padding: 5px 10px; color: {txt2}; }}
-            TransparentPushButton:hover {{ background: {hov}; border-top: 1px solid {spec_soft}; color: {txt}; }}
+            border-radius: {CDST.R_LG}px; padding: 5px 10px; color: {txt2}; outline: none; }}
+            TransparentPushButton:hover {{ background: {hov}; color: {txt}; }}
             TransparentPushButton:checked {{ background: {CDST.c(d, TT.clay_fill)}; border: 1px solid {CDST.c(d, TT.border_clay)}; color: {clay}; font-weight: 600; }}
             TransparentPushButton:disabled {{ color: {dis_fg}; }}""")
-        # 语义玻璃描边按钮（红=标记广告 / 绿=保留，叠加淡玻璃底与悬浮提亮）
+        # 底部状态栏紧凑按钮（24px 高，留足上下呼吸边距）
+        footer_btn = (f"""TransparentPushButton {{ background: transparent; border: 1px solid transparent;
+            border-radius: {CDST.R_SM}px; padding: 0 9px; color: {txt2}; font-size: 12px; outline: none; }}
+            TransparentPushButton:hover {{ background: {hov}; color: {txt}; }}
+            TransparentPushButton:checked {{ background: {CDST.c(d, TT.clay_fill)}; border: 1px solid {CDST.c(d, TT.border_clay)}; color: {clay}; font-weight: 600; }}
+            TransparentPushButton:disabled {{ color: {dis_fg}; }}""")
+        # 统一语义/中性描边次要按钮（详情面板「标记广告」「本次保留」「大图」及「更多」统一形态）
         def outline(fg, fill, edge):
-            subtle_bg = "rgba(255,255,255,0.05)" if d else "rgba(255,255,255,0.42)"
-            return (f"""PushButton {{ background: {subtle_bg};
-            border-top: 1px solid {spec_soft}; border-left: 1px solid {edge};
-            border-right: 1px solid {edge}; border-bottom: 1px solid {edge};
-            border-radius: {CDST.R_LG}px; padding: 5px 14px; color: {fg}; font-weight: 500; }}
-            PushButton:hover {{ background: {fill}; border-top: 1px solid {edge}; }}
+            return (f"""PushButton {{ background: {btn_bg};
+            border: 1px solid {edge};
+            border-radius: {CDST.R_LG}px; padding: 5px 12px; color: {fg}; font-weight: 500; outline: none; }}
+            PushButton:hover {{ background: {fill}; border-color: {edge}; }}
             PushButton:pressed {{ background: {fill}; }}
             PushButton:disabled {{ background: transparent; color: {dis_fg}; border-color: {bdr}; }}""")
-        # 光学磨砂输入控件
+        # 统一 8px 圆角输入控件
         inp = (f"""ComboBox, SearchLineEdit {{ background: {glass_inp};
-            border-top: 1px solid {spec_soft}; border-left: 1px solid {bdr};
-            border-right: 1px solid {bdr}; border-bottom: 1px solid {bdr};
-            border-radius: {CDST.R_LG}px; padding: 4px 10px; color: {txt}; }}
-            ComboBox:hover, SearchLineEdit:hover {{ border: 1px solid {gray_edge}; }}
-            ComboBox:focus, SearchLineEdit:focus {{ border: 1px solid {clay}; background: {CDST.c(d, TT.glass_card)}; }}
+            border: 1px solid {bdr};
+            border-radius: {CDST.R_LG}px; padding: 4px 10px; color: {txt}; outline: none; }}
+            ComboBox {{ padding: 4px 28px 4px 10px; }}
+            ComboBox:hover, SearchLineEdit:hover {{ border-color: {gray_edge}; }}
+            ComboBox:focus, SearchLineEdit:focus {{ border-color: {clay}; background: {CDST.c(d, TT.glass_card)}; }}
             ComboBox::drop-down {{ border: none; width: 24px; }}""")
         prog = (f"""ProgressBar {{ background: {gray_fill}; border: none; border-radius: 3px;
             height: 4px; min-height: 4px; max-height: 4px; }}
             ProgressBar::chunk {{ background: {clay}; border-radius: 3px; }}""")
 
         setCustomStyleSheet(self.btn_scan, primary, primary)
-        disposal_css = danger if self._current_disposal() == 'delete' else primary
+        GE.set_primary_button_icon_colors(self.btn_scan, on, dis_fg)
+        is_del = self._current_disposal() == 'delete'
+        disposal_css = danger if is_del else primary
         setCustomStyleSheet(self.btn_dispose, disposal_css, disposal_css)
-        for w in (self.btn_add, self.btn_cancel, self.btn_openq, self.btn_restore,
-                  self.btn_big, self.btn_log, self.btn_undo, self.btn_pause,
+        GE.set_primary_button_icon_colors(self.btn_dispose, '#ffffff' if is_del else on, dis_fg)
+        for w in (self.btn_add, self.btn_cancel, self.btn_restore,
+                  self.btn_undo, self.btn_pause,
                   self.btn_rules, self.btn_cfg, self.btn_history, self.btn_export,
                   self.btn_theme, self.btn_palette, self.btn_prev, self.btn_next,
                   self.btn_all, self.btn_invert, self.btn_clear, self.btn_similar,
                   self.btn_about, self.btn_more_actions, self.btn_reset_filters):
             setCustomStyleSheet(w, trans, trans)
-        sel_bg_idle = CDST.c(d, TT.seg_track) if d else "rgba(255,255,255,0.52)"
+        for w in (self.btn_openq, self.btn_log):
+            setCustomStyleSheet(w, footer_btn, footer_btn)
+        sel_bg_idle = CDST.c(d, TT.seg_track) if d else "rgba(255,255,255,0.82)"
         sel_btn_css = (f"""TransparentPushButton {{ background: {sel_bg_idle};
             border: 1px solid {bdr};
-            border-radius: 11px; padding: 0 10px; color: {clay}; font-size: 11px; font-weight: 600; }}
+            border-radius: 7px; padding: 0 10px; color: {clay}; font-size: 11px; font-weight: 600; outline: none; }}
             TransparentPushButton:hover {{ background: {CDST.c(d, TT.clay_fill)}; border-color: {CDST.c(d, TT.border_clay)}; color: {clay}; }}
-            TransparentPushButton:checked {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {clay_h},stop:1 {clay});
+            TransparentPushButton:checked {{ background: {clay};
                 border: 1px solid {clay}; color: {on}; font-weight: 600; }}
-            TransparentPushButton:checked:hover {{ background: {clay_h}; color: {on}; }}""")
+            TransparentPushButton:checked:hover {{ background: {clay_h}; border-color: {clay_h}; color: {on}; }}""")
         setCustomStyleSheet(self.btn_selected, sel_btn_css, sel_btn_css)
-        more_css = (f"""PushButton {{ background: {CDST.c(d, TT.seg_track)};
-            border-top: 1px solid {spec_soft}; border-left: 1px solid {bdr};
-            border-right: 1px solid {bdr}; border-bottom: 1px solid {bdr};
-            border-radius: {CDST.R_LG}px; padding: 2px 10px; color: {txt}; font-size: 12px; }}
-            PushButton:hover {{ background: {hov}; border-color: {CDST.c(d, TT.border_strong)}; }}""")
+        more_css = outline(txt, hov, bdr)
         if hasattr(self, "folder_bar") and hasattr(self.folder_bar, "btn_more"):
             setCustomStyleSheet(self.folder_bar.btn_more, more_css, more_css)
         mk = outline(dang_fg, dang_fill, dang_edge)
         kp = outline(ok_fg, ok_fill, ok_edge)
         setCustomStyleSheet(self.btn_mark, mk, mk)
         setCustomStyleSheet(self.btn_keep, kp, kp)
+        setCustomStyleSheet(self.btn_big, outline(txt, hov, bdr), outline(txt, hov, bdr))
         for w in (self.f_verdict, self.f_reason, self.f_search, self.f_sort):
             setCustomStyleSheet(w, inp, inp)
         setCustomStyleSheet(self.progress, prog, prog)
         self._paint_chrome(d)
 
     def _paint_chrome(self, d=None):
-        """工具条分隔线、标签、玻璃预览画布、状态胶囊、计数药丸的主题同步。"""
+        """工具条分隔线、标签、预览画布、状态胶囊、计数药丸的主题同步。"""
         d = isDarkTheme() if d is None else d
         TT = CDSTT
         bdr = CDST.c(d, TT.border)
         txt2 = CDST.c(d, TT.text_2)
         txt3 = CDST.c(d, TT.text_3)
         glass_card = CDST.c(d, TT.glass_card)
-        spec_soft = CDST.c(d, TT.glass_specular_soft)
         self.detail_scroll.setStyleSheet('QScrollArea#detailScroll { background: transparent; border: none; }')
         self.detail_scroll.viewport().setStyleSheet('background: transparent;')
         self.detail_scroll.widget().setStyleSheet('QWidget#detailBody { background: transparent; }')
@@ -2703,8 +2673,7 @@ class App(FramelessWindow):
         if pv is not None:
             pv.setStyleSheet(
                 f"#previewCanvas {{ background: {glass_card};"
-                f" border-top: 1px solid {spec_soft}; border-left: 1px solid {bdr};"
-                f" border-right: 1px solid {bdr}; border-bottom: 1px solid {bdr};"
+                f" border: 1px solid {bdr};"
                 f" border-radius: {CDST.R_CARD}px; color: {txt3}; }}")
         db = getattr(self, "detail_badge", None)
         if db is not None:
@@ -2715,7 +2684,7 @@ class App(FramelessWindow):
                 db.setText("未选中")
                 db.setFixedHeight(26)
                 db.setAlignment(Qt.AlignCenter)
-                db.setStyleSheet(f"#detailBadge {{ {CDST.glass_pill_qss(d, 'gray')} }}")
+                db.setStyleSheet(f"#detailBadge {{ {CDST.glass_pill_qss(d, 'gray', radius=12)} }}")
         self._paint_status_pill()
         self._update_count_label()
 
@@ -4145,6 +4114,8 @@ class App(FramelessWindow):
                 e.title.setText('开始一次图片审查')
                 e.desc.setText('添加本地文件夹，或把文件夹拖入窗口。\n所有识别均在本机完成。')
             self._sync_grid_overlays()
+            if hasattr(e, "sync_layout"):
+                e.sync_layout()
         self._sync_actions()
         self._sync_lightbox()
         self._sync_grid_hover()
@@ -4189,7 +4160,7 @@ class App(FramelessWindow):
         self.pill_hit.setFixedHeight(22)
         self.pill_hit.setAlignment(Qt.AlignCenter)
         self.pill_hit.setStyleSheet(
-            f"#countPill {{ {CDST.glass_pill_qss(d, 'gray', radius=11, pad='1px 9px')} }}")
+            f"#countPill {{ {CDST.glass_pill_qss(d, 'gray', radius=10, pad='1px 9px')} }}")
         if len(self._item_by_path) != len(self.items):
             self._rebuild_item_index()
         if not self.checked:
@@ -4206,7 +4177,7 @@ class App(FramelessWindow):
         self.pill_sel.setAlignment(Qt.AlignCenter)
         role = "clay" if n_sel else "gray"
         self.pill_sel.setStyleSheet(
-            f"#countPill {{ {CDST.glass_pill_qss(d, role, radius=12, pad='2px 10px')} }}")
+            f"#countPill {{ {CDST.glass_pill_qss(d, role, radius=11, pad='2px 10px')} }}")
         self.pill_sel.setVisible(True)
         self.lbl_count.setToolTip(f"全部待审 {len(self.items)} · 当前显示 {n_hit} · 全局已选 {n_sel} · 可见已选 {visible}")
         if hasattr(self, 'selection_scope'):
@@ -4244,17 +4215,20 @@ class App(FramelessWindow):
             fg_hover = (GE.parse_color(fg).lighter(112).name()
                         if mode == 'delete' else CDST.c(d, CDST.CLAY_HOVER))
             fg_text = '#ffffff' if mode == 'delete' else CDST.c(d, CDSTT.text_on_clay)
+            dis_bg = "rgba(255,255,255,0.05)" if d else "rgba(28,24,20,0.05)"
+            dis_fg = "rgba(255,255,255,0.32)" if d else "rgba(28,24,20,0.34)"
             css = (f'PrimaryPushButton {{'
-                   f' background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {fg_hover},stop:1 {fg});'
-                   f' color:{fg_text}; border:none; border-top:1px solid rgba(255,255,255,0.36);'
-                   f' border-radius:9px; padding:6px 14px; font-weight:600; }}'
-                   f'PrimaryPushButton:hover {{ background:{fg_hover}; }}'
-                   f'PrimaryPushButton:pressed {{ background:{fg}; }}'
-                   f'PrimaryPushButton:disabled {{ background:{CDST.c(d, CDSTT.muted)};'
-                   f' color:{CDST.c(d, CDSTT.text_3)}; border-top:none; }}')
+                   f' background:{fg};'
+                   f' color:{fg_text}; border:1px solid {fg};'
+                   f' border-radius:{CDST.R_LG}px; padding:5px 14px; font-weight:600; outline:none; }}'
+                   f'PrimaryPushButton:hover {{ background:{fg_hover}; border-color:{fg_hover}; }}'
+                   f'PrimaryPushButton:pressed {{ background:{fg}; border-color:{fg}; }}'
+                   f'PrimaryPushButton:disabled {{ background:{dis_bg};'
+                   f' color:{dis_fg}; border-color:{CDST.c(d, CDSTT.border)}; }}')
             if getattr(self, '_dispose_css', None) != css:
                 setCustomStyleSheet(self.btn_dispose, css, css)
                 self._dispose_css = css
+            GE.set_primary_button_icon_colors(self.btn_dispose, fg_text, dis_fg)
             self._sync_actions(has_checked=bool(picked))
 
     def _sync_actions(self, *, has_checked=None):
@@ -4316,7 +4290,7 @@ class App(FramelessWindow):
         self.detail_badge.setFixedHeight(26)
         self.detail_badge.setAlignment(Qt.AlignCenter)
         self.detail_badge.setStyleSheet(
-            f"#detailBadge {{ {CDST.glass_pill_qss(d, role)} font-weight: 600; }}")
+            f"#detailBadge {{ {CDST.glass_pill_qss(d, role, radius=12)} font-weight: 600; }}")
 
     # ---------- 相似 ----------
     def _start_similar(self):
@@ -5156,6 +5130,7 @@ class ConfigDialog(WorkbenchDialog):
         orow.addWidget(CaptionLabel("线程", self.widget))
         self.cb_workers = ComboBox(self.widget)
         self.cb_workers.addItems([str(i) for i in range(1, 17)])
+        self.cb_workers.setMinimumWidth(84)
         self.cb_workers.setCurrentIndex(max(0, min(15, int(cfg.get("workers", 4)) - 1)))
         orow.addWidget(self.cb_workers)
         orow.addStretch(1)
@@ -5258,6 +5233,7 @@ class ConfigDialog(WorkbenchDialog):
         trow.addWidget(CaptionLabel('明暗外观', self))
         self.cb_theme = ComboBox(self)
         self.cb_theme.addItems(['浅色模式', '深色模式'])
+        self.cb_theme.setMinimumWidth(116)
         self.cb_theme.setCurrentIndex(1 if cfg.get('ui_theme', 'light') == 'dark' else 0)
         trow.addWidget(self.cb_theme)
         trow.addStretch(1)
@@ -5266,6 +5242,7 @@ class ConfigDialog(WorkbenchDialog):
         drow = QHBoxLayout()
         drow.addWidget(CaptionLabel('卡片密度', self))
         self.cb_density = ComboBox(self)
+        self.cb_density.setMinimumWidth(168)
         self._density_keys = list(CDST.DENSITY_ORDER)
         for key in self._density_keys:
             spec = CDST.DENSITIES[key]
@@ -5860,17 +5837,19 @@ class RuleEditorLite(WorkbenchDialog):
         accent = CDST.c(d, CDSTT.clay)
         accent_h = CDST.c(d, CDST.CLAY_HOVER)
         on_accent = CDST.c(d, CDSTT.text_on_clay)
+        dis_fg = "rgba(255,255,255,0.32)" if d else "rgba(28,24,20,0.34)"
         btn_qss = (
-            f"PrimaryPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {accent_h},stop:1 {accent});"
-            f" color:{on_accent}; border:none; border-top:1px solid rgba(255,255,255,0.34); border-radius:9px; padding:6px 16px; font-weight:600; }}"
-            f"PrimaryPushButton:hover {{ background:{accent_h}; }}"
-            f"PrimaryPushButton:pressed {{ background:{accent}; }}"
+            f"PrimaryPushButton {{ background:{accent};"
+            f" color:{on_accent}; border:1px solid {accent}; border-radius:{CDST.R_LG}px; padding:5px 16px; font-weight:600; outline:none; }}"
+            f"PrimaryPushButton:hover {{ background:{accent_h}; border-color:{accent_h}; }}"
+            f"PrimaryPushButton:pressed {{ background:{accent}; border-color:{accent}; }}"
         )
         te_qss = (
             f"TextEdit {{ background:{CDST.c(d, CDSTT.glass_card)}; border:1px solid {CDST.c(d, CDSTT.border)};"
-            f" border-radius:9px; color:{CDST.c(d, CDSTT.text)}; }}"
+            f" border-radius:{CDST.R_LG}px; color:{CDST.c(d, CDSTT.text)}; }}"
         )
         setCustomStyleSheet(self._tester_btn, btn_qss, btn_qss)
+        GE.set_primary_button_icon_colors(self._tester_btn, on_accent, dis_fg)
         setCustomStyleSheet(self.t_in, te_qss, te_qss)
         setCustomStyleSheet(self.t_out, te_qss, te_qss)
 
@@ -6178,6 +6157,8 @@ class QuarantineDialog(WorkbenchDialog):
         self.locations.setMinimumWidth(200)
         self.locations.currentTextChanged.connect(self._switch_location)
         self.btn_browse = PushButton('打开其他隔离区…', self)
+        self.btn_browse.setMinimumWidth(142)
+        self.btn_browse.setFixedHeight(32)
         self.btn_browse.clicked.connect(self._browse_location)
         pathrow.addWidget(self.locations, 1)
         pathrow.addWidget(self.btn_browse)

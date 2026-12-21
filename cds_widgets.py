@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt, QEvent, QPointF, QPropertyAnimation, QRect, QRect
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QPushButton, QStyle, QStyledItemDelegate,
+    QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate,
     QVBoxLayout, QWidget,
 )
 
@@ -21,29 +21,97 @@ def _font(px=13, bold=False):
     return f
 
 
-# ============================================================ 空状态（居中磨砂玻璃卡）
+class _AutoSyncLabel(QLabel):
+    """文案变更时自动触发父空状态卡片重算高度，防止多行换行被裁切。"""
+
+    def __init__(self, text="", parent=None, on_change=None):
+        super().__init__(text, parent)
+        self._on_change = on_change
+
+    def setText(self, text):
+        super().setText(text)
+        if callable(self._on_change):
+            self._on_change()
+
+
+# ============================================================ 空状态（居中卡片，自适应文案高度）
 class CDSEmptyState(QWidget):
     def __init__(self, glyph="", title="", desc="", parent=None):
         super().__init__(parent)
         self.dark = True
         self.setAttribute(Qt.WA_StyledBackground, False)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(32, 32, 32, 32)
+        self._card = QWidget(self)
+        self._card.setAttribute(Qt.WA_StyledBackground, False)
+        lay = QVBoxLayout(self._card)
+        lay.setContentsMargins(32, 24, 32, 24)
         lay.setSpacing(8)
-        lay.addStretch(1)
-        self.title = QLabel(title, self)
+        self.title = _AutoSyncLabel(title, self._card, on_change=self.sync_layout)
         self.title.setAlignment(Qt.AlignCenter)
         self.title.setFont(_font(15, bold=True))
-        self.title.setMaximumWidth(400)
-        lay.addWidget(self.title, 0, Qt.AlignHCenter)
-        self.desc = QLabel(desc, self)
+        self.title.setWordWrap(True)
+        self.title.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        lay.addWidget(self.title)
+        self.desc = _AutoSyncLabel(desc, self._card, on_change=self.sync_layout)
         self.desc.setAlignment(Qt.AlignCenter)
         self.desc.setFont(_font(12))
         self.desc.setWordWrap(True)
-        self.desc.setMaximumWidth(380)
-        lay.addWidget(self.desc, 0, Qt.AlignHCenter)
-        lay.addStretch(1)
+        self.desc.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        lay.addWidget(self.desc)
         self.refresh_theme(True)
+        self.sync_layout()
+
+    def sync_layout(self):
+        w, h = self.width(), self.height()
+        pad_x, pad_y, gap = 32, 24, 8
+        avail_w = max(240, w - 48) if w > 0 else 440
+        content_w = max(220, min(380, avail_w - pad_x * 2))
+        # 以完整内容宽度测量真实换行高度，并预留 4px 安全余量避免末行裁切
+        t_hfw = self.title.heightForWidth(content_w) if self.title.hasHeightForWidth() else self.title.sizeHint().height()
+        t_sh = self.title.sizeHint().height()
+        title_h = max(22, t_hfw, t_sh) + 2
+        d_hfw = self.desc.heightForWidth(content_w) if self.desc.hasHeightForWidth() else self.desc.sizeHint().height()
+        d_sh = self.desc.sizeHint().height()
+        desc_h = max(20, d_hfw, d_sh) + 4
+        # 若两行以内较短，可按单行理想宽度收敛避免卡片过宽空旷
+        fm_t = self.title.fontMetrics()
+        fm_d = self.desc.fontMetrics()
+        ideal_t = max((fm_t.horizontalAdvance(line) for line in self.title.text().splitlines()), default=0)
+        ideal_d = max((fm_d.horizontalAdvance(line) for line in self.desc.text().splitlines()), default=0)
+        ideal_w = max(220, min(content_w, max(ideal_t, ideal_d) + 12))
+        if ideal_w < content_w:
+            d_hfw_i = self.desc.heightForWidth(ideal_w) if self.desc.hasHeightForWidth() else d_sh
+            t_hfw_i = self.title.heightForWidth(ideal_w) if self.title.hasHeightForWidth() else t_sh
+            if d_hfw_i <= desc_h - 4 and t_hfw_i <= title_h - 2:
+                content_w = ideal_w
+            else:
+                # 若收窄会增加换行行数，保留较宽尺寸确保文本舒展完整
+                d_hfw = self.desc.heightForWidth(content_w) if self.desc.hasHeightForWidth() else d_sh
+                desc_h = max(20, d_hfw, d_sh) + 4
+        self.title.setFixedHeight(title_h)
+        self.desc.setFixedHeight(desc_h)
+        card_w = min(max(240, w - 32) if w > 0 else 444, content_w + pad_x * 2)
+        card_h = title_h + desc_h + gap + pad_y * 2
+        if h > 0:
+            card_h = min(max(88, h - 24), card_h)
+        # 在卡片高度受父窗口限制时同步收紧正文高度，确保子控件不溢出卡片边界
+        max_inner_h = max(44, card_h - pad_y * 2 - gap)
+        if title_h + desc_h > max_inner_h:
+            desc_h = max(20, max_inner_h - title_h)
+            self.desc.setFixedHeight(desc_h)
+        cx = max(0, (w - card_w) // 2)
+        cy = max(0, (h - card_h) // 2)
+        self._card.setGeometry(cx, cy, card_w, card_h)
+        if self._card.layout() is not None:
+            self._card.layout().activate()
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.sync_layout()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_layout()
 
     def refresh_theme(self, dark: bool):
         self.dark = dark
@@ -52,19 +120,12 @@ class CDSEmptyState(QWidget):
         self.update()
 
     def paintEvent(self, _event):
-        if self.width() < 120 or self.height() < 100:
+        if self.width() < 120 or self.height() < 90:
             return
-        t_geo = self.title.geometry()
-        d_geo = self.desc.geometry()
-        content_rect = t_geo.united(d_geo)
-        if content_rect.isEmpty():
+        cr = self._card.geometry()
+        if cr.isEmpty():
             return
-        pad_x, pad_y = 36, 26
-        card_w = min(max(240, self.width() - 32), max(300, content_rect.width() + pad_x * 2))
-        card_h = min(max(100, self.height() - 32), max(108, content_rect.height() + pad_y * 2))
-        cx = (self.width() - card_w) * 0.5
-        cy = (self.height() - card_h) * 0.5
-        card_rect = QRectF(cx, cy, card_w, card_h)
+        card_rect = QRectF(cr)
         p = QPainter(self)
         GE.paint_glass_surface(
             p, card_rect, self.dark,
@@ -74,16 +135,6 @@ class CDSEmptyState(QWidget):
             elevated=True,
             accent_rgb=T.accent_rgb(self.dark),
         )
-        # 居中顶部柔和环境光晕，增强空状态玻璃卡的空间层次感
-        from PySide6.QtGui import QRadialGradient
-        ar, ag, ab = T.accent_rgb(self.dark)
-        halo = QRadialGradient(QPointF(card_rect.center().x(), card_rect.top() + 8.0), card_rect.width() * 0.48)
-        halo.setColorAt(0.0, QColor(ar, ag, ab, 28 if self.dark else 20))
-        halo.setColorAt(0.55, QColor(255, 255, 255, 14 if self.dark else 32))
-        halo.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.setPen(Qt.NoPen)
-        p.setBrush(halo)
-        p.drawRoundedRect(card_rect.adjusted(1, 1, -1, -1), T.R_XL - 1, T.R_XL - 1)
 
 
 # ============================================================ Toast（右下角液态玻璃自消失）
@@ -152,11 +203,11 @@ class CDSToast(QFrame):
             if not img.isNull():
                 self._backdrop_pix = GE.blur_and_refract(
                     img,
-                    radius=20.0,
-                    saturate=1.38,
-                    refract_px=4.5,
+                    radius=18.0,
+                    saturate=1.18,
+                    refract_px=2.5,
                     tint=T.c(self.dark, TT.glass_backdrop_tint),
-                    corner_radius=12.0,
+                    corner_radius=10.0,
                 )
             else:
                 self._backdrop_pix = None
@@ -167,13 +218,13 @@ class CDSToast(QFrame):
         p = QPainter(self)
         GE.paint_glass_surface(
             p, self.rect(), self.dark,
-            radius=12.0,
+            radius=10.0,
             fill_color=T.c(self.dark, TT.glass_elevated),
-            top_specular=True,
+            top_specular=False,
             elevated=False,
             backdrop_pix=self._backdrop_pix,
-            accent_rgb=T.accent_rgb(self.dark),
-            inset=1.0,
+            border_color=T.c(self.dark, TT.border_strong if self.dark else TT.border),
+            inset=0.5,
         )
         # 图标左侧语义发光柔光圆点底衬
         col = {"ok": T.c(self.dark, TT.ok), "warn": T.c(self.dark, TT.warn), "err": T.c(self.dark, TT.danger)}.get(
@@ -181,7 +232,7 @@ class CDSToast(QFrame):
         ig = self.ico.geometry()
         if not ig.isEmpty():
             glow = GE.parse_color(col)
-            glow.setAlpha(44 if self.dark else 36)
+            glow.setAlpha(44 if self.dark else 34)
             p.setRenderHint(QPainter.Antialiasing)
             p.setPen(Qt.NoPen)
             p.setBrush(glow)
@@ -216,7 +267,7 @@ class CDSToast(QFrame):
         except RuntimeError:
             return
         bottom_safe = T.TOAST_MARGIN
-        for bar_name in ("bot", "footer"):
+        for bar_name in ("bot", "footer", "log"):
             bar = getattr(host, bar_name, None)
             if bar is not None:
                 try:
@@ -336,11 +387,6 @@ class _PaletteItemDelegate(QStyledItemDelegate):
             painter.setPen(QPen(GE.parse_color(T.c(dark, TT.border_clay)), 1.0))
             painter.setBrush(GE.parse_color(T.c(dark, TT.clay_fill)))
             painter.drawRoundedRect(QRectF(rect), 8.0, 8.0)
-            # 顶部微高光线
-            spec = GE.parse_color(T.c(dark, TT.glass_specular_soft))
-            spec.setAlpha(min(spec.alpha(), 110 if not dark else 60))
-            painter.setPen(QPen(spec, 1.0))
-            painter.drawLine(rect.left() + 8, rect.top() + 1, rect.right() - 8, rect.top() + 1)
         elif hovered and enabled:
             painter.setPen(Qt.NoPen)
             painter.setBrush(GE.parse_color(T.c(dark, TT.hover)))
@@ -567,24 +613,28 @@ class CDSCommandPalette(QWidget):
     def refresh_theme(self, dark: bool):
         self.dark = dark
         accent = T.c(dark, TT.clay)
-        spec_soft = T.c(dark, TT.glass_specular_soft)
+        bdr = T.c(dark, TT.border)
+        sb = "rgba(28,24,20,0.20)" if not dark else "rgba(255,255,255,0.20)"
+        sb_h = "rgba(28,24,20,0.36)" if not dark else "rgba(255,255,255,0.36)"
         self.setStyleSheet(
             f"CDSCommandPalette {{ background: transparent; border: none; }}"
             f"QLabel {{ color:{T.c(dark, TT.text)}; background:transparent; }}"
             f"QLabel#commandHint {{ color:{T.c(dark, TT.text_2)}; font-size:11px; }}"
-            f"QPushButton {{ color:{T.c(dark, TT.text_2)}; background:transparent; border:none; border-radius:8px; font-size:16px; }}"
+            f"QPushButton {{ color:{T.c(dark, TT.text_2)}; background:transparent; border:none; border-radius:8px; font-size:16px; outline:none; }}"
             f"QPushButton:hover {{ background:{T.c(dark, TT.clay_fill)}; color:{accent}; }}")
         self.edit.setStyleSheet(
             f"QLineEdit {{ background: {T.c(dark, TT.seg_track)};"
-            f" border-top: 1px solid {spec_soft};"
-            f" border-left: 1px solid {T.c(dark, TT.border)};"
-            f" border-right: 1px solid {T.c(dark, TT.border)};"
-            f" border-bottom: 1px solid {T.c(dark, TT.border)};"
+            f" border: 1px solid {bdr};"
             f" border-radius: {T.R_LG}px; padding: 0 12px; color: {T.c(dark, TT.text)}; }}"
             f"QLineEdit:focus {{ border: 1px solid {accent}; background: {T.c(dark, TT.glass_card)}; }}")
         self.list.setStyleSheet(
             f"QListWidget {{ background: transparent; color: {T.c(dark, TT.text)}; outline: none; }}"
-            f"QListWidget::item {{ padding: 0; border: none; }}")
+            f"QListWidget::item {{ padding: 0; border: none; }}"
+            f"QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px 1px; }}"
+            f"QScrollBar::handle:vertical {{ background: {sb}; border-radius: 3px; min-height: 28px; }}"
+            f"QScrollBar::handle:vertical:hover {{ background: {sb_h}; }}"
+            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,"
+            f"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; height: 0px; }}")
         self._capture_backdrop()
         self.list.viewport().update()
         self.update()

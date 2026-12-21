@@ -15,9 +15,9 @@ import glass_engine as GE
 
 
 class _GlassTrackIndicator(QWidget):
-    """分段轨道内可平滑滑动的液态玻璃滑块（带顶部镜面高光与柔和语义描边）。"""
+    """分段轨道内可平滑滑动的简洁圆角滑块（零锯齿、统一 6px 圆角与单层 1px 细边）。"""
 
-    def __init__(self, parent=None, radius: float = 6.5):
+    def __init__(self, parent=None, radius: float = 6.0):
         super().__init__(parent)
         self._radius = float(radius)
         self._role = 'gray'
@@ -38,65 +38,40 @@ class _GlassTrackIndicator(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
 
-        # 微弱投影
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 48 if dark else 22))
-        p.drawRoundedRect(rf.adjusted(0.5, 1.5, -0.5, 0.5), self._radius, self._radius)
-
         pill_rect = rf.adjusted(0.5, 0.5, -0.5, -0.5)
-        clip = QPainterPath()
-        clip.addRoundedRect(pill_rect, self._radius, self._radius)
-        p.save()
-        p.setClipPath(clip)
+        rad = min(self._radius, pill_rect.height() * 0.5)
 
         base = GE.parse_color(T.c(dark, T.T.seg_pill))
-        p.fillRect(pill_rect, base)
-
-        sheen = QLinearGradient(pill_rect.left(), pill_rect.top(), pill_rect.left(), pill_rect.bottom())
-        if dark:
-            sheen.setColorAt(0.0, QColor(255, 255, 255, 38))
-            sheen.setColorAt(0.45, QColor(255, 255, 255, 8))
-            sheen.setColorAt(1.0, QColor(0, 0, 0, 26))
-        else:
-            sheen.setColorAt(0.0, QColor(255, 255, 255, 175))
-            sheen.setColorAt(0.5, QColor(255, 255, 255, 55))
-            sheen.setColorAt(1.0, QColor(20, 24, 32, 10))
-        p.fillRect(pill_rect, sheen)
-
-        # 语义微光底染
+        # 语义分类选中态叠加柔和透明语义底染，保证文字高对比度
         if self._role not in ('gray', 'clay', ''):
-            _, fill, _ = T.sem(dark, self._role)
-            tint = GE.parse_color(fill)
-            tint.setAlpha(int(tint.alpha() * 0.55))
-            p.fillRect(pill_rect, tint)
-
-        # 顶部双层镜面高光线（增强凸面液态玻璃滑块质感）
-        spec = GE.parse_color(T.c(dark, T.T.glass_specular))
-        inset = max(4.0, self._radius * 0.65)
-        if pill_rect.width() - inset * 2 > 2:
-            p.setPen(QPen(spec, 1.0))
-            p.drawLine(
-                int(pill_rect.left() + inset), int(pill_rect.top() + 1),
-                int(pill_rect.right() - inset), int(pill_rect.top() + 1),
-            )
-            soft = QColor(spec)
-            soft.setAlpha(int(round(spec.alpha() * 0.35)))
-            p.setPen(QPen(soft, 1.0))
-            p.drawLine(
-                int(pill_rect.left() + inset + 2), int(pill_rect.top() + 2),
-                int(pill_rect.right() - inset - 2), int(pill_rect.top() + 2),
-            )
-        p.restore()
-
-        # 折射边框
-        if self._role not in ('gray', 'clay', ''):
-            _, _, edge = T.sem(dark, self._role)
+            _, fill, edge = T.sem(dark, self._role)
+            bg_col = QColor(fill) if False else GE.parse_color(fill)
+            if not dark:
+                # 浅色轨道上以纯白为衬底再叠语义色，清晰通透不显灰脏
+                bg_col = QColor(255, 255, 255, 245)
+                tint = GE.parse_color(fill)
+                a = tint.alphaF()
+                bg_col = QColor(
+                    int(round(255 * (1 - a) + tint.red() * a)),
+                    int(round(255 * (1 - a) + tint.green() * a)),
+                    int(round(255 * (1 - a) + tint.blue() * a)),
+                )
+            else:
+                tint = GE.parse_color(fill)
+                a = min(0.85, tint.alphaF() * 1.15)
+                bg_col = QColor(
+                    int(round(base.red() * (1 - a) + tint.red() * a)),
+                    int(round(base.green() * (1 - a) + tint.green() * a)),
+                    int(round(base.blue() * (1 - a) + tint.blue() * a)),
+                )
             border_col = GE.parse_color(edge)
         else:
+            bg_col = base
             border_col = GE.parse_color(T.c(dark, T.T.border))
+
         p.setPen(QPen(border_col, 1.0))
-        p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(pill_rect, self._radius, self._radius)
+        p.setBrush(bg_col)
+        p.drawRoundedRect(pill_rect, rad, rad)
 
 
 class ReviewCategories(QWidget):
@@ -116,7 +91,7 @@ class ReviewCategories(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(3, 3, 3, 3)
         layout.setSpacing(2)
-        self._indicator = _GlassTrackIndicator(self, radius=6.5)
+        self._indicator = _GlassTrackIndicator(self, radius=6.0)
         self._indicator.lower()
         self.group = QButtonGroup(self)
         self.buttons = []
@@ -124,6 +99,7 @@ class ReviewCategories(QWidget):
             button = QPushButton(label, self)
             button.setCheckable(True)
             button.setFixedHeight(26)
+            button.setFocusPolicy(Qt.NoFocus)
             button.setCursor(Qt.PointingHandCursor)
             self.group.addButton(button, index)
             layout.addWidget(button)
@@ -154,7 +130,7 @@ class ReviewCategories(QWidget):
         rf = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setPen(QPen(GE.parse_color(T.c(dark, T.T.border_soft)), 1.0))
         p.setBrush(GE.parse_color(T.c(dark, T.T.seg_track)))
-        p.drawRoundedRect(rf, 9.0, 9.0)
+        p.drawRoundedRect(rf, 8.0, 8.0)
 
     def _position_indicator(self, animate: bool = False):
         if bool(getattr(self.window(), '_selected_only', False)):
@@ -230,19 +206,18 @@ class ReviewCategories(QWidget):
             button.setToolTip(f'{label}：{count} 张；正常图片不进入待审列表')
             fg, fill, _ = T.sem(dark, role)
             if active:
+                active_fg = T.c(dark, T.T.text) if index == 0 else fg
                 button.setStyleSheet(
-                    f'QPushButton {{ color:{fg}; background:transparent;'
-                    f' border:1px solid transparent;'
-                    f' border-radius:6px; padding:0 8px; font-size:12px; font-weight:600; }}'
-                    f'QPushButton:focus {{ border:1.5px solid {accent}; }}')
+                    f'QPushButton {{ color:{active_fg}; background:transparent;'
+                    f' border:none; outline:none;'
+                    f' border-radius:6px; padding:0 10px; font-size:12px; font-weight:600; }}')
             else:
                 text_idle = T.c(dark, T.T.text_2) if index == 0 else fg
                 button.setStyleSheet(
                     f'QPushButton {{ color:{text_idle}; background:transparent;'
-                    f' border:1px solid transparent;'
-                    f' border-radius:6px; padding:0 8px; font-size:12px; font-weight:400; }}'
-                    f'QPushButton:hover {{ background:{fill}; color:{fg}; }}'
-                    f'QPushButton:focus {{ border:1.5px solid {accent}; }}')
+                    f' border:none; outline:none;'
+                    f' border-radius:6px; padding:0 10px; font-size:12px; font-weight:400; }}'
+                    f'QPushButton:hover {{ background:{fill}; color:{fg}; }}')
         self.group.setExclusive(not selected_only)
         self._position_indicator(animate=animate and not selected_only)
         QTimer.singleShot(0, lambda: self._safe_sync_indicator())
@@ -269,7 +244,7 @@ class DensitySwitcher(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setSpacing(2)
-        self._indicator = _GlassTrackIndicator(self, radius=5.5)
+        self._indicator = _GlassTrackIndicator(self, radius=6.0)
         self._indicator.lower()
         self.buttons = {}
         for key in T.DENSITY_ORDER:
@@ -277,6 +252,7 @@ class DensitySwitcher(QWidget):
             btn = QPushButton(spec['short'], self)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setCheckable(True)
+            btn.setFocusPolicy(Qt.NoFocus)
             btn.setFixedSize(26, 24)
             btn.setToolTip(f"切换为{spec['label']}卡片密度")
             btn.setAccessibleName(f"{spec['label']}卡片密度")
@@ -292,7 +268,7 @@ class DensitySwitcher(QWidget):
         rf = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setPen(QPen(GE.parse_color(T.c(dark, T.T.border_soft)), 1.0))
         p.setBrush(GE.parse_color(T.c(dark, T.T.seg_track)))
-        p.drawRoundedRect(rf, 7.5, 7.5)
+        p.drawRoundedRect(rf, 8.0, 8.0)
 
     def _position_indicator(self, animate: bool = False):
         btn = self.buttons.get(self._current)
@@ -351,12 +327,12 @@ class DensitySwitcher(QWidget):
             btn.setChecked(active)
             if active:
                 btn.setStyleSheet(
-                    f'QPushButton {{ background:transparent; color:{accent}; border:none;'
-                    f' border-radius:5px; font-size:11px; font-weight:600; padding:0; }}')
+                    f'QPushButton {{ background:transparent; color:{accent}; border:none; outline:none;'
+                    f' border-radius:6px; font-size:11px; font-weight:600; padding:0; }}')
             else:
                 btn.setStyleSheet(
-                    f'QPushButton {{ background:transparent; color:{txt2}; border:none;'
-                    f' border-radius:5px; font-size:11px; font-weight:400; padding:0; }}'
+                    f'QPushButton {{ background:transparent; color:{txt2}; border:none; outline:none;'
+                    f' border-radius:6px; font-size:11px; font-weight:400; padding:0; }}'
                     f'QPushButton:hover {{ background:{hov}; color:{accent}; }}')
         self._position_indicator(animate=animate)
         self.update()
@@ -568,7 +544,7 @@ def build_workbench(app):
     app.selection_tools = QWidget(fbar)
     st = QHBoxLayout(app.selection_tools)
     st.setContentsMargins(0, 0, 0, 0)
-    st.setSpacing(0)
+    st.setSpacing(2)
     for name, text, fn in (
         ('btn_all', '全选', app.select_all), ('btn_invert', '反选', app.invert_sel),
         ('btn_clear', '清除', app.clear_sel), ('btn_similar', '相似组', app.select_similar_groups),
@@ -704,7 +680,10 @@ def build_workbench(app):
     for w in (app.btn_mark, app.btn_keep):
         w.setFixedHeight(32)
         actions.addWidget(w)
-    actions.addWidget(button('btn_big', '大图', app.open_big, detail, FIF.ZOOM_IN))
+    app.btn_big = PushButton(FIF.ZOOM_IN, '大图', detail)
+    app.btn_big.setFixedHeight(32)
+    app.btn_big.clicked.connect(app.open_big)
+    actions.addWidget(app.btn_big)
     dv.addLayout(actions)
     splitter.setStretchFactor(0, 1)
     splitter.setStretchFactor(1, 0)
@@ -756,9 +735,14 @@ def build_workbench(app):
     app.seg_disposal.set_index(disposal_idx, animate=False)
     app.seg_disposal.valueChanged.connect(app._on_disposal_changed)
     controls.addWidget(app.seg_disposal)
-    controls.addWidget(button('btn_undo', '撤销处置', app.undo_disposal, bot, FIF.BACK_TO_WINDOW))
+    controls.addStretch(1)
+    undo_btn = button('btn_undo', '撤销处置', app.undo_disposal, bot, FIF.BACK_TO_WINDOW)
+    undo_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+    controls.addWidget(undo_btn)
     app.btn_undo.setEnabled(False)
-    controls.addWidget(button('btn_dispose', '隔离 0 张', app.execute_disposal, bot, FIF.DELETE, True))
+    dispose_btn = button('btn_dispose', '隔离 0 张', app.execute_disposal, bot, FIF.DELETE, True)
+    dispose_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+    controls.addWidget(dispose_btn)
     bl.addWidget(app.disposal_controls, 0, 1)
     app.btn_dispose.setMinimumWidth(128)
     root.addWidget(bot)
@@ -791,9 +775,9 @@ def build_workbench(app):
     app.local_notice = CaptionLabel('仅在本地分析', footer)
     ft.addWidget(app.local_notice)
     ft.addWidget(button('btn_openq', '隔离目录', app.open_quarantine_dir, footer))
-    app.btn_openq.setFixedHeight(26)
+    app.btn_openq.setFixedHeight(24)
     ft.addWidget(button('btn_log', '操作日志', lambda: None, footer))
-    app.btn_log.setFixedHeight(26)
+    app.btn_log.setFixedHeight(24)
     app.btn_log.setCheckable(True)
     app.btn_log.toggled.connect(app.toggle_log)
     root.addWidget(footer)

@@ -13,7 +13,8 @@ from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QGuiApplication, QI
 from PySide6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView, QDialog, QFrame,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QPushButton,
                                QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
-from qfluentwidgets import PrimaryPushButton, PushButton, isDarkTheme, setCustomStyleSheet
+from qfluentwidgets import (ComboBox, PrimaryPushButton, PushButton, SearchLineEdit,
+                            TransparentPushButton, isDarkTheme, setCustomStyleSheet)
 import cds_tokens as T
 import glass_engine as GE
 GE.patch_qfluent_stylesheet_manager()
@@ -92,6 +93,7 @@ class WorkbenchDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)
         self.setModal(True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setObjectName('dialogWindow')
         self.widget = self
         self.vBoxLayout = QVBoxLayout(self)
@@ -113,8 +115,8 @@ class WorkbenchDialog(QDialog):
         self.yesButton = PrimaryPushButton('确定', self.footer)
         self._enter_confirms = False
         for button in (self.cancelButton, self.yesButton):
-            button.setMinimumWidth(96)
-            button.setFixedHeight(36)
+            button.setMinimumWidth(92)
+            button.setFixedHeight(34)
             button.setAutoDefault(False)
             button.setDefault(False)
         row.addWidget(self.cancelButton)
@@ -133,32 +135,21 @@ class WorkbenchDialog(QDialog):
         rf = QRectF(self.rect())
         if rf.width() <= 2 or rf.height() <= 2:
             return
-        # 绘制底层环境微光画布，让弹窗内的玻璃分区卡片呈现出真实景深与层次
+        # 透明圆角无边框弹窗：使用 12px 抗锯齿圆角裁剪绘制干净实底画布与 1px 外框，消除四角白灰锯齿
+        inner = rf.adjusted(0.5, 0.5, -0.5, -0.5)
         clip = QPainterPath()
-        clip.addRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), 14.0, 14.0)
+        clip.addRoundedRect(inner, 12.0, 12.0)
         p.save()
         p.setClipPath(clip)
         GE.paint_ambient_canvas(p, rf, dark)
-        tint = GE.parse_color(T.c(dark, T.T.glass_elevated))
-        tint.setAlphaF(0.62 if dark else 0.58)
-        p.fillRect(rf, tint)
-        # 顶部 1px 镜面高光细线
-        spec = GE.parse_color(T.c(dark, T.T.glass_specular))
-        spec_edge = QColor(spec)
-        spec_edge.setAlpha(0)
-        hg = QLinearGradient(rf.left() + 14, 0, rf.right() - 14, 0)
-        hg.setColorAt(0.0, spec_edge)
-        hg.setColorAt(0.22, spec)
-        hg.setColorAt(0.78, spec)
-        hg.setColorAt(1.0, spec_edge)
-        p.setPen(QPen(QBrush(hg), 1.0))
-        p.drawLine(int(rf.left() + 14), 1, int(rf.right() - 14), 1)
+        base_col = GE.parse_color(T.c(dark, T.T.surface0 if not dark else T.T.root_bg))
+        base_col.setAlpha(246 if not dark else 244)
+        p.fillRect(rf, base_col)
         p.restore()
-        # 折射外框
         rim = GE.parse_color(T.c(dark, T.T.border_strong if dark else T.T.border))
         p.setPen(QPen(rim, 1.0))
         p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), 14.0, 14.0)
+        p.drawRoundedRect(inner, 12.0, 12.0)
 
     def _on_escape(self):
         # 表格/列表单元格正在编辑时，按 Esc 仅取消当前编辑而不关闭整个弹窗
@@ -311,7 +302,7 @@ def _spin_arrow_urls(color_hex):
 
 
 def refresh_dialog_theme(dialog):
-    """刷新配套弹窗的液态玻璃表面、输入控件与主操作按钮样式（可安全重复调用）。"""
+    """刷新配套弹窗的表面、统一 8px 圆角按钮体系与输入控件样式（可安全重复调用）。"""
     dark = isDarkTheme()
     GE.apply_window_glass(dialog, dark)
     c = lambda token: T.c(dark, token)
@@ -319,16 +310,20 @@ def refresh_dialog_theme(dialog):
     accent = c(T.T.clay)
     accent_hover = c(T.CLAY_HOVER)
     on_accent = c(T.T.text_on_clay)
-    spec_soft = c(T.T.glass_specular_soft)
-    glass_bar = c(T.T.glass_bar)
+    glass_bar = c(T.T.surface0 if not dark else T.T.glass_bar)
     glass_card = c(T.T.glass_card)
-    glass_input = c(T.T.seg_track) if dark else 'rgba(255,255,255,0.72)'
+    glass_input = c(T.T.seg_track) if dark else 'rgba(255,255,255,0.92)'
+    sec_bg = 'rgba(255,255,255,0.06)' if dark else 'rgba(255,255,255,0.90)'
+    sec_hover = c(T.T.hover)
+    dis_bg = 'rgba(255,255,255,0.05)' if dark else 'rgba(28,24,20,0.05)'
+    dis_fg = 'rgba(255,255,255,0.32)' if dark else 'rgba(28,24,20,0.34)'
     border_clay = c(T.T.border_clay)
+    border_strong = c(T.T.border_strong)
     spin_btn_bg = 'rgba(255,255,255,0.03)' if dark else 'rgba(0,0,0,0.02)'
     up_url, dn_url = _spin_arrow_urls(muted)
     up_arrow_qss = f'QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ width:8px; height:8px; image:url("{up_url}"); }}' if up_url else ''
     dn_arrow_qss = f'QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ width:8px; height:8px; image:url("{dn_url}"); }}' if dn_url else ''
-    table_hdr_bg = 'rgba(255,255,255,0.06)' if dark else 'rgba(255,255,255,0.58)'
+    table_hdr_bg = 'rgba(255,255,255,0.05)' if dark else 'rgba(248,246,242,0.90)'
     table_sel_bg = c(T.T.clay_fill)
     menu_qss = GE.glass_menu_qss(dark)
     dialog.setStyleSheet(
@@ -339,15 +334,15 @@ def refresh_dialog_theme(dialog):
         f'QLabel#dialogTitle {{ font-size:19px; font-weight:600; }}'
         f'QFrame#settingsSection {{ background:transparent; border:none; }}'
         f'QFrame#dialogHeader {{ background:{glass_bar}; border-bottom:1px solid {border}; margin:1px 1px 0 1px;'
-        f' border-top-left-radius:13px; border-top-right-radius:13px; }}'
+        f' border-top-left-radius:11px; border-top-right-radius:11px; }}'
         f'QFrame#dialogFooter {{ background:{glass_bar}; border-top:1px solid {border}; margin:0 1px 1px 1px;'
-        f' border-bottom-left-radius:13px; border-bottom-right-radius:13px; }}'
+        f' border-bottom-left-radius:11px; border-bottom-right-radius:11px; }}'
         f'QListWidget#dialogNavigation {{ background:{glass_card}; border:1px solid {border}; border-radius:12px; padding:6px; color:{text}; outline:none; }}'
         f'QListWidget#dialogNavigation::item {{ padding:10px 10px; border-radius:8px; margin:2px 0; }}'
         f'QListWidget#dialogNavigation::item:hover {{ background:{c(T.T.hover)}; }}'
         f'QListWidget#dialogNavigation::item:selected {{ background:{c(T.T.clay_fill)}; color:{accent}; font-weight:600; border:1px solid {border_clay}; }}'
-        f'QPushButton#dialogClose {{ background:transparent; border:1px solid transparent; border-radius:9px; color:{muted}; font-size:20px; }}'
-        f'QPushButton#dialogClose:hover {{ background:{c(T.T.hover)}; border-color:{spec_soft}; color:{text}; }}'
+        f'QPushButton#dialogClose {{ background:transparent; border:1px solid transparent; border-radius:8px; color:{muted}; font-size:20px; outline:none; }}'
+        f'QPushButton#dialogClose:hover {{ background:{c(T.T.hover)}; border-color:{border}; color:{text}; }}'
         f'QTableWidget {{ background:{glass_card}; alternate-background-color:{c(T.T.seg_track)}; color:{text};'
         f' border:1px solid {border}; border-radius:10px; outline:none; gridline-color:transparent; }}'
         f'QTableWidget::item {{ padding:4px 8px; border:none; }}'
@@ -356,14 +351,12 @@ def refresh_dialog_theme(dialog):
         f'QHeaderView::section {{ background:{table_hdr_bg}; color:{muted}; font-size:12px; font-weight:600;'
         f' padding:7px 8px; border:none; border-bottom:1px solid {border}; }}'
         f'QLineEdit {{ background:{glass_input}; color:{text};'
-        f' border-top:1px solid {spec_soft}; border-left:1px solid {border};'
-        f' border-right:1px solid {border}; border-bottom:1px solid {border};'
-        f' border-radius:8px; padding:7px 10px; selection-background-color:{accent}; }}'
+        f' border:1px solid {border};'
+        f' border-radius:8px; padding:6px 10px; selection-background-color:{accent}; }}'
         f'QLineEdit:focus {{ border:1px solid {accent}; background:{c(T.T.surface2)}; }}'
         f'QSpinBox, QDoubleSpinBox {{ background:{glass_input}; color:{text};'
-        f' border-top:1px solid {spec_soft}; border-left:1px solid {border};'
-        f' border-right:1px solid {border}; border-bottom:1px solid {border};'
-        f' border-radius:8px; padding:5px 24px 5px 10px; }}'
+        f' border:1px solid {border};'
+        f' border-radius:8px; min-height:20px; padding:5px 24px 5px 10px; }}'
         f'QSpinBox:focus, QDoubleSpinBox:focus {{ border:1px solid {accent}; background:{c(T.T.surface2)}; }}'
         f'QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-origin:border; subcontrol-position:top right;'
         f' width:22px; border-left:1px solid {border}; border-bottom:1px solid {c(T.T.border_soft)}; border-top-right-radius:7px; background:{spin_btn_bg}; }}'
@@ -382,15 +375,57 @@ def refresh_dialog_theme(dialog):
         f'{menu_qss}'
     )
     primary_qss = (
-        f'PrimaryPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {accent_hover},stop:1 {accent});'
-        f' color:{on_accent}; border:none; border-top:1px solid rgba(255,255,255,0.36);'
-        f' border-radius:9px; padding:6px 16px; font-weight:600; }}'
-        f'PrimaryPushButton:hover {{ background:{accent_hover}; }}'
-        f'PrimaryPushButton:pressed {{ background:{accent}; }}'
-        f'PrimaryPushButton:disabled {{ background:{c(T.T.muted)}; color:{c(T.T.text_3)}; border-top:none; }}'
+        f'PrimaryPushButton {{ background:{accent};'
+        f' color:{on_accent}; border:1px solid {accent};'
+        f' border-radius:8px; padding:5px 16px; font-weight:600; outline:none; }}'
+        f'PrimaryPushButton:hover {{ background:{accent_hover}; border-color:{accent_hover}; }}'
+        f'PrimaryPushButton:pressed {{ background:{accent}; border-color:{accent}; }}'
+        f'PrimaryPushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{border}; }}'
+    )
+    secondary_push_qss = (
+        f'PushButton {{ background:{sec_bg}; color:{text}; border:1px solid {border};'
+        f' border-radius:8px; padding:5px 14px; font-weight:500; outline:none; }}'
+        f'PushButton:hover {{ background:{sec_hover}; border-color:{border_strong}; }}'
+        f'PushButton:pressed {{ background:{sec_hover}; }}'
+        f'PushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{border}; }}'
+    )
+    secondary_trans_qss = (
+        f'TransparentPushButton {{ background:{sec_bg}; color:{text}; border:1px solid {border};'
+        f' border-radius:8px; padding:5px 14px; font-weight:500; outline:none; }}'
+        f'TransparentPushButton:hover {{ background:{sec_hover}; border-color:{border_strong}; }}'
+        f'TransparentPushButton:pressed {{ background:{sec_hover}; }}'
+        f'TransparentPushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{border}; }}'
+    )
+    inp_qss = (
+        f'ComboBox, SearchLineEdit {{ background:{glass_input}; color:{text};'
+        f' border:1px solid {border}; border-radius:8px; padding:4px 10px; outline:none; }}'
+        f'ComboBox {{ padding:4px 30px 4px 12px; }}'
+        f'ComboBox:hover, SearchLineEdit:hover {{ border-color:{border_strong}; }}'
+        f'ComboBox:focus, SearchLineEdit:focus {{ border-color:{accent}; background:{c(T.T.surface2)}; }}'
+        f'ComboBox::drop-down {{ border:none; width:24px; }}'
     )
     if not getattr(dialog, '_custom_yes_style', False):
         setCustomStyleSheet(dialog.yesButton, primary_qss, primary_qss)
+        GE.set_primary_button_icon_colors(dialog.yesButton, on_accent, dis_fg)
+    # 统一弹窗内全部次要按钮（PushButton / TransparentPushButton）与下拉/搜索框为 8px 圆角风格
+    for btn in dialog.findChildren(PushButton):
+        if isinstance(btn, PrimaryPushButton) or btn.objectName() == 'dialogClose':
+            continue
+        compact = btn.height() <= 28
+        if compact:
+            c_push = (
+                f'PushButton {{ background:{sec_bg}; color:{text}; border:1px solid {border};'
+                f' border-radius:6px; padding:0 10px; font-size:12px; font-weight:500; outline:none; }}'
+                f'PushButton:hover {{ background:{sec_hover}; border-color:{border_strong}; }}'
+                f'PushButton:pressed {{ background:{sec_hover}; }}'
+                f'PushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{border}; }}'
+            )
+            setCustomStyleSheet(btn, c_push, c_push)
+            continue
+        qss = secondary_trans_qss if isinstance(btn, TransparentPushButton) else secondary_push_qss
+        setCustomStyleSheet(btn, qss, qss)
+    for w in dialog.findChildren(ComboBox) + dialog.findChildren(SearchLineEdit):
+        setCustomStyleSheet(w, inp_qss, inp_qss)
     if hasattr(dialog, 'refresh_custom_theme'):
         dialog.refresh_custom_theme()
     dialog.update()
@@ -458,7 +493,6 @@ def style_dialog(dialog):
     if getattr(dialog, 'resizable', False):
         dialog.setMaximumWidth(max(width, available.width() - 24))
         dialog.setMaximumHeight(max(height, available.height() - 32))
-        dialog.setSizeGripEnabled(True)
     else:
         dialog.setMaximumWidth(width)
         dialog.setMaximumHeight(height)
@@ -676,15 +710,18 @@ class AboutDialog(WorkbenchDialog):
             self._theme_val_lbl.setText(f"{T.palette_label(T.get_palette())} · {'深色' if dark else '浅色'}")
         self._upd_head_lbl.setStyleSheet(f'font-size:13px; font-weight:600; color:{txt}; background:transparent;')
         self._upd_sub_lbl.setStyleSheet(f'font-size:11px; color:{txt3}; background:transparent;')
+        dis_bg = 'rgba(255,255,255,0.05)' if dark else 'rgba(28,24,20,0.05)'
+        dis_fg = 'rgba(255,255,255,0.32)' if dark else 'rgba(28,24,20,0.34)'
         chk_qss = (
-            f'PrimaryPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {accent_hover},stop:1 {accent});'
-            f' color:{on_accent}; border:none; border-top:1px solid rgba(255,255,255,0.36);'
-            f' border-radius:9px; padding:4px 14px; font-size:12px; font-weight:600; }}'
-            f'PrimaryPushButton:hover {{ background:{accent_hover}; }}'
-            f'PrimaryPushButton:pressed {{ background:{accent}; }}'
-            f'PrimaryPushButton:disabled {{ background:{c(T.T.muted)}; color:{txt3}; border-top:none; }}'
+            f'PrimaryPushButton {{ background:{accent};'
+            f' color:{on_accent}; border:1px solid {accent};'
+            f' border-radius:8px; padding:4px 14px; font-size:12px; font-weight:600; outline:none; }}'
+            f'PrimaryPushButton:hover {{ background:{accent_hover}; border-color:{accent_hover}; }}'
+            f'PrimaryPushButton:pressed {{ background:{accent}; border-color:{accent}; }}'
+            f'PrimaryPushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{c(T.T.border)}; }}'
         )
         setCustomStyleSheet(self.check_button, chk_qss, chk_qss)
+        GE.set_primary_button_icon_colors(self.check_button, on_accent, dis_fg)
         self._style_status_box(self._last_status_role)
         if self._last_link_info is not None and not self.update_link.isHidden():
             url, label = self._last_link_info
@@ -697,12 +734,9 @@ class AboutDialog(WorkbenchDialog):
         self._last_status_role = role
         dark = isDarkTheme()
         fg, fill, edge = T.sem(dark, role)
-        spec_soft = T.c(dark, T.T.glass_specular_soft)
         text_color = T.c(dark, T.T.text_2) if role == 'gray' else fg
         self.status_box.setStyleSheet(
-            f'QFrame#aboutStatusBox {{ background:{fill};'
-            f' border-top:1px solid {spec_soft}; border-left:1px solid {edge};'
-            f' border-right:1px solid {edge}; border-bottom:1px solid {edge}; border-radius:9px; }}'
+            f'QFrame#aboutStatusBox {{ background:{fill}; border:1px solid {edge}; border-radius:8px; }}'
         )
         self.update_status.setStyleSheet(f'font-size:12px; color:{text_color}; background:transparent;')
 
@@ -808,16 +842,17 @@ class NoticeDialog(WorkbenchDialog):
             dark = isDarkTheme()
             danger = T.c(dark, T.T.danger)
             d_col = GE.parse_color(danger)
-            danger_top = d_col.lighter(118).name()
-            dis_bg = T.c(dark, T.T.muted)
-            dis_fg = T.c(dark, T.T.text_3)
+            danger_top = d_col.lighter(114).name()
+            dis_bg = 'rgba(255,255,255,0.05)' if dark else 'rgba(28,24,20,0.05)'
+            dis_fg = 'rgba(255,255,255,0.32)' if dark else 'rgba(28,24,20,0.34)'
             danger_qss = (
-                f'PrimaryPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {danger_top},stop:1 {danger});'
-                f' color:#ffffff; border:none; border-top:1px solid rgba(255,255,255,0.34);'
-                f' border-radius:9px; padding:6px 16px; font-weight:600; }}'
-                f'PrimaryPushButton:hover {{ background:{danger_top}; }}'
-                f'PrimaryPushButton:pressed {{ background:{danger}; }}'
-                f'PrimaryPushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; border-top:none; }}'
+                f'PrimaryPushButton {{ background:{danger};'
+                f' color:#ffffff; border:1px solid {danger};'
+                f' border-radius:8px; padding:5px 16px; font-weight:600; outline:none; }}'
+                f'PrimaryPushButton:hover {{ background:{danger_top}; border-color:{danger_top}; }}'
+                f'PrimaryPushButton:pressed {{ background:{danger}; border-color:{danger}; }}'
+                f'PrimaryPushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{T.c(dark, T.T.border)}; }}'
             )
             setCustomStyleSheet(self.yesButton, danger_qss, danger_qss)
+            GE.set_primary_button_icon_colors(self.yesButton, '#ffffff', dis_fg)
         style_dialog(self)

@@ -370,18 +370,16 @@ def paint_ambient_canvas(
         g.setColorAt(1.0, end)
         p.fillRect(QRectF(0, 0, w, h), QBrush(g))
 
-    # 轻度顶部天光衰减与底部景深沉稳渐变
+    # 轻度顶部天光过渡，浅色模式不叠脏暗底角，保持通透清爽画布
     depth = QLinearGradient(0, 0, 0, h)
     if dark:
-        depth.setColorAt(0.0, QColor(255, 255, 255, 13))
-        depth.setColorAt(0.28, QColor(255, 255, 255, 3))
-        depth.setColorAt(0.65, QColor(0, 0, 0, 0))
-        depth.setColorAt(1.0, QColor(0, 0, 0, 30))
+        depth.setColorAt(0.0, QColor(255, 255, 255, 8))
+        depth.setColorAt(0.32, QColor(255, 255, 255, 2))
+        depth.setColorAt(1.0, QColor(0, 0, 0, 14))
     else:
-        depth.setColorAt(0.0, QColor(255, 255, 255, 62))
-        depth.setColorAt(0.32, QColor(255, 255, 255, 12))
-        depth.setColorAt(0.68, QColor(255, 255, 255, 0))
-        depth.setColorAt(1.0, QColor(20, 22, 28, 12))
+        depth.setColorAt(0.0, QColor(255, 255, 255, 48))
+        depth.setColorAt(0.42, QColor(255, 255, 255, 10))
+        depth.setColorAt(1.0, QColor(255, 255, 255, 0))
     p.fillRect(QRectF(0, 0, w, h), QBrush(depth))
     p.end()
 
@@ -423,13 +421,18 @@ def paint_glass_surface(
     rad = max(0.0, min(float(radius), rf.width() * 0.5, rf.height() * 0.5))
     g_alpha = max(0.0, min(1.0, float(glow_alpha)))
 
-    # 悬浮层微弥散投影
+    # 悬浮层四层柔和极轻扩散微影（避免两层生硬脏灰投影）
     if elevated and rad >= 0:
-        for dy, spread, alpha in ((5.0, 4.0, 34 if dark else 18), (2.0, 2.0, 40 if dark else 22)):
+        shadow_steps = (
+            ((6.0, 6.0, 10), (4.0, 4.0, 8), (2.5, 2.5, 6), (1.0, 1.0, 4))
+            if dark
+            else ((5.5, 6.0, 8), (3.5, 4.0, 6), (2.0, 2.5, 4), (1.0, 1.0, 2))
+        )
+        painter.setPen(Qt.NoPen)
+        for dy, spread, alpha in shadow_steps:
             sr = rf.adjusted(-spread, -spread + dy, spread, spread + dy)
-            painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(0, 0, 0, alpha))
-            painter.drawRoundedRect(sr, rad + spread * 0.6, rad + spread * 0.6)
+            painter.drawRoundedRect(sr, rad + spread * 0.55, rad + spread * 0.55)
 
     clip = QPainterPath()
     if rad > 0:
@@ -451,26 +454,26 @@ def paint_glass_surface(
         )
         painter.fillRect(rf, base_fill)
 
-    # 3. 光学垂直厚度微渐变（上沿透亮、下沿微沉）
+    # 3. 光学垂直厚度微渐变（上沿微亮、浅色底部不发脏）
     sheen = QLinearGradient(rf.left(), rf.top(), rf.left(), rf.bottom())
     if has_backdrop:
         if dark:
-            sheen.setColorAt(0.0, QColor(255, 255, 255, 20))
-            sheen.setColorAt(0.30, QColor(255, 255, 255, 6))
-            sheen.setColorAt(1.0, QColor(0, 0, 0, 18))
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 14))
+            sheen.setColorAt(0.32, QColor(255, 255, 255, 4))
+            sheen.setColorAt(1.0, QColor(0, 0, 0, 8))
         else:
-            sheen.setColorAt(0.0, QColor(255, 255, 255, 72))
-            sheen.setColorAt(0.32, QColor(255, 255, 255, 20))
-            sheen.setColorAt(1.0, QColor(20, 22, 28, 10))
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 52))
+            sheen.setColorAt(0.38, QColor(255, 255, 255, 16))
+            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
     else:
         if dark:
-            sheen.setColorAt(0.0, QColor(255, 255, 255, 24))
-            sheen.setColorAt(0.28, QColor(255, 255, 255, 8))
-            sheen.setColorAt(1.0, QColor(0, 0, 0, 22))
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 16))
+            sheen.setColorAt(0.30, QColor(255, 255, 255, 5))
+            sheen.setColorAt(1.0, QColor(0, 0, 0, 10))
         else:
-            sheen.setColorAt(0.0, QColor(255, 255, 255, 118))
-            sheen.setColorAt(0.32, QColor(255, 255, 255, 38))
-            sheen.setColorAt(1.0, QColor(20, 22, 28, 12))
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 68))
+            sheen.setColorAt(0.38, QColor(255, 255, 255, 20))
+            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
     painter.fillRect(rf, QBrush(sheen))
 
     # 4. 鼠标跟随动态镜面高光（Pointer-Tracking Radial Glow）
@@ -491,48 +494,41 @@ def paint_glass_surface(
             rg.setColorAt(1.0, QColor(255, 255, 255, 0))
             painter.fillRect(rf, QBrush(rg))
 
-    # 5. 顶部 1px 镜面高光线（Top Specular Hairline）
-    if top_specular and rf.width() >= 12:
-        inset_sp = max(4.0, rad * 0.72)
-        if rf.width() - inset_sp * 2 > 4:
+    # 5. 顶部 1px 细腻镜面高光线（克制柔和，不与边框接缝打架）
+    if top_specular and rf.width() >= 20:
+        inset_sp = max(8.0, rad + 4.0)
+        if rf.width() - inset_sp * 2 > 8:
             spec_col = parse_color(
-                _token_or(dark, "glass_specular", "rgba(255,255,255,0.88)", "rgba(255,255,255,0.28)")
+                _token_or(dark, "glass_specular", "rgba(255,255,255,0.68)", "rgba(255,255,255,0.18)")
             )
+            spec_col.setAlpha(min(spec_col.alpha(), 145 if not dark else 46))
             spec_edge = QColor(spec_col)
             spec_edge.setAlpha(0)
             hg = QLinearGradient(rf.left() + inset_sp, rf.top(), rf.right() - inset_sp, rf.top())
             hg.setColorAt(0.0, spec_edge)
-            hg.setColorAt(0.22, spec_col)
-            hg.setColorAt(0.78, spec_col)
+            hg.setColorAt(0.26, spec_col)
+            hg.setColorAt(0.74, spec_col)
             hg.setColorAt(1.0, spec_edge)
             painter.setPen(QPen(QBrush(hg), 1.0))
-            y_line = rf.top() + 0.75
+            y_line = rf.top() + 1.0
             painter.drawLine(QPointF(rf.left() + inset_sp, y_line), QPointF(rf.right() - inset_sp, y_line))
 
     painter.restore()
 
-    # 6. 内切折射描边（上亮下柔，指针靠近时局部提亮）
+    # 6. 单层抗锯齿平滑描边（统一色泽避免圆角接缝裂口与毛边）
     if draw_border and rim_width > 0:
-        br = rf.adjusted(rim_width * 0.5, rim_width * 0.5, -rim_width * 0.5, -rim_width * 0.5)
+        br = rf.adjusted(0.5, 0.5, -0.5, -0.5)
         if border_color is not None:
             bc = parse_color(border_color)
-            painter.setPen(QPen(bc, rim_width))
         else:
-            top_rim = parse_color(
-                _token_or(dark, "glass_specular_soft", "rgba(255,255,255,0.62)", "rgba(255,255,255,0.18)")
+            bc = parse_color(
+                _token_or(dark, "glass_rim", "rgba(28,24,20,0.10)", "rgba(255,250,245,0.10)")
             )
-            bot_rim = parse_color(
-                _token_or(dark, "glass_rim", "rgba(20,22,28,0.12)", "rgba(255,255,255,0.08)")
-            )
-            bg = QLinearGradient(br.left(), br.top(), br.right(), br.bottom())
-            bg.setColorAt(0.0, top_rim)
-            bg.setColorAt(0.5, bot_rim)
-            bg.setColorAt(1.0, top_rim if dark else bot_rim)
-            painter.setPen(QPen(QBrush(bg), rim_width))
+        painter.setPen(QPen(bc, rim_width))
         painter.setBrush(Qt.NoBrush)
         painter.drawRoundedRect(br, max(0.0, rad - 0.5), max(0.0, rad - 0.5))
 
-        # 动态高光边缘（跟随光标的局部折射亮弧）
+        # 动态高光边缘（跟随光标的局部柔和亮弧）
         if cursor_pos is not None and g_alpha > 0.01:
             cp = QPointF(cursor_pos)
             if br.adjusted(-42, -42, 42, 42).contains(cp):
@@ -540,13 +536,13 @@ def paint_glass_surface(
                 eg = QRadialGradient(cp, rim_r)
                 if accent_rgb is not None:
                     ar, ag, ab = accent_rgb
-                    eg.setColorAt(0.0, QColor(255, 255, 255, int(round((215 if dark else 245) * g_alpha))))
-                    eg.setColorAt(0.35, QColor(ar, ag, ab, int(round((145 if dark else 125) * g_alpha))))
+                    eg.setColorAt(0.0, QColor(255, 255, 255, int(round((140 if dark else 170) * g_alpha))))
+                    eg.setColorAt(0.38, QColor(ar, ag, ab, int(round((105 if dark else 88) * g_alpha))))
                 else:
-                    eg.setColorAt(0.0, QColor(255, 255, 255, int(round((180 if dark else 225) * g_alpha))))
-                    eg.setColorAt(0.45, QColor(255, 255, 255, int(round((58 if dark else 92) * g_alpha))))
+                    eg.setColorAt(0.0, QColor(255, 255, 255, int(round((110 if dark else 145) * g_alpha))))
+                    eg.setColorAt(0.45, QColor(255, 255, 255, int(round((40 if dark else 64) * g_alpha))))
                 eg.setColorAt(1.0, QColor(255, 255, 255, 0))
-                painter.setPen(QPen(QBrush(eg), max(1.0, rim_width + 0.3)))
+                painter.setPen(QPen(QBrush(eg), max(1.0, rim_width)))
                 painter.drawRoundedRect(br, max(0.0, rad - 0.5), max(0.0, rad - 0.5))
 
     painter.restore()
@@ -558,6 +554,12 @@ def apply_window_glass(widget: QWidget | None, dark: bool, *, backdrop: bool = F
         return False
     qapp = QApplication.instance()
     if qapp is None or qapp.platformName().lower() != "windows":
+        return False
+    # 透明圆角无边框窗口跳过 DWM 圆角与 Mica 设置，避免系统外框与 Qt 透明圆角裁剪冲突产生白边
+    try:
+        if widget.testAttribute(Qt.WA_TranslucentBackground):
+            return False
+    except RuntimeError:
         return False
     try:
         hwnd = int(widget.winId())
@@ -578,11 +580,53 @@ def apply_window_glass(widget: QWidget | None, dark: bool, *, backdrop: bool = F
         return False
 
 
+def set_primary_button_icon_colors(btn: QWidget | None, fg_hex: str, disabled_hex: str) -> None:
+    """设置主按钮启用/禁用态图标色动态属性，确保深浅主题与色盘下图标与文字色完全一致。"""
+    if btn is None:
+        return
+    try:
+        btn.setProperty("adIconColor", str(fg_hex or ""))
+        btn.setProperty("adDisabledIconColor", str(disabled_hex or ""))
+        btn.update()
+    except RuntimeError:
+        pass
+
+
+def patch_qfluent_primary_button_icon() -> None:
+    """幂等修补 PrimaryPushButton._drawIcon，避免深色主题画纯黑图标、浅色禁用态画纯白隐形图标。"""
+    try:
+        from PySide6.QtGui import QIcon
+        from qfluentwidgets import PrimaryPushButton, PushButton
+        from qfluentwidgets.common.icon import FluentIconBase
+    except Exception:
+        return
+    if getattr(PrimaryPushButton, "_adfilter_icon_patched", False):
+        return
+    orig_draw = PrimaryPushButton._drawIcon
+
+    def _safe_draw_icon(self, icon, painter, rect, state=QIcon.Off):
+        if isinstance(icon, FluentIconBase):
+            prop_name = "adIconColor" if self.isEnabled() else "adDisabledIconColor"
+            raw_col = self.property(prop_name)
+            if raw_col:
+                col = parse_color(raw_col)
+                if col.isValid():
+                    tinted = icon.icon(color=col)
+                    PushButton._drawIcon(self, tinted, painter, rect, state)
+                    return
+        orig_draw(self, icon, painter, rect, state)
+
+    PrimaryPushButton._drawIcon = _safe_draw_icon
+    PrimaryPushButton._adfilter_icon_patched = True
+
+
 def patch_qfluent_stylesheet_manager() -> None:
-    """幂等修补 qfluentwidgets 的 StyleSheetManager：
+    """幂等修补 qfluentwidgets 的 StyleSheetManager 与 PrimaryPushButton 图标着色：
     1) 展平 StyleSheetCompose，根治反复 setThemeColor/setTheme 时的无限嵌套与栈溢出崩溃；
-    2) destroyed 回调改用 weakref，根治已关闭弹窗/窗口控件无法释放的强引用泄漏。
+    2) destroyed 回调改用 weakref，根治已关闭弹窗/窗口控件无法释放的强引用泄漏；
+    3) 支持主按钮按文字色渲染图标，根治深色黑图标配白字与浅色禁用态图标隐形。
     """
+    patch_qfluent_primary_button_icon()
     try:
         from qfluentwidgets.common import style_sheet as _ss
     except Exception:
@@ -674,22 +718,20 @@ def deregister_qfluent_tree(root: QWidget | None) -> None:
 
 
 def glass_menu_qss(dark: bool) -> str:
-    """生成统一 Apple 液态玻璃风格 QMenu QSS，适配全部右键与下拉菜单。"""
-    bg = _token_or(dark, "glass_elevated", "rgba(255,254,252,0.92)", "rgba(36,33,38,0.92)")
-    spec = _token_or(dark, "glass_specular_soft", "rgba(255,255,255,0.72)", "rgba(255,255,255,0.20)")
-    bdr = _token_or(dark, "border", "rgba(34,28,22,0.14)", "rgba(255,255,255,0.14)")
-    bdr_soft = _token_or(dark, "border_soft", "rgba(34,28,22,0.08)", "rgba(255,255,255,0.09)")
-    txt = _token_or(dark, "text", "#1D1B18", "#F5F2EE")
-    txt_dis = _token_or(dark, "text_3", "#827B72", "#7C7E8A")
-    sel_bg = _token_or(dark, "clay_fill", "rgba(200,90,52,0.12)", "rgba(232,128,88,0.20)")
-    accent = _token_or(dark, "clay", "#C85A34", "#E88058")
+    """生成统一风格 QMenu QSS（四边单色描边避免圆角接缝毛边），适配全部右键与下拉菜单。"""
+    bg = _token_or(dark, "glass_elevated", "rgba(255,255,255,0.96)", "rgba(36,35,41,0.94)")
+    bdr = _token_or(dark, "border", "rgba(28,24,20,0.12)", "rgba(255,255,255,0.12)")
+    bdr_soft = _token_or(dark, "border_soft", "rgba(28,24,20,0.07)", "rgba(255,255,255,0.08)")
+    txt = _token_or(dark, "text", "#1D1B18", "#F4F2EE")
+    txt_dis = _token_or(dark, "text_3", "#837C73", "#8D867E")
+    sel_bg = _token_or(dark, "clay_fill", "rgba(200,90,52,0.10)", "rgba(224,116,76,0.18)")
+    accent = _token_or(dark, "clay", "#C85A34", "#E0744C")
     return (
         f"QMenu {{ background: {bg};"
-        f" border-top: 1px solid {spec}; border-left: 1px solid {bdr};"
-        f" border-right: 1px solid {bdr}; border-bottom: 1px solid {bdr};"
+        f" border: 1px solid {bdr};"
         f" border-radius: 10px; padding: 5px; color: {txt};"
         f" font-family: 'Microsoft YaHei UI'; font-size: 12px; }}"
-        f"QMenu::item {{ padding: 6px 20px 6px 12px; border-radius: 7px; margin: 1px 0; background: transparent; }}"
+        f"QMenu::item {{ padding: 6px 20px 6px 12px; border-radius: 6px; margin: 1px 0; background: transparent; }}"
         f"QMenu::item:selected {{ background: {sel_bg}; color: {accent}; }}"
         f"QMenu::item:disabled {{ color: {txt_dis}; background: transparent; }}"
         f"QMenu::separator {{ height: 1px; background: {bdr_soft}; margin: 4px 8px; }}"
@@ -906,18 +948,18 @@ class GlassPanel(QWidget):
             )
             return
 
-        # 平面停靠条/栏：铺设半透明玻璃色 + 竖向光泽 + 顶部 1px 镜面高光 + 指针微光 + 双层折射边
+        # 平面停靠条/栏：铺设通透底色 + 轻柔竖向光泽 + 指针微光 + 单层 1px 利落发丝边
         p.fillRect(rf, self._role_fill(dark))
 
         sheen = QLinearGradient(rf.left(), rf.top(), rf.left(), rf.bottom())
         if dark:
-            sheen.setColorAt(0.0, QColor(255, 255, 255, 18))
-            sheen.setColorAt(0.35, QColor(255, 255, 255, 5))
-            sheen.setColorAt(1.0, QColor(0, 0, 0, 18))
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 10))
+            sheen.setColorAt(0.45, QColor(255, 255, 255, 2))
+            sheen.setColorAt(1.0, QColor(0, 0, 0, 8))
         else:
-            sheen.setColorAt(0.0, QColor(255, 255, 255, 92))
-            sheen.setColorAt(0.4, QColor(255, 255, 255, 24))
-            sheen.setColorAt(1.0, QColor(18, 22, 30, 8))
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 42))
+            sheen.setColorAt(0.55, QColor(255, 255, 255, 10))
+            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
         p.fillRect(rf, QBrush(sheen))
 
         if self._pointer_glow and self._cursor_pos is not None and self._glow_alpha > 0.01:
@@ -925,38 +967,18 @@ class GlassPanel(QWidget):
             glow_r = max(110.0, min(220.0, max(rf.width(), rf.height()) * 0.45))
             rg = QRadialGradient(self._cursor_pos, glow_r)
             ar, ag, ab = CDST.accent_rgb(dark)
-            rg.setColorAt(0.0, QColor(255, 255, 255, int(round((28 if dark else 66) * ga))))
-            rg.setColorAt(0.48, QColor(ar, ag, ab, int(round((18 if dark else 15) * ga))))
+            rg.setColorAt(0.0, QColor(255, 255, 255, int(round((22 if dark else 46) * ga))))
+            rg.setColorAt(0.48, QColor(ar, ag, ab, int(round((14 if dark else 11) * ga))))
             rg.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.fillRect(rf, QBrush(rg))
 
-        spec = parse_color(
-            _token_or(dark, "glass_specular_soft", "rgba(255,255,255,0.68)", "rgba(255,255,255,0.14)")
-        )
-        inner_spec = QColor(spec)
-        inner_spec.setAlpha(int(round(spec.alpha() * (0.75 if not dark else 0.65))))
-        if self._top_specular:
-            p.setPen(QPen(spec, 1.0))
-            p.drawLine(QPointF(rf.left(), rf.top() + 0.5), QPointF(rf.right(), rf.top() + 0.5))
-
-        rim = parse_color(_token_or(dark, "border", "rgba(20,24,32,0.14)", "rgba(255,255,255,0.13)"))
+        rim = parse_color(_token_or(dark, "border", "rgba(28,24,20,0.11)", "rgba(255,250,245,0.11)"))
+        p.setPen(QPen(rim, 1.0))
         if "top" in self._borders:
-            p.setPen(QPen(inner_spec, 1.0))
-            p.drawLine(QPointF(rf.left(), rf.top() + 1.5), QPointF(rf.right(), rf.top() + 1.5))
-            p.setPen(QPen(rim, 1.0))
             p.drawLine(QPointF(rf.left(), rf.top() + 0.5), QPointF(rf.right(), rf.top() + 0.5))
         if "bottom" in self._borders:
-            p.setPen(QPen(inner_spec, 1.0))
-            p.drawLine(QPointF(rf.left(), rf.bottom() - 1.5), QPointF(rf.right(), rf.bottom() - 1.5))
-            p.setPen(QPen(rim, 1.0))
             p.drawLine(QPointF(rf.left(), rf.bottom() - 0.5), QPointF(rf.right(), rf.bottom() - 0.5))
         if "left" in self._borders:
-            p.setPen(QPen(inner_spec, 1.0))
-            p.drawLine(QPointF(rf.left() + 1.5, rf.top()), QPointF(rf.left() + 1.5, rf.bottom()))
-            p.setPen(QPen(rim, 1.0))
             p.drawLine(QPointF(rf.left() + 0.5, rf.top()), QPointF(rf.left() + 0.5, rf.bottom()))
         if "right" in self._borders:
-            p.setPen(QPen(inner_spec, 1.0))
-            p.drawLine(QPointF(rf.right() - 1.5, rf.top()), QPointF(rf.right() - 1.5, rf.bottom()))
-            p.setPen(QPen(rim, 1.0))
             p.drawLine(QPointF(rf.right() - 0.5, rf.top()), QPointF(rf.right() - 0.5, rf.bottom()))
