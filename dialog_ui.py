@@ -11,11 +11,12 @@ from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QGuiApplication, QI
                            QKeySequence, QLinearGradient, QPainter, QPainterPath,
                            QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView, QDialog, QFrame,
-                               QHBoxLayout, QLabel, QListWidget, QPushButton, QScrollArea,
-                               QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QPushButton,
+                               QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 from qfluentwidgets import PrimaryPushButton, PushButton, isDarkTheme, setCustomStyleSheet
 import cds_tokens as T
 import glass_engine as GE
+GE.patch_qfluent_stylesheet_manager()
 import update_check
 
 
@@ -179,7 +180,20 @@ class WorkbenchDialog(QDialog):
                 except Exception:
                     pass
                 return
+        # 搜索框等可编辑单行输入非空时，按 Esc 优先清空内容而非误关弹窗
+        fw = self.focusWidget()
+        if isinstance(fw, QLineEdit) and fw.isVisible() and not fw.isReadOnly() and fw.text():
+            fw.clear()
+            return
         self.reject()
+
+    def show_toast(self, text: str, kind: str = 'ok'):
+        """在弹窗内部显示右下角液态玻璃轻提示，不遮挡标题栏与关闭按钮。"""
+        try:
+            from cds_widgets import CDSToast
+            return CDSToast.show(self, text, kind)
+        except Exception:
+            return None
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and event.modifiers() in (Qt.NoModifier, Qt.KeypadModifier):
@@ -269,24 +283,28 @@ def _spin_arrow_urls(color_hex):
     if color_hex in cache and all(Path(p).exists() for p in cache[color_hex]):
         return cache[color_hex]
     base = Path(tempfile.gettempdir()) / 'ad_filter_spin_icons'
-    base.mkdir(parents=True, exist_ok=True)
-    safe = ''.join(ch for ch in color_hex if ch.isalnum()) or 'default'
-    paths = []
-    for direction in ('up', 'down'):
-        out = base / f'arrow_{direction}_{safe}.png'
-        img = QImage(16, 16, QImage.Format_ARGB32_Premultiplied)
-        img.fill(Qt.transparent)
-        p = QPainter(img)
-        p.setRenderHint(QPainter.Antialiasing)
-        pen = QPen(QColor(color_hex), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        p.setPen(pen)
-        if direction == 'up':
-            p.drawPolyline([QPointF(3.5, 10.2), QPointF(8.0, 5.6), QPointF(12.5, 10.2)])
-        else:
-            p.drawPolyline([QPointF(3.5, 5.8), QPointF(8.0, 10.4), QPointF(12.5, 5.8)])
-        p.end()
-        img.save(str(out), 'PNG')
-        paths.append(out.as_posix())
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        safe = ''.join(ch for ch in color_hex if ch.isalnum()) or 'default'
+        paths = []
+        for direction in ('up', 'down'):
+            out = base / f'arrow_{direction}_{safe}.png'
+            img = QImage(16, 16, QImage.Format_ARGB32_Premultiplied)
+            img.fill(Qt.transparent)
+            p = QPainter(img)
+            p.setRenderHint(QPainter.Antialiasing)
+            pen = QPen(QColor(color_hex), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            p.setPen(pen)
+            if direction == 'up':
+                p.drawPolyline([QPointF(3.5, 10.2), QPointF(8.0, 5.6), QPointF(12.5, 10.2)])
+            else:
+                p.drawPolyline([QPointF(3.5, 5.8), QPointF(8.0, 10.4), QPointF(12.5, 5.8)])
+            p.end()
+            if not img.save(str(out), 'PNG'):
+                return ('', '')
+            paths.append(out.as_posix())
+    except OSError:
+        return ('', '')
     cache[color_hex] = (paths[0], paths[1])
     _spin_arrow_urls._cache = cache
     return cache[color_hex]
@@ -308,8 +326,13 @@ def refresh_dialog_theme(dialog):
     border_clay = c(T.T.border_clay)
     spin_btn_bg = 'rgba(255,255,255,0.03)' if dark else 'rgba(0,0,0,0.02)'
     up_url, dn_url = _spin_arrow_urls(muted)
+    up_arrow_qss = f'QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ width:8px; height:8px; image:url("{up_url}"); }}' if up_url else ''
+    dn_arrow_qss = f'QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ width:8px; height:8px; image:url("{dn_url}"); }}' if dn_url else ''
+    table_hdr_bg = 'rgba(255,255,255,0.06)' if dark else 'rgba(255,255,255,0.58)'
+    table_sel_bg = c(T.T.clay_fill)
+    menu_qss = GE.glass_menu_qss(dark)
     dialog.setStyleSheet(
-        f'QDialog#dialogWindow {{ background:{c(T.T.surface0)}; border:1px solid {border}; border-radius:14px; }}'
+        f'QDialog#dialogWindow {{ background:transparent; border:none; }}'
         f'QLabel {{ color:{text}; font-family:"Microsoft YaHei UI"; background:transparent; }}'
         f'QLabel#mutedText {{ color:{muted}; font-size:12px; }}'
         f'QLabel#sectionTitle {{ font-size:14px; font-weight:600; }}'
@@ -325,6 +348,13 @@ def refresh_dialog_theme(dialog):
         f'QListWidget#dialogNavigation::item:selected {{ background:{c(T.T.clay_fill)}; color:{accent}; font-weight:600; border:1px solid {border_clay}; }}'
         f'QPushButton#dialogClose {{ background:transparent; border:1px solid transparent; border-radius:9px; color:{muted}; font-size:20px; }}'
         f'QPushButton#dialogClose:hover {{ background:{c(T.T.hover)}; border-color:{spec_soft}; color:{text}; }}'
+        f'QTableWidget {{ background:{glass_card}; alternate-background-color:{c(T.T.seg_track)}; color:{text};'
+        f' border:1px solid {border}; border-radius:10px; outline:none; gridline-color:transparent; }}'
+        f'QTableWidget::item {{ padding:4px 8px; border:none; }}'
+        f'QTableWidget::item:hover {{ background:{c(T.T.hover)}; }}'
+        f'QTableWidget::item:selected {{ background:{table_sel_bg}; color:{text}; }}'
+        f'QHeaderView::section {{ background:{table_hdr_bg}; color:{muted}; font-size:12px; font-weight:600;'
+        f' padding:7px 8px; border:none; border-bottom:1px solid {border}; }}'
         f'QLineEdit {{ background:{glass_input}; color:{text};'
         f' border-top:1px solid {spec_soft}; border-left:1px solid {border};'
         f' border-right:1px solid {border}; border-bottom:1px solid {border};'
@@ -341,8 +371,7 @@ def refresh_dialog_theme(dialog):
         f' width:22px; border-left:1px solid {border}; border-bottom-right-radius:7px; background:{spin_btn_bg}; }}'
         f'QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,'
         f'QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{ background:{c(T.T.hover)}; }}'
-        f'QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ width:8px; height:8px; image:url("{up_url}"); }}'
-        f'QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ width:8px; height:8px; image:url("{dn_url}"); }}'
+        f'{up_arrow_qss}{dn_arrow_qss}'
         f'QScrollArea {{ background:transparent; border:none; margin:0 1px; }}'
         f'QScrollArea > QWidget > QWidget {{ background:transparent; border:none; }}'
         f'QScrollBar:vertical {{ background:transparent; width:8px; margin:4px 2px 4px 0; }}'
@@ -350,6 +379,7 @@ def refresh_dialog_theme(dialog):
         f'QScrollBar::handle:vertical:hover {{ background:{muted}; }}'
         f'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,'
         f'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background:none; height:0px; }}'
+        f'{menu_qss}'
     )
     primary_qss = (
         f'PrimaryPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {accent_hover},stop:1 {accent});'
@@ -446,6 +476,7 @@ class AboutDialog(WorkbenchDialog):
         self.version = ver
         self.header_description = False
         self._last_status_role = 'gray'
+        self._last_link_info = None
         self.viewLayout.setContentsMargins(22, 16, 22, 14)
         self.viewLayout.setSpacing(12)
 
@@ -655,6 +686,12 @@ class AboutDialog(WorkbenchDialog):
         )
         setCustomStyleSheet(self.check_button, chk_qss, chk_qss)
         self._style_status_box(self._last_status_role)
+        if self._last_link_info is not None and not self.update_link.isHidden():
+            url, label = self._last_link_info
+            self.update_link.setText(
+                f'<a href="{escape(url, quote=True)}" '
+                f'style="color:{accent}; text-decoration:none; font-weight:600; font-size:12px;">{label} ↗</a>'
+            )
 
     def _style_status_box(self, role: str):
         self._last_status_role = role
@@ -721,6 +758,7 @@ class AboutDialog(WorkbenchDialog):
             self.update_status.setText(str(result))
             url, label = update_check.RELEASES_URL, '打开 GitHub 发行页'
         elif result is None:
+            self._last_link_info = None
             self._style_status_box('ok')
             self.update_status.setText('当前版本无需更新。')
             self.update_link.hide()
@@ -731,6 +769,7 @@ class AboutDialog(WorkbenchDialog):
                 f'发现新版 {result.version}' + ('。' if result.download_url else '，尚无 Windows EXE。'))
             url = result.download_url or result.release_url
             label = '下载 Windows EXE' if result.download_url else '查看新版发行页'
+        self._last_link_info = (url, label)
         self.update_link.setText(
             f'<a href="{escape(url, quote=True)}" '
             f'style="color:{accent}; text-decoration:none; font-weight:600; font-size:12px;">{label} ↗</a>'

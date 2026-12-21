@@ -1970,10 +1970,13 @@ def quarantine_lock(root, timeout=30):
                 if depths[key] <= 0:
                     depths.pop(key, None)
                 stream.seek(0)
-                if os.name == 'nt':
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(stream, fcntl.LOCK_UN)
+                try:
+                    if os.name == 'nt':
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(stream, fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
 
 def _quarantine_serialized(root_index, timeout=30):
@@ -2342,15 +2345,19 @@ def restore_quarantine(quarantine_root: Path, log_fn) -> tuple[int, list[str]]:
 
 
 # ---------- 扫描历史 ----------
+_HISTORY_LOCK = threading.Lock()
+
+
 def append_history(entry: dict, keep: int = 100) -> None:
     """追加一条扫描历史（时间/根/总数/命中/耗时），最多保留 keep 条。"""
-    try:
-        hist = load_history()
-        hist.append(entry)
-        trimmed = hist[-keep:] if keep > 0 else []
-        _write_json_atomic(HISTORY_PATH, trimmed)
-    except Exception:
-        pass
+    with _HISTORY_LOCK:
+        try:
+            hist = load_history()
+            hist.append(entry)
+            trimmed = hist[-keep:] if keep > 0 else []
+            _write_json_atomic(HISTORY_PATH, trimmed)
+        except Exception:
+            pass
 
 
 def load_history() -> list[dict]:

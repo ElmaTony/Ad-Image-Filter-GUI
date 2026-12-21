@@ -35,7 +35,7 @@ Image archives and download batches often contain unwanted QR-code promos, socia
 - **Explainable Evidence & Review-First Workflow**: Inspect image size and resolution, exact triggered rules, composite score, decoded QR/URL details, and OCR excerpts right in the detail pane, or filter by verdict (`Ad` / `Suspect` / `Error`) and specific reason.
 - **Safe & Reversible Actions**: Defaults to **Quarantine** instead of permanent deletion—cross-drive moves target `_广告隔离` on the drive root with a JSON manifest, write-ahead journal (`.ad-filter-journal.jsonl`), directory locking, one-click undo, and a dedicated Quarantine manager with keyword search, visible-only `Ctrl+A` selection, quick directory access, and selective restore.
 - **High-Throughput Scanning & Smart Caching**: Uses `os.scandir` directory traversal, bounded low-memory RGB decoding with EXIF orientation alignment, single-pass full-image OCR (avoiding redundant strip + full-image inference on standard images), viewport-first thumbnail loading, and a SQLite cache keyed by `(path, cfg_hash)` that automatically invalidates on rule changes and prunes stale entries.
-- **Apple Liquid Glass Workbench**: Redesigned on PySide6 and QFluentWidgets with real backdrop blur & refraction, ambient lighting gradients, top specular hairlines, cursor-following highlights, smooth sliding pill indicators, 4 refreshed palettes (**Liquid Porcelain** `atelier`, **Crystal Sky** `slate`, **Misty Jade** `sage`, **Interstellar Obsidian** `obsidian`), 3 card densities, an enhanced `Ctrl+K` command palette, and a zoomable Lightbox viewer.
+- **Apple Liquid Glass Workbench**: Redesigned on PySide6 and QFluentWidgets with real backdrop blur & refraction, four-source ambient lighting, top specular hairlines, global cursor-following highlights that track smoothly across child controls, unified translucent glass menus and dialogs, dual-specular sliding pill indicators, 4 refreshed palettes (**Liquid Porcelain** `atelier`, **Crystal Sky** `slate`, **Misty Jade** `sage`, **Interstellar Obsidian** `obsidian`), 3 card densities, an enhanced `Ctrl+K` command palette, and a zoomable Lightbox viewer.
 
 ## Detection Pipeline
 
@@ -108,14 +108,15 @@ python ad_filter.py  # or python ad_filter_gui.py
 | Shortcut | Scope | Action |
 | --- | --- | --- |
 | `Ctrl+K` | Main Workbench | Open the Command Palette (`CDSCommandPalette`) with space-separated fuzzy matching, shortcut badges, and automatic focus restore |
-| `Esc` | Search Box | Clear active search text and refresh immediately; return focus to the review grid when empty |
+| `Esc` | Search Box / Dialogs | Clear active search text and refresh immediately; when empty, return focus to the review grid or close the dialog |
+| `Ctrl+Z` | Workbench / Search Box | Undo the latest **Quarantine** batch operation in the workbench; performs normal text undo inside the search box |
+| `Ctrl+C` | Scan History | Copy the summary of the selected scan history entry |
 | `Space` | Workbench / Lightbox | Check or uncheck the focused image for batch action |
 | `Arrow Keys` | Main Workbench | Navigate cards in the review grid and update the detail inspector |
 | `Enter` / `Double Click` | Main Workbench | Open the focused image in the Lightbox full-screen viewer |
 | `A` / `K` | Workbench / Lightbox | Mark current image as **Ad** or **Keep This Time** |
 | `Delete` | Workbench / Quarantine | Execute disposal action in Workbench; delete selected row(s) in Quarantine or Rule Editor |
 | `Ctrl+A` | Workbench / Quarantine | Select or deselect all currently visible entries |
-| `Ctrl+Z` | Main Workbench | Undo the latest **Quarantine** batch operation |
 | `Double Click` / `F5` | Quarantine / History | Preview quarantined items, open context menu, or refresh with `F5`; double-click or right-click history rows to copy summary |
 | `←` / `→` / `PageUp` / `PageDown` / `Home` / `End` / `Esc` | Lightbox | Step to previous/next/first/last image or close the Lightbox |
 | `+` / `-` / `0` / `F` | Lightbox | Zoom in/out, reset zoom to 100% fit, or toggle clean view |
@@ -182,7 +183,7 @@ ad-filter-gui/
 ├── scripts/               # Versioning, PyInstaller packaging, and GitHub release scripts
 ├── tests/                 # Unit tests, accuracy/speed benchmarks, E2E tests, and UI pixel audit
 ├── docs/                  # Screenshots, workbench spec, and review/benchmark reports
-├── VERSION                # Current SemVer version string (e.g., 1.11.0)
+├── VERSION                # Current SemVer version string (e.g., 1.11.1)
 ├── FEATURE_INVENTORY.md   # Detailed feature inventory and module map
 ├── RELEASE_NOTES.md       # User-facing release notes
 └── AGENTS.md              # Repository packaging, test-isolation, and delivery rules

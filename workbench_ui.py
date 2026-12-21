@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Apple 液态玻璃工作台的视图构造；扫描和文件操作仍由 App 协调。"""
 from PySide6.QtCore import QEvent, QObject, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListView, QAbstractItemView,
     QSplitter, QSizePolicy, QScrollArea, QPushButton, QButtonGroup, QGridLayout,
@@ -70,14 +70,21 @@ class _GlassTrackIndicator(QWidget):
             tint.setAlpha(int(tint.alpha() * 0.55))
             p.fillRect(pill_rect, tint)
 
-        # 顶部镜面高光线
+        # 顶部双层镜面高光线（增强凸面液态玻璃滑块质感）
         spec = GE.parse_color(T.c(dark, T.T.glass_specular))
-        p.setPen(QPen(spec, 1.0))
         inset = max(4.0, self._radius * 0.65)
         if pill_rect.width() - inset * 2 > 2:
+            p.setPen(QPen(spec, 1.0))
             p.drawLine(
                 int(pill_rect.left() + inset), int(pill_rect.top() + 1),
                 int(pill_rect.right() - inset), int(pill_rect.top() + 1),
+            )
+            soft = QColor(spec)
+            soft.setAlpha(int(round(spec.alpha() * 0.35)))
+            p.setPen(QPen(soft, 1.0))
+            p.drawLine(
+                int(pill_rect.left() + inset + 2), int(pill_rect.top() + 2),
+                int(pill_rect.right() - inset - 2), int(pill_rect.top() + 2),
             )
         p.restore()
 
@@ -150,6 +157,16 @@ class ReviewCategories(QWidget):
         p.drawRoundedRect(rf, 9.0, 9.0)
 
     def _position_indicator(self, animate: bool = False):
+        if bool(getattr(self.window(), '_selected_only', False)):
+            slide = self._slide
+            if slide is not None:
+                try:
+                    slide.stop()
+                except RuntimeError:
+                    pass
+                self._slide = None
+            self._indicator.hide()
+            return
         idx = self.control.currentIndex()
         if not (0 <= idx < len(self.buttons)):
             self._indicator.hide()
@@ -196,14 +213,17 @@ class ReviewCategories(QWidget):
         self.counts = tuple(counts)
         dark = isDarkTheme()
         cur_idx = self.control.currentIndex()
-        key = (self.counts, cur_idx, dark, T.get_palette())
+        selected_only = bool(getattr(self.window(), '_selected_only', False))
+        key = (self.counts, cur_idx, dark, T.get_palette(), selected_only)
         if key == self._rendered:
             return
         self._rendered = key
         accent = T.c(dark, T.T.clay)
         self.setStyleSheet('#categoryTrack { background: transparent; border: none; }')
+        # 切换为非独占模式以便在「查看已选」态真正取消所有分类按钮的 checked 状态
+        self.group.setExclusive(False)
         for index, (label, role, count, button) in enumerate(zip(self.LABELS, self.ROLES, counts, self.buttons)):
-            active = cur_idx == index
+            active = (not selected_only) and (cur_idx == index)
             button.setChecked(active)
             button.setText(f'{label} {count}')
             button.setAccessibleName(f'{label}，{count} 张')
@@ -223,7 +243,8 @@ class ReviewCategories(QWidget):
                     f' border-radius:6px; padding:0 8px; font-size:12px; font-weight:400; }}'
                     f'QPushButton:hover {{ background:{fill}; color:{fg}; }}'
                     f'QPushButton:focus {{ border:1.5px solid {accent}; }}')
-        self._position_indicator(animate=animate)
+        self.group.setExclusive(not selected_only)
+        self._position_indicator(animate=animate and not selected_only)
         QTimer.singleShot(0, lambda: self._safe_sync_indicator())
 
     def _safe_sync_indicator(self):
@@ -350,13 +371,17 @@ class _SearchEscFilter(QObject):
         self._edit = search_edit
 
     def eventFilter(self, watched, event):
-        if watched is self._edit and event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
-            if self._edit.text():
-                self._edit.clear()
-                self._app.refresh()
-            elif hasattr(self._app, 'grid'):
-                self._app.grid.setFocus(Qt.OtherFocusReason)
-            return True
+        if watched is self._edit:
+            if event.type() == QEvent.ShortcutOverride and event.matches(QKeySequence.Undo):
+                event.accept()
+                return True
+            if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+                if self._edit.text():
+                    self._edit.clear()
+                    self._app.refresh()
+                elif hasattr(self._app, 'grid'):
+                    self._app.grid.setFocus(Qt.OtherFocusReason)
+                return True
         return super().eventFilter(watched, event)
 
 
@@ -711,7 +736,7 @@ def build_workbench(app):
         lambda: app.set_selected_only(app.btn_selected.isChecked()), app.lbl_count)
     app.btn_selected.setCheckable(True)
     app.btn_selected.setFixedHeight(24)
-    app.btn_selected.setMinimumWidth(68)
+    app.btn_selected.setMinimumWidth(72)
     scope_row.addWidget(app.btn_selected)
     scope_row.addStretch()
     cl.addLayout(scope_row)

@@ -59,9 +59,10 @@ PALETTES = {
         "glass_rim": _t("rgba(32,26,20,0.11)", "rgba(255,248,240,0.10)"),
         "glass_rim_hover": _t("rgba(200,90,52,0.42)", "rgba(255,255,255,0.28)"),
         "glass_shadow": _t("rgba(24,18,12,0.10)", "rgba(0,0,0,0.42)"),
-        "ambient_a": _t("rgba(246,192,162,0.38)", "rgba(232,128,88,0.16)"),
-        "ambient_b": _t("rgba(182,212,248,0.32)", "rgba(92,144,232,0.12)"),
-        "ambient_c": _t("rgba(242,222,190,0.30)", "rgba(184,132,172,0.10)"),
+        "glass_backdrop_tint": _t("rgba(255,253,249,0.52)", "rgba(32,29,34,0.48)"),
+        "ambient_a": _t("rgba(246,192,162,0.44)", "rgba(232,128,88,0.19)"),
+        "ambient_b": _t("rgba(182,212,248,0.38)", "rgba(92,144,232,0.15)"),
+        "ambient_c": _t("rgba(242,222,190,0.36)", "rgba(184,132,172,0.12)"),
     },
     "slate": {
         "name": "冰晶晴空",
@@ -100,9 +101,10 @@ PALETTES = {
         "glass_rim": _t("rgba(15,23,42,0.11)", "rgba(226,236,255,0.10)"),
         "glass_rim_hover": _t("rgba(0,113,227,0.42)", "rgba(120,186,255,0.34)"),
         "glass_shadow": _t("rgba(15,23,42,0.10)", "rgba(0,0,0,0.44)"),
-        "ambient_a": _t("rgba(148,200,255,0.38)", "rgba(64,156,255,0.18)"),
-        "ambient_b": _t("rgba(192,188,255,0.30)", "rgba(130,116,245,0.13)"),
-        "ambient_c": _t("rgba(186,236,246,0.28)", "rgba(56,189,248,0.10)"),
+        "glass_backdrop_tint": _t("rgba(252,254,255,0.54)", "rgba(24,30,42,0.48)"),
+        "ambient_a": _t("rgba(148,200,255,0.44)", "rgba(64,156,255,0.21)"),
+        "ambient_b": _t("rgba(192,188,255,0.36)", "rgba(130,116,245,0.16)"),
+        "ambient_c": _t("rgba(186,236,246,0.34)", "rgba(56,189,248,0.12)"),
     },
     "sage": {
         "name": "清岚玉露",
@@ -141,9 +143,10 @@ PALETTES = {
         "glass_rim": _t("rgba(20,40,32,0.11)", "rgba(220,248,236,0.10)"),
         "glass_rim_hover": _t("rgba(13,122,110,0.40)", "rgba(45,212,191,0.34)"),
         "glass_shadow": _t("rgba(12,28,22,0.10)", "rgba(0,0,0,0.44)"),
-        "ambient_a": _t("rgba(148,226,204,0.36)", "rgba(45,212,191,0.15)"),
-        "ambient_b": _t("rgba(182,216,246,0.30)", "rgba(56,189,248,0.11)"),
-        "ambient_c": _t("rgba(224,234,196,0.28)", "rgba(16,185,129,0.10)"),
+        "glass_backdrop_tint": _t("rgba(250,254,252,0.54)", "rgba(22,32,28,0.48)"),
+        "ambient_a": _t("rgba(148,226,204,0.42)", "rgba(45,212,191,0.18)"),
+        "ambient_b": _t("rgba(182,216,246,0.36)", "rgba(56,189,248,0.13)"),
+        "ambient_c": _t("rgba(224,234,196,0.34)", "rgba(16,185,129,0.12)"),
     },
     "obsidian": {
         "name": "星际曜黑",
@@ -182,9 +185,10 @@ PALETTES = {
         "glass_rim": _t("rgba(9,9,11,0.12)", "rgba(255,255,255,0.11)"),
         "glass_rim_hover": _t("rgba(24,24,27,0.38)", "rgba(56,189,248,0.40)"),
         "glass_shadow": _t("rgba(0,0,0,0.11)", "rgba(0,0,0,0.52)"),
-        "ambient_a": _t("rgba(196,204,224,0.36)", "rgba(56,189,248,0.16)"),
-        "ambient_b": _t("rgba(216,212,238,0.30)", "rgba(129,140,248,0.13)"),
-        "ambient_c": _t("rgba(202,226,242,0.26)", "rgba(148,163,184,0.09)"),
+        "glass_backdrop_tint": _t("rgba(254,254,255,0.56)", "rgba(18,20,26,0.50)"),
+        "ambient_a": _t("rgba(196,204,224,0.42)", "rgba(56,189,248,0.19)"),
+        "ambient_b": _t("rgba(216,212,238,0.36)", "rgba(129,140,248,0.16)"),
+        "ambient_c": _t("rgba(202,226,242,0.32)", "rgba(148,163,184,0.11)"),
     },
 }
 
@@ -265,9 +269,10 @@ class T:
     glass_rim = _t("rgba(32,26,20,0.11)", "rgba(255,248,240,0.10)")
     glass_rim_hover = _t("rgba(200,90,52,0.42)", "rgba(255,255,255,0.28)")
     glass_shadow = _t("rgba(24,18,12,0.10)", "rgba(0,0,0,0.42)")
-    ambient_a = _t("rgba(246,192,162,0.38)", "rgba(232,128,88,0.16)")
-    ambient_b = _t("rgba(182,212,248,0.32)", "rgba(92,144,232,0.12)")
-    ambient_c = _t("rgba(242,222,190,0.30)", "rgba(184,132,172,0.10)")
+    glass_backdrop_tint = _t("rgba(255,253,249,0.52)", "rgba(32,29,34,0.48)")
+    ambient_a = _t("rgba(246,192,162,0.44)", "rgba(232,128,88,0.19)")
+    ambient_b = _t("rgba(182,212,248,0.38)", "rgba(92,144,232,0.15)")
+    ambient_c = _t("rgba(242,222,190,0.36)", "rgba(184,132,172,0.12)")
 
     fill = {}
     edge = {}
@@ -296,7 +301,7 @@ def set_palette(name: str) -> str:
         "ok", "warn", "danger", "info",
         "glass_bar", "glass_panel", "glass_card", "glass_elevated",
         "glass_specular", "glass_specular_soft", "glass_rim",
-        "glass_rim_hover", "glass_shadow",
+        "glass_rim_hover", "glass_shadow", "glass_backdrop_tint",
         "ambient_a", "ambient_b", "ambient_c",
     ):
         setattr(T, field, dict(spec[field]))

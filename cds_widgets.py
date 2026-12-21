@@ -74,6 +74,16 @@ class CDSEmptyState(QWidget):
             elevated=True,
             accent_rgb=T.accent_rgb(self.dark),
         )
+        # 居中顶部柔和环境光晕，增强空状态玻璃卡的空间层次感
+        from PySide6.QtGui import QRadialGradient
+        ar, ag, ab = T.accent_rgb(self.dark)
+        halo = QRadialGradient(QPointF(card_rect.center().x(), card_rect.top() + 8.0), card_rect.width() * 0.48)
+        halo.setColorAt(0.0, QColor(ar, ag, ab, 28 if self.dark else 20))
+        halo.setColorAt(0.55, QColor(255, 255, 255, 14 if self.dark else 32))
+        halo.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(halo)
+        p.drawRoundedRect(card_rect.adjusted(1, 1, -1, -1), T.R_XL - 1, T.R_XL - 1)
 
 
 # ============================================================ Toast（右下角液态玻璃自消失）
@@ -114,7 +124,20 @@ class CDSToast(QFrame):
         self._dismiss_timer = QTimer(self)
         self._dismiss_timer.setSingleShot(True)
         self._dismiss_timer.timeout.connect(self._fade_out)
+        self._backdrop_timer = QTimer(self)
+        self._backdrop_timer.setSingleShot(True)
+        self._backdrop_timer.setInterval(50)
+        self._backdrop_timer.timeout.connect(self._refresh_backdrop_deferred)
         self.destroyed.connect(self._on_destroyed)
+
+    def _schedule_backdrop(self):
+        if not self._closing:
+            self._backdrop_timer.start()
+
+    def _refresh_backdrop_deferred(self):
+        if not self._closing:
+            self._capture_backdrop()
+            self.update()
 
     def _capture_backdrop(self):
         host = self.parent()
@@ -129,10 +152,10 @@ class CDSToast(QFrame):
             if not img.isNull():
                 self._backdrop_pix = GE.blur_and_refract(
                     img,
-                    radius=18.0,
-                    saturate=1.30,
-                    refract_px=3.5,
-                    tint=T.c(self.dark, TT.glass_elevated),
+                    radius=20.0,
+                    saturate=1.38,
+                    refract_px=4.5,
+                    tint=T.c(self.dark, TT.glass_backdrop_tint),
                     corner_radius=12.0,
                 )
             else:
@@ -147,10 +170,23 @@ class CDSToast(QFrame):
             radius=12.0,
             fill_color=T.c(self.dark, TT.glass_elevated),
             top_specular=True,
-            elevated=True,
+            elevated=False,
             backdrop_pix=self._backdrop_pix,
             accent_rgb=T.accent_rgb(self.dark),
+            inset=1.0,
         )
+        # 图标左侧语义发光柔光圆点底衬
+        col = {"ok": T.c(self.dark, TT.ok), "warn": T.c(self.dark, TT.warn), "err": T.c(self.dark, TT.danger)}.get(
+            self.kind, T.c(self.dark, TT.ok))
+        ig = self.ico.geometry()
+        if not ig.isEmpty():
+            glow = GE.parse_color(col)
+            glow.setAlpha(44 if self.dark else 36)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(Qt.NoPen)
+            p.setBrush(glow)
+            cx, cy = ig.center().x(), ig.center().y()
+            p.drawEllipse(QRectF(cx - 10, cy - 10, 20, 20))
 
     def refresh_theme(self, dark: bool):
         self.dark = bool(dark)
@@ -179,6 +215,15 @@ class CDSToast(QFrame):
             hw, hh = host.width(), host.height()
         except RuntimeError:
             return
+        bottom_safe = T.TOAST_MARGIN
+        for bar_name in ("bot", "footer"):
+            bar = getattr(host, bar_name, None)
+            if bar is not None:
+                try:
+                    if bar.isVisible() and bar.height() > 0:
+                        bottom_safe += bar.height()
+                except RuntimeError:
+                    continue
         for idx, toast in enumerate(alive):
             max_w = max(120, hw - T.TOAST_MARGIN * 2)
             toast.setMaximumWidth(max_w)
@@ -189,9 +234,10 @@ class CDSToast(QFrame):
                 toast.lbl.setText(elided)
             toast.adjustSize()
             x = max(T.TOAST_MARGIN, hw - T.TOAST_MARGIN - toast.width())
-            y = hh - T.TOAST_MARGIN - toast.height() - idx * (toast.height() + 8)
+            y = hh - bottom_safe - toast.height() - idx * (toast.height() + 8)
             toast.move(x, max(T.TOAST_MARGIN + 48, y))
-            toast._capture_backdrop()
+            if toast.isVisible():
+                toast._schedule_backdrop()
 
     @classmethod
     def close_for_host(cls, host):
@@ -200,6 +246,7 @@ class CDSToast(QFrame):
             try:
                 if toast.parent() is host:
                     toast._dismiss_timer.stop()
+                    toast._backdrop_timer.stop()
                     toast._anim.stop()
                     out_anim = getattr(toast, "_out_anim", None)
                     if out_anim is not None:
@@ -228,6 +275,7 @@ class CDSToast(QFrame):
         t = cls(parent, text, kind)
         cls._stack.append(t)
         cls._layout_stack(parent)
+        t._capture_backdrop()
         QFrame.show(t)
         t.raise_()
         t._dismiss_timer.start(T.TOAST_MS)
@@ -237,6 +285,7 @@ class CDSToast(QFrame):
         if self._closing:
             return
         self._closing = True
+        self._backdrop_timer.stop()
         self._anim.stop()
         self._out_anim = QPropertyAnimation(self._effect, b"opacity", self)
         self._out_anim.setDuration(T.DUR_BASE)
@@ -359,6 +408,7 @@ class CDSCommandPalette(QWidget):
         self.edit = QLineEdit(self)
         self.edit.setPlaceholderText("搜索命令…（支持空格分词，Esc 关闭）")
         self.edit.setFixedHeight(34)
+        self.edit.setMouseTracking(True)
         self.edit.textChanged.connect(self._filter)
         self.edit.returnPressed.connect(self._run_current)
         self.edit.installEventFilter(self)
@@ -366,6 +416,8 @@ class CDSCommandPalette(QWidget):
         self.list = QListWidget(self)
         self.list.setFrameShape(QListWidget.NoFrame)
         self.list.setMouseTracking(True)
+        self.list.viewport().setMouseTracking(True)
+        self.list.viewport().installEventFilter(self)
         self.list.setItemDelegate(_PaletteItemDelegate(self))
         self.list.itemClicked.connect(self._run_current)
         self.list.itemActivated.connect(self._run_current)
@@ -402,10 +454,10 @@ class CDSCommandPalette(QWidget):
             if not img.isNull():
                 self._backdrop_pix = GE.blur_and_refract(
                     img,
-                    radius=26.0,
-                    saturate=1.35,
-                    refract_px=5.5,
-                    tint=T.c(self.dark, TT.glass_elevated),
+                    radius=28.0,
+                    saturate=1.42,
+                    refract_px=6.5,
+                    tint=T.c(self.dark, TT.glass_backdrop_tint),
                     corner_radius=float(T.R_XL),
                 )
             else:
@@ -431,11 +483,18 @@ class CDSCommandPalette(QWidget):
             radius=float(T.R_XL),
             fill_color=T.c(self.dark, TT.glass_elevated),
             top_specular=True,
-            elevated=True,
+            elevated=False,
             cursor_pos=self._cursor_pos,
             accent_rgb=T.accent_rgb(self.dark),
             backdrop_pix=self._backdrop_pix,
+            inset=1.0,
         )
+        # 底部提示区微细分隔线，增强面板三段空间层次
+        if self.height() > 100:
+            sep = GE.parse_color(T.c(self.dark, TT.border_soft))
+            p.setPen(QPen(sep, 1.0))
+            y_sep = self.height() - 34
+            p.drawLine(18, y_sep, self.width() - 18, y_sep)
 
     def _remove_app_filter(self, *_args):
         if getattr(self, "_app_filter_installed", False):
@@ -615,7 +674,16 @@ class CDSCommandPalette(QWidget):
             super().keyPressEvent(e)
 
     def eventFilter(self, watched, event):
-        if watched not in (self.edit, self.list) and event.type() == QEvent.MouseButtonPress and self.isVisible():
+        if event.type() == QEvent.MouseMove and self.isVisible() and isinstance(watched, QWidget):
+            try:
+                if watched is self or self.isAncestorOf(watched):
+                    pt = watched.mapTo(self, event.position().toPoint())
+                    self._cursor_pos = QPointF(pt)
+                    self.update()
+            except RuntimeError:
+                pass
+            return False
+        if watched not in (self.edit, self.list, self.list.viewport()) and event.type() == QEvent.MouseButtonPress and self.isVisible():
             if isinstance(watched, QWidget):
                 if watched is self or self.isAncestorOf(watched):
                     return False

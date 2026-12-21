@@ -21,12 +21,13 @@ from pathlib import Path
 import ad_filter as af
 import cds_tokens as CDST
 import glass_engine as GE
+GE.patch_qfluent_stylesheet_manager()
 from dialog_ui import AboutDialog, WorkbenchDialog, NoticeDialog
 from cds_tokens import T as CDSTT       # 主题类属性（surface / text / border / 判定色 …）
 
 from PySide6.QtCore import (QAbstractListModel, Property, QEvent, QItemSelectionModel, QModelIndex,
-                            QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal)
-from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QImage,
+                            QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal)
+from PySide6.QtGui import (QBrush, QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QImage,
                            QLinearGradient, QPainter, QPainterPath, QKeySequence, QPalette, QShortcut,
                            QPen, QPixmap, QRadialGradient)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDoubleSpinBox, QFileDialog, QFrame,
@@ -540,8 +541,10 @@ class CardDelegate(QStyledItemDelegate):
             p.setPen(QPen(QBrush(eg), 1.25))
             p.drawRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), CDST.R_CARD, CDST.R_CARD)
         if selected:
-            p.setPen(QPen(QColor(*accent_rgb, 108 if dark else 92), 1.6))
-            p.drawRoundedRect(rf.adjusted(-2, -2, 2, 2), CDST.R_CARD + 2, CDST.R_CARD + 2)
+            p.setPen(QPen(QColor(*accent_rgb, 68 if dark else 54), 2.6))
+            p.drawRoundedRect(rf.adjusted(-1.5, -1.5, 1.5, 1.5), CDST.R_CARD + 1.5, CDST.R_CARD + 1.5)
+            p.setPen(QPen(QColor(255, 255, 255, 76 if dark else 140), 0.9))
+            p.drawRoundedRect(rf.adjusted(-0.5, -0.5, 0.5, 0.5), CDST.R_CARD + 0.5, CDST.R_CARD + 0.5)
 
         # —— 满幅圆角预览区 ——
         footer_h = self._dspec["footer_h"]
@@ -579,6 +582,12 @@ class CardDelegate(QStyledItemDelegate):
             g.setColorAt(1.0, QColor(0, 0, 0, 0))
             p.fillRect(img_r, QBrush(g))
         p.restore()
+        # 缩略图内框 1px 细腻玻璃内切边，衔接图片与卡片底衬
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 28 if dark else 150), 1.0))
+        p.drawRoundedRect(QRectF(img_r).adjusted(0.5, 0.5, -0.5, -0.5), CDST.R_LG, CDST.R_LG)
+        p.setPen(QPen(QColor(0, 0, 0, 56 if dark else 18), 0.9))
+        p.drawRoundedRect(QRectF(img_r), CDST.R_LG, CDST.R_LG)
 
         # —— 左上角液态玻璃勾选圆圈（保持 r.left()+8, r.top()+8, 22×22 精确热区，带弹性微缩放）——
         cr = QRect(r.left() + 8, r.top() + 8, 22, 22)
@@ -601,15 +610,24 @@ class CardDelegate(QStyledItemDelegate):
             cg.setColorAt(0.0, ac.lighter(118))
             cg.setColorAt(1.0, ac)
             p.setBrush(QBrush(cg))
-            p.setPen(QPen(QColor(255, 255, 255, 160), 1.0))
+            p.setPen(QPen(QColor(255, 255, 255, 175), 1.0))
             p.drawEllipse(cr)
             p.setPen(QPen(_qc(CDST.c(dark, CDSTT.text_on_clay)), 2.0))
             p.drawLine(cr.left() + 6, cr.center().y(), cr.center().x() - 1, cr.bottom() - 7)
             p.drawLine(cr.center().x() - 1, cr.bottom() - 7, cr.right() - 5, cr.top() + 7)
         else:
-            p.setBrush(QColor(18, 20, 24, 132 if hovered else 76))
-            p.setPen(QPen(QColor(255, 255, 255, 238 if hovered else 188), 1.4))
+            # 通透液态玻璃圆环 + 悬停微弱预勾选对勾轮廓
+            p.setBrush(QColor(255, 255, 255, 68 if hovered else 42) if not dark
+                       else QColor(20, 22, 28, 108 if hovered else 66))
+            p.setPen(QPen(QColor(255, 255, 255, 242 if hovered else 196), 1.4))
             p.drawEllipse(cr)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(0, 0, 0, 28 if not dark else 70), 0.8))
+            p.drawEllipse(QRectF(cr).adjusted(-0.5, -0.5, 0.5, 0.5))
+            if hovered or h_prog > 0.35:
+                p.setPen(QPen(QColor(255, 255, 255, int(round(135 * max(h_prog, 0.45 if hovered else 0.0)))), 1.6))
+                p.drawLine(cr.left() + 6, cr.center().y(), cr.center().x() - 1, cr.bottom() - 7)
+                p.drawLine(cr.center().x() - 1, cr.bottom() - 7, cr.right() - 5, cr.top() + 7)
         p.restore()
 
         # —— 右上角语义判定悬浮磨砂玻璃胶囊（广告/疑似/异常）——
@@ -619,11 +637,14 @@ class CardDelegate(QStyledItemDelegate):
         vtw = self._fm_badge.horizontalAdvance(vtext)
         vbw = vtw + 20
         vbr = QRectF(img_r.right() - vbw - 5, img_r.top() + 5, vbw, 19)
+        # 胶囊轻微浮起阴影
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(16, 18, 22, 202) if dark else QColor(255, 255, 255, 224))
+        p.setBrush(QColor(0, 0, 0, 52 if dark else 22))
+        p.drawRoundedRect(vbr.adjusted(0.0, 1.2, 0.0, 1.2), 9.5, 9.5)
+        p.setBrush(QColor(16, 18, 22, 206) if dark else QColor(255, 255, 255, 232))
         p.drawRoundedRect(vbr, 9.5, 9.5)
-        # 顶缘微高光
-        p.setPen(QPen(QColor(255, 255, 255, 110 if dark else 220), 0.9))
+        # 顶部弧面双层高光
+        p.setPen(QPen(QColor(255, 255, 255, 130 if dark else 235), 0.9))
         p.drawLine(QPointF(vbr.left() + 6, vbr.top() + 1), QPointF(vbr.right() - 6, vbr.top() + 1))
         p.setPen(QPen(_qc(vedge), 1.0))
         p.setBrush(Qt.NoBrush)
@@ -831,11 +852,11 @@ class FolderBar(GE.GlassPanel):
         for r in roots:
             norm_r = af._norm_root(r)
             name = labels.get(norm_r) or Path(norm_r).name or norm_r
-            chip = FolderChip(str(r), name, self.app, self)
+            chip = FolderChip(str(r), name, self.app, self._chip_host)
             self._box.addWidget(chip)
             self._chips[norm_r] = chip
         if not roots:
-            hint = QLabel("未添加文件夹 —— 点左上「添加文件夹」或把文件夹拖进窗口", self)
+            hint = QLabel("未添加文件夹 —— 点左上「添加文件夹」或把文件夹拖进窗口", self._chip_host)
             hint.setObjectName("folderHint")
             self._box.addWidget(hint)
         self.update_progress()
@@ -978,28 +999,28 @@ class FolderBar(GE.GlassPanel):
             dialog.deleteLater()
 
     def update_progress(self):
-        # 当前扫描的文件（文件夹 / 文件名），扫描结束清空
+        # 当前扫描的文件（文件夹 / 文件名），扫描结束清空；暂停优先显示避免收集/缓存阶段空白
         cur_path = getattr(self.app, "_current_file", None)
         paused = bool(self.app.pause.is_set())
-        if cur_path and self.app.scan_thread and self.app.scan_thread.is_alive():
-            if paused:
-                self.wave.stop()
-                self.wave.hide()
-                self.lbl_current.setText("已暂停")
-                self.lbl_current.setToolTip("")
-                self.lbl_current.show()
-            else:
-                if not self.wave.isVisible():
-                    self.wave.show()
-                    self.wave.start()
-                root = self.app._current_root or ""
-                root_name = (Path(root).name or af._root_label(Path(root))) if root else ""
-                fname = Path(cur_path).name
-                text = f"正在扫描  {root_name}/{fname}" if root_name else f"正在扫描  {fname}"
-                fm = QFontMetrics(self.lbl_current.font())
-                self.lbl_current.setText(fm.elidedText(text, Qt.ElideMiddle, self.lbl_current.width() - 8))
-                self.lbl_current.setToolTip(str(cur_path))
-                self.lbl_current.show()
+        scanning = self.app._scan_running()
+        if paused and scanning:
+            self.wave.stop()
+            self.wave.hide()
+            self.lbl_current.setText("已暂停")
+            self.lbl_current.setToolTip("")
+            self.lbl_current.show()
+        elif cur_path and self.app.scan_thread and self.app.scan_thread.is_alive():
+            if not self.wave.isVisible():
+                self.wave.show()
+                self.wave.start()
+            root = self.app._current_root or ""
+            root_name = (Path(root).name or af._root_label(Path(root))) if root else ""
+            fname = Path(cur_path).name
+            text = f"正在扫描  {root_name}/{fname}" if root_name else f"正在扫描  {fname}"
+            fm = QFontMetrics(self.lbl_current.font())
+            self.lbl_current.setText(fm.elidedText(text, Qt.ElideMiddle, self.lbl_current.width() - 8))
+            self.lbl_current.setToolTip(str(cur_path))
+            self.lbl_current.show()
         else:
             self.wave.stop()
             self.wave.hide()
@@ -1290,11 +1311,11 @@ class Lightbox(QWidget):
         self.btn_clean.setFocusPolicy(Qt.NoFocus)
         self.btn_clean.setStyleSheet(self.btn_keep.styleSheet())
         self.btn_clean.clicked.connect(self.toggle_controls)
-        self.refresh_theme()
-        self._place_mark_btns()
-        # 覆盖主窗口
+        # 先对齐主窗口几何，再刷新主题抓取真实玻璃底图与按钮位置
         if parent is not None:
             self.setGeometry(parent.geometry())
+        self.refresh_theme()
+        self._place_mark_btns()
         self.setFocusPolicy(Qt.StrongFocus)
         self.show()
         self._play_enter()
@@ -1589,13 +1610,11 @@ class Lightbox(QWidget):
             line = f"{verdict} · {score:.0f} 分"
             if reasons:
                 line += f"  |  {reasons}"
-            bar_h = 40
-            fm = QFontMetrics(QFont("Microsoft YaHei UI", 9))
             max_pill_w = max(80, self.width() - 278)
             txt = fm.elidedText(line, Qt.ElideMiddle, max(80, max_pill_w - 32))
             tw = min(max_pill_w, fm.horizontalAdvance(txt) + 32)
             bx = 18
-            pill = QRectF(bx, self.height() - bar_h - 12, tw, 32)
+            pill = QRectF(bx, self.height() - 46, tw, 32)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(255, 255, 255, 26))
             p.drawRoundedRect(pill, 16.0, 16.0)
@@ -1658,6 +1677,14 @@ class Lightbox(QWidget):
         self.tx = max(-max_tx, min(max_tx, self.tx))
         self.ty = max(-max_ty, min(max_ty, self.ty))
 
+    def _can_pan(self) -> bool:
+        if not self._pix or self._pix.isNull() or self.scale <= 1.0:
+            return False
+        self._fit()
+        viewport = self._image_rect()
+        return (self._fit_w * self.scale > viewport.width() + 1.0
+                or self._fit_h * self.scale > viewport.height() + 1.0)
+
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
             pt = e.position().toPoint()
@@ -1673,16 +1700,16 @@ class Lightbox(QWidget):
                 if pt.x() > self.width() - 52:
                     self._press_nav_dir = 1
                     return
-            if not self._image_rect().contains(pt):
+            if not self._image_rect().contains(pt) or not self._can_pan():
                 return
             self._drag_start = e.position()
             self._drag_tx0, self._drag_ty0 = self.tx, self.ty
-            if self.scale > 1.0:
-                self.setCursor(Qt.ClosedHandCursor)
+            self.setCursor(Qt.ClosedHandCursor)
 
     def mouseMoveEvent(self, e):
         if self._drag_start is None:
             pt = e.position().toPoint()
+            can_pan = self._can_pan()
             if self._controls_visible:
                 in_close = QRect(self.width() - 46, 14, 30, 30).contains(pt)
                 in_left = self._image_rect().top() <= pt.y() <= self._image_rect().bottom() and pt.x() < 52
@@ -1695,12 +1722,12 @@ class Lightbox(QWidget):
                 in_nav = (in_left and self._can_nav(-1)) or (in_right and self._can_nav(1))
                 if in_close or in_nav:
                     self.setCursor(Qt.PointingHandCursor)
-                elif self.scale > 1.0 and self._image_rect().contains(pt):
+                elif can_pan and self._image_rect().contains(pt):
                     self.setCursor(Qt.OpenHandCursor)
                 else:
                     self.setCursor(Qt.ArrowCursor)
             else:
-                self.setCursor(Qt.OpenHandCursor if (self.scale > 1.0 and self._image_rect().contains(pt)) else Qt.ArrowCursor)
+                self.setCursor(Qt.OpenHandCursor if (can_pan and self._image_rect().contains(pt)) else Qt.ArrowCursor)
             return
         d = e.position() - self._drag_start
         if not self._dragging and (d.x() ** 2 + d.y() ** 2) ** 0.5 < self.DEAD_ZONE:
@@ -1726,7 +1753,7 @@ class Lightbox(QWidget):
                 self._nav(1)
         self._drag_start = None
         self._dragging = False
-        if self.scale > 1.0 and self._image_rect().contains(e.position().toPoint()):
+        if self._can_pan() and self._image_rect().contains(e.position().toPoint()):
             self.setCursor(Qt.OpenHandCursor)
         else:
             self.setCursor(Qt.ArrowCursor)
@@ -1815,13 +1842,13 @@ class Lightbox(QWidget):
             self._nav(1)
         elif k == Qt.Key_Home:
             items = self.app.model.items
-            if items:
+            if items and self.path != items[0]["path"]:
                 self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
                 self._load(items[0]["path"])
                 self._play_enter(80)
         elif k == Qt.Key_End:
             items = self.app.model.items
-            if items:
+            if items and self.path != items[-1]["path"]:
                 last = len(items) - 1
                 self.app.grid.setCurrentIndex(self.app.model.index(last, 0))
                 self._load(items[last]["path"])
@@ -2053,7 +2080,16 @@ class ScrollFade(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, False)
 
     def paintEvent(self, _e):
-        base = GE.parse_color(CDST.c(isDarkTheme(), CDSTT.root_bg))
+        dark = isDarkTheme()
+        base = GE.parse_color(CDST.c(dark, CDSTT.root_bg))
+        amb = GE.parse_color(CDST.c(dark, CDSTT.ambient_a if self._edge == "top" else CDSTT.ambient_c))
+        # 融合少量环境光色调，使滚动上下渐隐过渡柔和融入画布
+        a_mix = min(0.28, amb.alphaF() * 0.55)
+        blended = QColor(
+            int(round(base.red() * (1 - a_mix) + amb.red() * a_mix)),
+            int(round(base.green() * (1 - a_mix) + amb.green() * a_mix)),
+            int(round(base.blue() * (1 - a_mix) + amb.blue() * a_mix)),
+        )
         p = QPainter(self)
         p.setPen(Qt.NoPen)
         if self._edge == "top":
@@ -2061,8 +2097,8 @@ class ScrollFade(QWidget):
         else:
             g = QLinearGradient(0, 0, 0, self.height())
         for pos, a in self.STOPS:
-            c = QColor(base)
-            c.setAlphaF(a * 0.85)
+            c = QColor(blended)
+            c.setAlphaF(a * 0.86)
             g.setColorAt(1.0 - pos, c)
         p.fillRect(self.rect(), QBrush(g))
 
@@ -2202,7 +2238,12 @@ class App(FramelessWindow):
         self._resize_timer.setInterval(250)
         self._resize_timer.timeout.connect(self._reload_preview_for_size)
 
+        self._band_dragging = False
+        self._band_content_start = None
         self._build()
+        self._glass_tracker = GE.install_pointer_tracker(self)
+        if hasattr(self, "grid"):
+            self.grid.verticalScrollBar().valueChanged.connect(self._sync_grid_hover)
         self._apply_theme()
         # 缩略图到达合并刷新：每张都 viewport.update() 会在滚动/加载时打成重绘风暴
         self._thumb_dirty = False
@@ -2292,6 +2333,7 @@ class App(FramelessWindow):
             QScrollBar::handle:horizontal:hover {{ background: {sb_h}; }}
             QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
             QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+            {GE.glass_menu_qss(d)}
         """)
         self._apply_brand_style()
         self._apply_info_bg()
@@ -2338,11 +2380,8 @@ class App(FramelessWindow):
             if len(self._item_by_path) != len(self.items):
                 self._rebuild_item_index()
             missing_global = bw.path not in self._item_by_path
-            missing_selected_view = (
-                self._selected_only
-                and not any(it.get("path") == bw.path for it in self.model.items)
-            )
-            if missing_global or missing_selected_view:
+            missing_visible = not any(it.get("path") == bw.path for it in self.model.items)
+            if missing_global or missing_visible:
                 if not bw._nav_nearest():
                     bw.close()
                 return
@@ -2360,7 +2399,15 @@ class App(FramelessWindow):
             return False
 
     def set_palette(self, palette_id: str, *, save: bool = True):
-        """切换主题色盘（宣纸暖陶 2.0 / 石墨画廊 / 翠影青瓷 / 极夜暗房）。"""
+        """切换主题色盘（液态暖瓷 / 冰晶晴空 / 清岚玉露 / 星际曜黑）。"""
+        prev_overlay = getattr(self, "_theme_overlay", None)
+        if prev_overlay is not None:
+            self._theme_overlay = None
+            try:
+                prev_overlay.hide()
+                prev_overlay.deleteLater()
+            except RuntimeError:
+                pass
         key = CDST.set_palette(palette_id)
         self.palette_name = key
         self.cfg["ui_palette"] = key
@@ -2577,14 +2624,16 @@ class App(FramelessWindow):
             TransparentPushButton:hover {{ background: {hov}; border-top: 1px solid {spec_soft}; color: {txt}; }}
             TransparentPushButton:checked {{ background: {CDST.c(d, TT.clay_fill)}; border: 1px solid {CDST.c(d, TT.border_clay)}; color: {clay}; font-weight: 600; }}
             TransparentPushButton:disabled {{ color: {dis_fg}; }}""")
-        # 语义玻璃描边按钮（红=标记广告 / 绿=保留）
+        # 语义玻璃描边按钮（红=标记广告 / 绿=保留，叠加淡玻璃底与悬浮提亮）
         def outline(fg, fill, edge):
-            return (f"""PushButton {{ background: transparent;
+            subtle_bg = "rgba(255,255,255,0.05)" if d else "rgba(255,255,255,0.42)"
+            return (f"""PushButton {{ background: {subtle_bg};
             border-top: 1px solid {spec_soft}; border-left: 1px solid {edge};
             border-right: 1px solid {edge}; border-bottom: 1px solid {edge};
-            border-radius: {CDST.R_LG}px; padding: 5px 14px; color: {fg}; }}
+            border-radius: {CDST.R_LG}px; padding: 5px 14px; color: {fg}; font-weight: 500; }}
             PushButton:hover {{ background: {fill}; border-top: 1px solid {edge}; }}
-            PushButton:pressed {{ background: {fill}; }}""")
+            PushButton:pressed {{ background: {fill}; }}
+            PushButton:disabled {{ background: transparent; color: {dis_fg}; border-color: {bdr}; }}""")
         # 光学磨砂输入控件
         inp = (f"""ComboBox, SearchLineEdit {{ background: {glass_inp};
             border-top: 1px solid {spec_soft}; border-left: 1px solid {bdr};
@@ -2607,10 +2656,14 @@ class App(FramelessWindow):
                   self.btn_all, self.btn_invert, self.btn_clear, self.btn_similar,
                   self.btn_about, self.btn_more_actions, self.btn_reset_filters):
             setCustomStyleSheet(w, trans, trans)
-        sel_btn_css = (f"""TransparentPushButton {{ background: transparent; border: none;
-            border-radius: {CDST.R_MD}px; padding: 0 6px; color: {clay}; font-size: 12px; font-weight: 600; }}
-            TransparentPushButton:hover {{ background: {CDST.c(d, TT.clay_fill)}; color: {clay}; }}
-            TransparentPushButton:checked {{ background: {CDST.c(d, TT.clay_fill)}; color: {clay}; }}""")
+        sel_bg_idle = CDST.c(d, TT.seg_track) if d else "rgba(255,255,255,0.52)"
+        sel_btn_css = (f"""TransparentPushButton {{ background: {sel_bg_idle};
+            border: 1px solid {bdr};
+            border-radius: 11px; padding: 0 10px; color: {clay}; font-size: 11px; font-weight: 600; }}
+            TransparentPushButton:hover {{ background: {CDST.c(d, TT.clay_fill)}; border-color: {CDST.c(d, TT.border_clay)}; color: {clay}; }}
+            TransparentPushButton:checked {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {clay_h},stop:1 {clay});
+                border: 1px solid {clay}; color: {on}; font-weight: 600; }}
+            TransparentPushButton:checked:hover {{ background: {clay_h}; color: {on}; }}""")
         setCustomStyleSheet(self.btn_selected, sel_btn_css, sel_btn_css)
         more_css = (f"""PushButton {{ background: {CDST.c(d, TT.seg_track)};
             border-top: 1px solid {spec_soft}; border-left: 1px solid {bdr};
@@ -2708,6 +2761,8 @@ class App(FramelessWindow):
                     cr = QRect(vr.left() + 11, vr.top() + 10, 26, 26)
                     if cr.contains(pt):
                         self._band_start = None
+                        self._band_content_start = None
+                        self._band_dragging = False
                         self._band_press_idx = QModelIndex()
                         if getattr(self, "_sel_band", None) is not None:
                             self._sel_band.hide()
@@ -2715,6 +2770,8 @@ class App(FramelessWindow):
                         return True
                 if t == QEvent.MouseButtonPress and getattr(self, "_sel_band", None) is not None:
                     self._band_start = pt
+                    self._band_content_start = pt + QPoint(0, g.verticalScrollBar().value())
+                    self._band_dragging = False
                     self._band_press_idx = idx
                     self._sel_band.hide()
             elif t == QEvent.MouseMove:
@@ -2726,13 +2783,21 @@ class App(FramelessWindow):
                     self.delegate.set_cursor_pos(ev.position(), h_path)
                 if (getattr(self, "_sel_band", None) is not None
                         and self._band_start is not None and (ev.buttons() & Qt.LeftButton)):
-                    r = QRect(self._band_start, cur_pt).normalized()
+                    c_start = getattr(self, "_band_content_start", None)
+                    if c_start is not None:
+                        start_vp = c_start - QPoint(0, g.verticalScrollBar().value())
+                    else:
+                        start_vp = self._band_start
+                    r = QRect(start_vp, cur_pt).normalized().intersected(g.viewport().rect())
                     if r.width() >= 10 or r.height() >= 10:
+                        self._band_dragging = True
                         self._sel_band.setGeometry(r)
                         self._sel_band.show()
                         self._sel_band.raise_()
             elif t == QEvent.MouseButtonRelease and getattr(self, "_sel_band", None) is not None:
-                if self._sel_band.isVisible():
+                was_band = bool(self._sel_band.isVisible() or getattr(self, "_band_dragging", False))
+                self._band_dragging = False
+                if was_band:
                     sel_rows = [ix.row() for ix in g.selectionModel().selectedIndexes()]
                     press_idx = getattr(self, "_band_press_idx", QModelIndex())
                     # 防止在单张卡片上微拖查看预览时被误勾选
@@ -2753,6 +2818,7 @@ class App(FramelessWindow):
                             self.checked = self.model.checked
                             self._selection_updated()
                 self._band_start = None
+                self._band_content_start = None
                 self._band_press_idx = QModelIndex()
                 self._sel_band.hide()
             elif t in (QEvent.Leave, QEvent.FocusOut, QEvent.Hide, QEvent.WindowDeactivate):
@@ -2761,36 +2827,75 @@ class App(FramelessWindow):
                 if getattr(self, "_sel_band", None) is not None:
                     if t != QEvent.Leave or not (QApplication.mouseButtons() & Qt.LeftButton):
                         self._band_start = None
+                        self._band_content_start = None
+                        self._band_dragging = False
                         self._band_press_idx = QModelIndex()
                         self._sel_band.hide()
         if g is not None and obj is g and ev.type() == QEvent.KeyPress:
             k = ev.key()
             if k == Qt.Key_Space:
+                self._flush_pending_search()
                 idx = g.currentIndex()
                 if idx.isValid():
                     self.toggle_check(idx.row())
                     return True
             elif k in (Qt.Key_Return, Qt.Key_Enter):
+                self._flush_pending_search()
                 self.open_big()
                 return True
             elif k == Qt.Key_A and (ev.modifiers() & Qt.ControlModifier):
                 self.select_all()
                 return True
             elif k == Qt.Key_A and ev.modifiers() == Qt.NoModifier:
+                self._flush_pending_search()
                 if not (self._scan_running() or self._disposing or self._file_busy):
                     self.mark_current(True)
                 return True
             elif k == Qt.Key_K and ev.modifiers() == Qt.NoModifier:
+                self._flush_pending_search()
                 if not (self._scan_running() or self._disposing or self._file_busy):
                     self.mark_current(False)
                 return True
             elif k == Qt.Key_Delete:
+                self._flush_pending_search()
                 self.execute_disposal()
                 return True
             return False
         return super().eventFilter(obj, ev)
 
+    def _flush_pending_search(self):
+        if hasattr(self, "_search_timer") and self._search_timer.isActive():
+            self.refresh()
+
+    def _sync_grid_hover(self, *_args):
+        g = getattr(self, "grid", None)
+        d = getattr(self, "delegate", None)
+        if g is None or d is None:
+            return
+        try:
+            if not self.isVisible() or not g.isVisible():
+                return
+            vp = g.viewport()
+            if vp.underMouse():
+                local_pt = vp.mapFromGlobal(QCursor.pos())
+                if vp.rect().contains(local_pt):
+                    h_idx = g.indexAt(local_pt)
+                    h_path = (self.model.items[h_idx.row()]["path"]
+                              if h_idx.isValid() and 0 <= h_idx.row() < len(self.model.items) else None)
+                    d.set_cursor_pos(QPointF(local_pt), h_path)
+                    return
+            if d._hovered_path is not None or d._cursor_pos is not None:
+                d.set_cursor_pos(None, None)
+        except RuntimeError:
+            pass
+
     def toggle_check(self, row):
+        if hasattr(self, "_search_timer") and self._search_timer.isActive():
+            target_path = self.model.items[row]["path"] if 0 <= row < len(self.model.items) else None
+            self.refresh()
+            if target_path is None:
+                return
+            row = next((i for i, it in enumerate(self.model.items) if it["path"] == target_path), -1)
         if row < 0 or row >= len(self.model.items):
             return
         p = self.model.items[row]["path"]
@@ -2815,7 +2920,9 @@ class App(FramelessWindow):
             self._sync_lightbox()
 
     def _on_multi_select(self, selected=None, _deselected=None):
-        """多选（Ctrl/Shift/框选）≥2 张时自动勾选；仅同步本次新加选或刚进入多选的项。"""
+        """多选（Ctrl/Shift/框选）≥2 张时自动勾选；框选拖拽途中不提前写入，等松手一次性确认。"""
+        if getattr(self, "_band_dragging", False):
+            return
         sm = self.grid.selectionModel()
         rows = {ix.row() for ix in sm.selectedRows()} if sm is not None else set()
         prev_n = getattr(self, "_prev_sel_rows", 0)
@@ -2968,6 +3075,7 @@ class App(FramelessWindow):
         return self
 
     def clear_sel(self):
+        self._flush_pending_search()
         self.model.checked.clear()
         self.checked = self.model.checked
         self._prev_sel_rows = 0
@@ -3055,6 +3163,8 @@ class App(FramelessWindow):
             return self
         target = af._norm_root(path)
         target_key = os.path.normcase(target)
+        if not any(os.path.normcase(af._norm_root(r)) == target_key for r in self._roots):
+            return self
         self._roots = [r for r in self._roots if os.path.normcase(af._norm_root(r)) != target_key]
         self._prune_removed_roots([target])
         self.folder_bar.rebuild()
@@ -3064,6 +3174,7 @@ class App(FramelessWindow):
         return self
 
     def select_similar_groups(self):
+        self._flush_pending_search()
         if not self.similar_groups:
             self.set_status("未发现相似组（或聚类尚未完成）")
             self._toast("当前未发现相似组", ok=False)
@@ -3287,6 +3398,14 @@ class App(FramelessWindow):
             CDSToast.close_for_host(self)
         except Exception:
             pass
+        tracker = getattr(self, "_glass_tracker", None)
+        if tracker is not None:
+            try:
+                tracker.uninstall()
+            except RuntimeError:
+                pass
+            self._glass_tracker = None
+        GE.deregister_qfluent_tree(self)
         e.accept()
 
     # ---------- 文件夹 ----------
@@ -3423,6 +3542,7 @@ class App(FramelessWindow):
         self._pending_rows.clear()
         self._current_file = None
         self._current_root = None
+        self.total_files = 0
         self._stat_cache = {}
         self._dim_cache = {}
         self._scan_t0 = time.monotonic()
@@ -3615,7 +3735,9 @@ class App(FramelessWindow):
                         self.scan_thread = None
                 self._current_file = self._current_root = None
                 self.folder_bar.update_progress()
-                self.set_status("已取消")
+                cancel_msg = (f"已取消 · {self._last_progress}/{self.total_files} · 命中 {len(self.items)}"
+                              if (self._last_progress or self.items) else "已取消")
+                self.set_status(cancel_msg)
                 self._pending_rows.clear()
                 self.refresh()
                 self._reload_reason_filter()
@@ -3842,16 +3964,20 @@ class App(FramelessWindow):
             if self.f_sort.currentIndex() != 0:
                 cur = self._current_item()
                 cur_path = cur["path"] if cur else None
+                scroll_val = self.grid.verticalScrollBar().value()
                 self.model.reset_items(self._sorted_items(self.model.items + add))
                 if cur_path:
                     new_row = next((i for i, it in enumerate(self.model.items) if it["path"] == cur_path), -1)
                     if new_row >= 0:
                         self.grid.setCurrentIndex(self.model.index(new_row, 0))
+                self.grid.verticalScrollBar().setValue(scroll_val)
             else:
                 start = len(self.model.items)
                 self.model.beginInsertRows(QModelIndex(), start, start + len(add) - 1)
                 self.model.items.extend(add)
                 self.model.endInsertRows()
+            if not self.grid.currentIndex().isValid() and self.model.items:
+                self.grid.setCurrentIndex(self.model.index(0, 0))
             self.grid.itemDelegate().note_birth([x["path"] for x in add])
             self._sync_fade_visibility()
             self._update_count_label()
@@ -4021,6 +4147,7 @@ class App(FramelessWindow):
             self._sync_grid_overlays()
         self._sync_actions()
         self._sync_lightbox()
+        self._sync_grid_hover()
 
     def _reload_reason_filter(self):
         self._reason_keys = {self._reason_key_of(reason) for item in self.items for reason in item['reasons']}
@@ -4395,14 +4522,17 @@ class App(FramelessWindow):
                     self.select_all()
                     return
                 if k == Qt.Key_A and mod == Qt.NoModifier:
+                    self._flush_pending_search()
                     if not (self._scan_running() or self._disposing or self._file_busy):
                         self.mark_current(True)
                     return
                 if k == Qt.Key_K and mod == Qt.NoModifier:
+                    self._flush_pending_search()
                     if not (self._scan_running() or self._disposing or self._file_busy):
                         self.mark_current(False)
                     return
                 if k == Qt.Key_Delete and mod == Qt.NoModifier:
+                    self._flush_pending_search()
                     self.execute_disposal()
                     return
                 if k == Qt.Key_Left and mod == Qt.NoModifier:
@@ -4511,6 +4641,7 @@ class App(FramelessWindow):
         return self
 
     def mark_current(self, as_ad):
+        self._flush_pending_search()
         if self._scan_running() or self._disposing or self._file_busy:
             return self
         cur = self._current_item()
@@ -4608,6 +4739,7 @@ class App(FramelessWindow):
 
     def open_big(self):
         """CDS 画廊查看器：暗底 + 滚轮缩放/拖拽平移/双击切换 + ←→/Esc 关闭。"""
+        self._flush_pending_search()
         if self._disposing or self._file_busy:
             self._toast('文件操作完成后才能打开大图预览', ok=False)
             return self
@@ -5260,11 +5392,14 @@ class ConfigDialog(WorkbenchDialog):
         existing = {os.path.normcase(af._norm_root(self.folder_list.item(i).data(Qt.UserRole)))
                     for i in range(self.folder_list.count()) if self.folder_list.item(i).data(Qt.UserRole)}
         if key in existing:
+            self.show_toast('所选文件夹已在列表中', 'warn')
             return
         it = QListWidgetItem(norm)
         it.setData(Qt.UserRole, norm)
         it.setToolTip(norm)
         self.folder_list.addItem(it)
+        self.folder_list.setCurrentItem(it)
+        self.folder_list.scrollToItem(it)
 
     def _rm(self):
         for it in self.folder_list.selectedItems():
@@ -5288,13 +5423,9 @@ class ConfigDialog(WorkbenchDialog):
             self._validate_quarantine(data)
             data = af.normalize_config(data)
             af._write_json_atomic(Path(path), data)
-            InfoBar.success(title="已导出", content=Path(path).name,
-                            orient=Qt.Horizontal, isClosable=True,
-                            position=InfoBarPosition.TOP, duration=2500, parent=self)
+            self.show_toast(f'已导出：{Path(path).name}', 'ok')
         except Exception as e:
-            InfoBar.error(title="导出失败", content=str(e),
-                          orient=Qt.Horizontal, isClosable=True,
-                          position=InfoBarPosition.TOP, duration=4000, parent=self)
+            self.show_toast(f'导出失败：{e}', 'err')
 
     def _import_cfg(self):
         path, _ok = QFileDialog.getOpenFileName(self, "导入配置", "", "JSON 文件 (*.json)")
@@ -5347,10 +5478,9 @@ class ConfigDialog(WorkbenchDialog):
             merged['quarantine_locations'] = dedup_locs
             af.save_config(merged)
         except Exception as e:
-            InfoBar.error(title="导入失败", content=str(e),
-                          orient=Qt.Horizontal, isClosable=True,
-                          position=InfoBarPosition.TOP, duration=4000, parent=self)
+            self.show_toast(f'导入失败：{e}', 'err')
             return
+        old_phash = copy.deepcopy(self.cfg.get('phash', {}))
         # 原地更新（app.cfg 引用不变）并立即落盘；界面控件与当前对话框主题同步更新
         self.cfg.clear()
         self.cfg.update(merged)
@@ -5364,12 +5494,21 @@ class ConfigDialog(WorkbenchDialog):
         if hasattr(self.app, "seg_disposal"):
             d_idx = {'quarantine': 0, 'recycle': 1, 'delete': 2}.get(merged.get('disposal', 'quarantine'), 0)
             self.app.seg_disposal.set_index(d_idx, animate=False)
+        self._sync_similar_after_change(old_phash, merged.get('phash', {}))
         from dialog_ui import refresh_dialog_theme
         refresh_dialog_theme(self)
         msg = "配置和当前设置控件已同步更新" + ("（原隔离盘符在本机不存在，已切回默认）" if fallback_q else "")
-        InfoBar.success(title="已导入", content=msg,
-                        orient=Qt.Horizontal, isClosable=True,
-                        position=InfoBarPosition.TOP, duration=3000, parent=self)
+        self.show_toast(f'已导入：{msg}', 'ok')
+
+    def _sync_similar_after_change(self, old_phash: dict, new_phash: dict):
+        old_on = bool((old_phash or {}).get('enabled', True))
+        old_thr = int((old_phash or {}).get('threshold', 6))
+        new_on = bool((new_phash or {}).get('enabled', True))
+        new_thr = int((new_phash or {}).get('threshold', 6))
+        if not new_on:
+            self.app._apply_similar([], update_status=False)
+        elif (not old_on or new_thr != old_thr) and len(self.app.items) >= 2:
+            self.app._start_similar()
 
     def validate(self):
         roots = [self.folder_list.item(i).data(Qt.UserRole) for i in range(self.folder_list.count())]
@@ -5420,6 +5559,7 @@ class ConfigDialog(WorkbenchDialog):
         removed_roots = [r for r in old_roots if os.path.normcase(af._norm_root(r)) not in seen_roots]
         self.app._roots = dedup_roots
         self.app._prune_removed_roots(removed_roots)
+        old_phash = copy.deepcopy(self.cfg.get('phash', {}))
         self.cfg.clear()
         self.cfg.update(data)
         new_theme = data.get("ui_theme")
@@ -5428,6 +5568,7 @@ class ConfigDialog(WorkbenchDialog):
             self.app.theme = new_theme
         self.app.set_palette(data.get("ui_palette", CDST.DEFAULT_PALETTE), save=False)
         self.app.set_density(data.get("ui_density", CDST.DEFAULT_DENSITY), save=False)
+        self._sync_similar_after_change(old_phash, data.get('phash', {}))
         if hasattr(self.app, "folder_bar"):
             self.app.folder_bar.rebuild()
             self.app.refresh()
@@ -5467,16 +5608,37 @@ class RuleEditorLite(WorkbenchDialog):
         body = navigation(self, [(pg['label'], pg['page']) for pg in self._pages.values()])
         self.stack = self.page_stack
         keys = list(self._pages)
+        self._syncing_tab = False
+
+        def _maybe_refresh_tester(k):
+            if k == "tester" and hasattr(self, "t_name") and hasattr(self, "t_in"):
+                if self.t_name.text().strip() or self.t_in.toPlainText().strip():
+                    self._run_test()
 
         def _on_pivot_change(k):
-            self._commit_all_edits()
-            self.stack.setCurrentWidget(self._pages[k]["page"])
-            self.navigation.setCurrentRow(keys.index(k))
+            if self._syncing_tab:
+                return
+            self._syncing_tab = True
+            try:
+                self._commit_all_edits()
+                self.stack.setCurrentWidget(self._pages[k]["page"])
+                self.navigation.setCurrentRow(keys.index(k))
+                _maybe_refresh_tester(k)
+            finally:
+                self._syncing_tab = False
 
         def _on_nav_change(row):
-            if 0 <= row < len(keys):
+            if self._syncing_tab or not (0 <= row < len(keys)):
+                return
+            self._syncing_tab = True
+            try:
                 self._commit_all_edits()
-                self.pivot.setCurrentItem(keys[row])
+                k = keys[row]
+                self.stack.setCurrentWidget(self._pages[k]["page"])
+                self.pivot.setCurrentItem(k)
+                _maybe_refresh_tester(k)
+            finally:
+                self._syncing_tab = False
 
         self.pivot.currentItemChanged.connect(_on_pivot_change)
         self.navigation.currentRowChanged.connect(_on_nav_change)
@@ -5503,6 +5665,9 @@ class RuleEditorLite(WorkbenchDialog):
                     rows = [obj.currentRow()]
                 for r in rows:
                     obj.removeRow(r)
+                for pg in self._pages.values():
+                    if pg.get("table") is obj and callable(pg.get("sync_del")):
+                        pg["sync_del"]()
                 return True
         return super().eventFilter(obj, event)
 
@@ -5521,7 +5686,7 @@ class RuleEditorLite(WorkbenchDialog):
         t.setBorderVisible(True)
         t.setBorderRadius(8)
         t.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
-                          | QAbstractItemView.AnyKeyPressed | QAbstractItemView.SelectedClicked)
+                          | QAbstractItemView.AnyKeyPressed)
         t.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         t.setColumnWidth(1, 160)
         if with_weight:
@@ -5548,6 +5713,9 @@ class RuleEditorLite(WorkbenchDialog):
         btn_add.clicked.connect(lambda: self._add_row(t, with_weight))
         row.addWidget(btn_add)
         btn_del = TransparentPushButton(FIF.DELETE, "删除选中行", page)
+        def _sync_del_state():
+            has_sel = bool(t.selectedIndexes()) or (t.rowCount() > 0 and t.currentRow() >= 0)
+            btn_del.setEnabled(has_sel)
         def _delete_rows():
             self._commit_table_edits(t)
             rows = sorted({ix.row() for ix in t.selectedIndexes()}, reverse=True)
@@ -5555,16 +5723,21 @@ class RuleEditorLite(WorkbenchDialog):
                 rows = [t.currentRow()]
             for r in rows:
                 t.removeRow(r)
+            _sync_del_state()
         btn_del.clicked.connect(_delete_rows)
+        t.itemSelectionChanged.connect(_sync_del_state)
+        t.currentCellChanged.connect(lambda *_a: _sync_del_state())
+        _sync_del_state()
         row.addWidget(btn_del)
         btn_reset = TransparentPushButton(FIF.SYNC, "恢复默认", page)
         btn_reset.setToolTip(f"将{label}重置为软件预设（需点击「保存规则」才写入配置）")
-        btn_reset.clicked.connect(lambda: self._reset_rule_page(t, with_weight, label, rule_key))
+        btn_reset.clicked.connect(lambda: (self._reset_rule_page(t, with_weight, label, rule_key), _sync_del_state()))
         row.addWidget(btn_reset)
         row.addStretch(1)
         lay.addLayout(row)
         t.setMinimumHeight(260)
-        return {"page": page, "table": t, "weight": with_weight, "label": label}
+        return {"page": page, "table": t, "weight": with_weight, "label": label,
+                "btn_del": btn_del, "sync_del": _sync_del_state}
 
     def _reset_rule_page(self, t, with_weight, label, rule_key):
         from PySide6.QtWidgets import QTableWidgetItem
@@ -5760,6 +5933,9 @@ class RuleEditorLite(WorkbenchDialog):
         t.scrollToItem(first_item)
         t.setCurrentCell(r, 0)
         t.editItem(first_item)
+        for pg in self._pages.values():
+            if pg.get("table") is t and callable(pg.get("sync_del")):
+                pg["sync_del"]()
 
     def validate(self):
         return self.do_save()
@@ -5776,9 +5952,7 @@ class RuleEditorLite(WorkbenchDialog):
                 if item0 is not None:
                     err_table.scrollToItem(item0)
             if self.show_errors:
-                InfoBar.error(title="无法保存", content="；".join(msg for _, _, msg in error_items[:3]),
-                              orient=Qt.Horizontal, isClosable=True,
-                              position=InfoBarPosition.TOP, duration=4000, parent=self)
+                self.show_toast("无法保存：" + "；".join(msg for _, _, msg in error_items[:3]), 'err')
             return False
         candidate = copy.deepcopy(self.cfg)
         for key, rules in new_rules.items():
@@ -5787,9 +5961,7 @@ class RuleEditorLite(WorkbenchDialog):
             af.save_config(candidate)
         except OSError as exc:
             if self.show_errors:
-                InfoBar.error(title="无法保存", content=str(exc),
-                              orient=Qt.Horizontal, isClosable=True,
-                              position=InfoBarPosition.TOP, duration=4000, parent=self)
+                self.show_toast(f'无法保存：{exc}', 'err')
             else:
                 parent = self.parentWidget()
                 app_win = getattr(parent, "app", parent) if parent is not None else None
@@ -5869,11 +6041,13 @@ class HistoryDialog(WorkbenchDialog):
             t.setItem(r, 3, QTableWidgetItem(
                 f"{h.get('hits', 0)}（{h.get('ad', 0)} / {h.get('suspect', 0)} / {h.get('error', 0)}）"))
             dur = h.get("duration", 0)
-            t.setItem(r, 4, QTableWidgetItem(f"{dur:.1f}s" if isinstance(dur, (int, float)) else str(dur)))
+            is_num_dur = isinstance(dur, (int, float)) and not isinstance(dur, bool)
+            t.setItem(r, 4, QTableWidgetItem(f"{dur:.1f}s" if is_num_dur else str(dur)))
         t.setMinimumHeight(300)
         t.cellDoubleClicked.connect(lambda row, _col: self._copy_row_summary(row))
         t.setContextMenuPolicy(Qt.CustomContextMenu)
         t.customContextMenuRequested.connect(self._on_context_menu)
+        t.installEventFilter(self)
         self.table = t
         self.search.textChanged.connect(self._filter)
         self.search.searchSignal.connect(self._filter)
@@ -5901,9 +6075,18 @@ class HistoryDialog(WorkbenchDialog):
             cb.setText(line)
         self.app._toast('已复制扫描摘要')
 
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, 'table', None) and event.type() == QEvent.KeyPress:
+            if event.matches(QKeySequence.Copy):
+                row = self.table.currentRow()
+                if 0 <= row < len(self._hist_all) and not self.table.isRowHidden(row):
+                    self._copy_row_summary(row)
+                    return True
+        return super().eventFilter(obj, event)
+
     def _on_context_menu(self, pos):
         row = self.table.rowAt(pos.y())
-        if not (0 <= row < len(self._hist_all)):
+        if not (0 <= row < len(self._hist_all)) or self.table.isRowHidden(row):
             return
         self.table.selectRow(row)
         menu = QMenu(self)
@@ -6148,6 +6331,8 @@ class QuarantineDialog(WorkbenchDialog):
             self.reload()
 
     def _browse_location(self):
+        if self.app._file_busy:
+            return
         directory = QFileDialog.getExistingDirectory(self, '打开已有隔离区（含 manifest.json）', str(self.q_root))
         if directory:
             resolved = Path(directory).resolve()
@@ -6220,6 +6405,7 @@ class QuarantineDialog(WorkbenchDialog):
         self.btn_rs.setEnabled(bool(count) and not busy)
         self.btn_dl.setEnabled(bool(count) and not busy)
         self.btn_ra.setEnabled(bool(total) and not busy)
+        self.btn_ra.setText(f'全部还原 ({total})' if query and total else '全部还原')
         if hasattr(self, '_empty_q_lbl'):
             if total == 0:
                 self._empty_q_lbl.setText('当前隔离区暂无记录。')
@@ -6318,7 +6504,13 @@ class QuarantineDialog(WorkbenchDialog):
         if not present:
             self.app._info('无法还原', '当前隔离区中的文件均已丢失，可选中后点击「彻底删除选中」清理失效记录。')
             return
-        extra = f'（将自动跳过 {missing_cnt} 个已丢失记录）' if missing_cnt else ''
+        hidden_cnt = sum(1 for r in range(self.table.rowCount()) if self.table.isRowHidden(r))
+        notes = []
+        if hidden_cnt:
+            notes.append(f'其中包含搜索隐藏的 {hidden_cnt} 项')
+        if missing_cnt:
+            notes.append(f'将自动跳过 {missing_cnt} 个已丢失记录')
+        extra = f'（{"，".join(notes)}）' if notes else ''
         if not self.app._ask("全部还原", f"将把当前隔离区的 {len(present)} 个文件全部还原回原位置{extra}\n继续？"):
             return
         self._run(af.restore_quarantine_items, present, "还原")

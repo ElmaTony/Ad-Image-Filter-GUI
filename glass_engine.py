@@ -11,10 +11,12 @@ import ctypes
 import re
 import sys
 import threading
+import time
+import weakref
 from collections import OrderedDict
 from functools import lru_cache
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -101,7 +103,7 @@ def _build_refraction_maps(w: int, h: int, corner_radius: float, refract_px: flo
 
     hw, hh = w * 0.5, h * 0.5
     rad = max(0.0, min(float(corner_radius), hw, hh))
-    band = max(4.0, min(w, h) * 0.14)
+    band = max(5.0, min(w, h) * 0.16)
     strength_px = max(0.0, float(refract_px))
 
     ys = np.arange(h, dtype=np.float32)[:, None] + 0.5
@@ -137,8 +139,8 @@ def _build_refraction_maps(w: int, h: int, corner_radius: float, refract_px: flo
     # 轻微向中心放大采样 + 边缘法向弯折（呈现真实凸面玻璃透镜感）
     map_x = (xs - 0.5) - nx * profile * strength_px
     map_y = (ys - 0.5) - ny * profile * strength_px
-    # 边缘微弱色散偏移（红光外扩、蓝光内收，约 ±0.55px）
-    disp = np.clip(1.0 - dist_in / max(2.5, band * 0.28), 0.0, 1.0) * min(0.65, strength_px * 0.14)
+    # 边缘微弱色散偏移（红光外扩、蓝光内收，柔和呈现棱镜质感）
+    disp = np.clip(1.0 - dist_in / max(2.5, band * 0.28), 0.0, 1.0) * min(0.8, strength_px * 0.15)
     rx = np.clip(map_x - nx * disp, 0.0, w - 1.0).astype(np.float32)
     ry = np.clip(map_y - ny * disp, 0.0, h - 1.0).astype(np.float32)
     gx = np.clip(map_x, 0.0, w - 1.0).astype(np.float32)
@@ -340,37 +342,46 @@ def paint_ambient_canvas(
         base_col.setAlphaF(0.76 if dark else 0.72)
     p.fillRect(QRectF(0, 0, w, h), base_col)
 
-    # 三组柔和空间漫射光源，让上层磨砂玻璃呈现真实通透的冷暖色彩层次
-    amb_a = parse_color(_token_or(dark, "ambient_a", "rgba(255,214,196,0.34)", "rgba(224,122,87,0.16)"))
-    amb_b = parse_color(_token_or(dark, "ambient_b", "rgba(186,214,255,0.30)", "rgba(96,156,248,0.13)"))
-    amb_c = parse_color(_token_or(dark, "ambient_c", "rgba(246,232,208,0.28)", "rgba(176,144,218,0.10)"))
+    # 四组柔和空间漫射光源，让上层磨砂玻璃呈现真实通透的冷暖色彩层次
+    amb_a = parse_color(_token_or(dark, "ambient_a", "rgba(246,192,162,0.44)", "rgba(232,128,88,0.19)"))
+    amb_b = parse_color(_token_or(dark, "ambient_b", "rgba(182,212,248,0.38)", "rgba(92,144,232,0.15)"))
+    amb_c = parse_color(_token_or(dark, "ambient_c", "rgba(242,222,190,0.36)", "rgba(184,132,172,0.12)"))
+    amb_d = QColor(
+        (amb_b.red() + amb_c.red()) // 2,
+        (amb_b.green() + amb_c.green()) // 2,
+        (amb_b.blue() + amb_c.blue()) // 2,
+        int(round(amb_c.alpha() * 0.78)),
+    )
 
     spots = (
-        (w * 0.14, h * 0.08, max(w, h) * 0.62, amb_a),
-        (w * 0.88, h * 0.22, max(w, h) * 0.56, amb_b),
-        (w * 0.52, h * 0.96, max(w, h) * 0.68, amb_c),
+        (w * 0.13, h * 0.07, max(w, h) * 0.64, amb_a),
+        (w * 0.89, h * 0.18, max(w, h) * 0.58, amb_b),
+        (w * 0.18, h * 0.90, max(w, h) * 0.54, amb_d),
+        (w * 0.72, h * 0.94, max(w, h) * 0.66, amb_c),
     )
     for cx, cy, rad, col in spots:
         g = QRadialGradient(QPointF(cx, cy), rad)
         mid = QColor(col)
-        mid.setAlphaF(col.alphaF() * 0.42)
+        mid.setAlphaF(col.alphaF() * 0.44)
         end = QColor(col)
         end.setAlphaF(0.0)
         g.setColorAt(0.0, col)
-        g.setColorAt(0.48, mid)
+        g.setColorAt(0.46, mid)
         g.setColorAt(1.0, end)
         p.fillRect(QRectF(0, 0, w, h), QBrush(g))
 
-    # 极淡的全局垂直景深渐变（顶微亮、底微稳）
+    # 轻度顶部天光衰减与底部景深沉稳渐变
     depth = QLinearGradient(0, 0, 0, h)
     if dark:
-        depth.setColorAt(0.0, QColor(255, 255, 255, 8))
-        depth.setColorAt(0.5, QColor(0, 0, 0, 0))
-        depth.setColorAt(1.0, QColor(0, 0, 0, 26))
+        depth.setColorAt(0.0, QColor(255, 255, 255, 13))
+        depth.setColorAt(0.28, QColor(255, 255, 255, 3))
+        depth.setColorAt(0.65, QColor(0, 0, 0, 0))
+        depth.setColorAt(1.0, QColor(0, 0, 0, 30))
     else:
-        depth.setColorAt(0.0, QColor(255, 255, 255, 42))
-        depth.setColorAt(0.5, QColor(255, 255, 255, 0))
-        depth.setColorAt(1.0, QColor(20, 22, 28, 10))
+        depth.setColorAt(0.0, QColor(255, 255, 255, 62))
+        depth.setColorAt(0.32, QColor(255, 255, 255, 12))
+        depth.setColorAt(0.68, QColor(255, 255, 255, 0))
+        depth.setColorAt(1.0, QColor(20, 22, 28, 12))
     p.fillRect(QRectF(0, 0, w, h), QBrush(depth))
     p.end()
 
@@ -395,9 +406,13 @@ def paint_glass_surface(
     elevated: bool = False,
     border_color=None,
     draw_border: bool = True,
+    inset: float = 0.0,
+    glow_alpha: float = 1.0,
 ) -> None:
     """绘制标准 Apple 液态玻璃表面：模糊折射贴图 + 垂直微渐变 + 镜面顶线 + 指针动态高光。"""
     rf = QRectF(rect)
+    if inset > 0:
+        rf = rf.adjusted(float(inset), float(inset), -float(inset), -float(inset))
     if rf.width() <= 1 or rf.height() <= 1:
         return
 
@@ -406,6 +421,7 @@ def paint_glass_surface(
     painter.setRenderHint(QPainter.SmoothPixmapTransform)
 
     rad = max(0.0, min(float(radius), rf.width() * 0.5, rf.height() * 0.5))
+    g_alpha = max(0.0, min(1.0, float(glow_alpha)))
 
     # 悬浮层微弥散投影
     if elevated and rad >= 0:
@@ -424,41 +440,52 @@ def paint_glass_surface(
     painter.save()
     painter.setClipPath(clip)
 
-    # 1. 真实背景模糊 + 边缘折射贴图
-    if backdrop_pix is not None and not backdrop_pix.isNull():
+    has_backdrop = backdrop_pix is not None and not backdrop_pix.isNull()
+    # 1. 真实背景模糊 + 边缘折射贴图（已内置低透明通透底染时不再二次覆盖实底）
+    if has_backdrop:
         painter.drawPixmap(rf.toRect(), backdrop_pix)
-
-    # 2. 半透明玻璃底色
-    base_fill = parse_color(fill_color) if fill_color is not None else parse_color(
-        _token_or(dark, "glass_panel", "rgba(255,255,255,0.68)", "rgba(30,29,33,0.62)")
-    )
-    painter.fillRect(rf, base_fill)
-
-    # 3. 垂直厚度微渐变（上沿透亮、下沿微沉）
-    sheen = QLinearGradient(rf.left(), rf.top(), rf.left(), rf.bottom())
-    if dark:
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 24))
-        sheen.setColorAt(0.28, QColor(255, 255, 255, 8))
-        sheen.setColorAt(1.0, QColor(0, 0, 0, 22))
     else:
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 118))
-        sheen.setColorAt(0.32, QColor(255, 255, 255, 38))
-        sheen.setColorAt(1.0, QColor(20, 22, 28, 12))
+        # 2. 降级半透明玻璃底色
+        base_fill = parse_color(fill_color) if fill_color is not None else parse_color(
+            _token_or(dark, "glass_panel", "rgba(255,255,255,0.68)", "rgba(30,29,33,0.62)")
+        )
+        painter.fillRect(rf, base_fill)
+
+    # 3. 光学垂直厚度微渐变（上沿透亮、下沿微沉）
+    sheen = QLinearGradient(rf.left(), rf.top(), rf.left(), rf.bottom())
+    if has_backdrop:
+        if dark:
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 20))
+            sheen.setColorAt(0.30, QColor(255, 255, 255, 6))
+            sheen.setColorAt(1.0, QColor(0, 0, 0, 18))
+        else:
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 72))
+            sheen.setColorAt(0.32, QColor(255, 255, 255, 20))
+            sheen.setColorAt(1.0, QColor(20, 22, 28, 10))
+    else:
+        if dark:
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 24))
+            sheen.setColorAt(0.28, QColor(255, 255, 255, 8))
+            sheen.setColorAt(1.0, QColor(0, 0, 0, 22))
+        else:
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 118))
+            sheen.setColorAt(0.32, QColor(255, 255, 255, 38))
+            sheen.setColorAt(1.0, QColor(20, 22, 28, 12))
     painter.fillRect(rf, QBrush(sheen))
 
     # 4. 鼠标跟随动态镜面高光（Pointer-Tracking Radial Glow）
-    if cursor_pos is not None:
+    if cursor_pos is not None and g_alpha > 0.01:
         cp = QPointF(cursor_pos)
         if rf.adjusted(-48, -48, 48, 48).contains(cp):
             glow_r = max(120.0, min(260.0, max(rf.width(), rf.height()) * 0.55))
             rg = QRadialGradient(cp, glow_r)
             if accent_rgb is not None:
                 ar, ag, ab = accent_rgb
-                core = QColor(255, 255, 255, 42 if dark else 88)
-                mid = QColor(ar, ag, ab, 24 if dark else 22)
+                core = QColor(255, 255, 255, int(round((44 if dark else 90) * g_alpha)))
+                mid = QColor(ar, ag, ab, int(round((26 if dark else 24) * g_alpha)))
             else:
-                core = QColor(255, 255, 255, 34 if dark else 78)
-                mid = QColor(255, 255, 255, 12 if dark else 28)
+                core = QColor(255, 255, 255, int(round((36 if dark else 80) * g_alpha)))
+                mid = QColor(255, 255, 255, int(round((14 if dark else 30) * g_alpha)))
             rg.setColorAt(0.0, core)
             rg.setColorAt(0.45, mid)
             rg.setColorAt(1.0, QColor(255, 255, 255, 0))
@@ -466,21 +493,21 @@ def paint_glass_surface(
 
     # 5. 顶部 1px 镜面高光线（Top Specular Hairline）
     if top_specular and rf.width() >= 12:
-        inset = max(4.0, rad * 0.72)
-        if rf.width() - inset * 2 > 4:
+        inset_sp = max(4.0, rad * 0.72)
+        if rf.width() - inset_sp * 2 > 4:
             spec_col = parse_color(
                 _token_or(dark, "glass_specular", "rgba(255,255,255,0.88)", "rgba(255,255,255,0.28)")
             )
             spec_edge = QColor(spec_col)
             spec_edge.setAlpha(0)
-            hg = QLinearGradient(rf.left() + inset, rf.top(), rf.right() - inset, rf.top())
+            hg = QLinearGradient(rf.left() + inset_sp, rf.top(), rf.right() - inset_sp, rf.top())
             hg.setColorAt(0.0, spec_edge)
             hg.setColorAt(0.22, spec_col)
             hg.setColorAt(0.78, spec_col)
             hg.setColorAt(1.0, spec_edge)
             painter.setPen(QPen(QBrush(hg), 1.0))
             y_line = rf.top() + 0.75
-            painter.drawLine(QPointF(rf.left() + inset, y_line), QPointF(rf.right() - inset, y_line))
+            painter.drawLine(QPointF(rf.left() + inset_sp, y_line), QPointF(rf.right() - inset_sp, y_line))
 
     painter.restore()
 
@@ -506,18 +533,18 @@ def paint_glass_surface(
         painter.drawRoundedRect(br, max(0.0, rad - 0.5), max(0.0, rad - 0.5))
 
         # 动态高光边缘（跟随光标的局部折射亮弧）
-        if cursor_pos is not None:
+        if cursor_pos is not None and g_alpha > 0.01:
             cp = QPointF(cursor_pos)
             if br.adjusted(-42, -42, 42, 42).contains(cp):
                 rim_r = max(72.0, min(160.0, max(br.width(), br.height()) * 0.45))
                 eg = QRadialGradient(cp, rim_r)
                 if accent_rgb is not None:
                     ar, ag, ab = accent_rgb
-                    eg.setColorAt(0.0, QColor(255, 255, 255, 210 if dark else 245))
-                    eg.setColorAt(0.35, QColor(ar, ag, ab, 140 if dark else 120))
+                    eg.setColorAt(0.0, QColor(255, 255, 255, int(round((215 if dark else 245) * g_alpha))))
+                    eg.setColorAt(0.35, QColor(ar, ag, ab, int(round((145 if dark else 125) * g_alpha))))
                 else:
-                    eg.setColorAt(0.0, QColor(255, 255, 255, 175 if dark else 225))
-                    eg.setColorAt(0.45, QColor(255, 255, 255, 55 if dark else 90))
+                    eg.setColorAt(0.0, QColor(255, 255, 255, int(round((180 if dark else 225) * g_alpha))))
+                    eg.setColorAt(0.45, QColor(255, 255, 255, int(round((58 if dark else 92) * g_alpha))))
                 eg.setColorAt(1.0, QColor(255, 255, 255, 0))
                 painter.setPen(QPen(QBrush(eg), max(1.0, rim_width + 0.3)))
                 painter.drawRoundedRect(br, max(0.0, rad - 0.5), max(0.0, rad - 0.5))
@@ -551,8 +578,218 @@ def apply_window_glass(widget: QWidget | None, dark: bool, *, backdrop: bool = F
         return False
 
 
+def patch_qfluent_stylesheet_manager() -> None:
+    """幂等修补 qfluentwidgets 的 StyleSheetManager：
+    1) 展平 StyleSheetCompose，根治反复 setThemeColor/setTheme 时的无限嵌套与栈溢出崩溃；
+    2) destroyed 回调改用 weakref，根治已关闭弹窗/窗口控件无法释放的强引用泄漏。
+    """
+    try:
+        from qfluentwidgets.common import style_sheet as _ss
+    except Exception:
+        return
+    if getattr(_ss.StyleSheetManager, "_adfilter_patched", False):
+        return
+
+    Compose = _ss.StyleSheetCompose
+    SSFile = _ss.StyleSheetFile
+    Custom = _ss.CustomStyleSheet
+    CustomWatcher = _ss.CustomStyleSheetWatcher
+    DirtyWatcher = _ss.DirtyStyleSheetWatcher
+
+    def _flatten(src):
+        out = []
+        if isinstance(src, Compose):
+            for item in getattr(src, "sources", ()):
+                out.extend(_flatten(item))
+        elif src is not None and not isinstance(src, Custom):
+            out.append(src)
+        return out
+
+    def _dedup(items):
+        res = []
+        for it in items:
+            if not any(it is old or (type(it) is type(old) and getattr(it, "filePath", None) is not None and it.filePath == old.filePath) for old in res):
+                res.append(it)
+        return res
+
+    def _safe_register(self, source, widget, reset=True):
+        if isinstance(source, str):
+            source = SSFile(source)
+        try:
+            existing = self.widgets.get(widget)
+        except RuntimeError:
+            return
+        if existing is not None and source is existing:
+            return
+        if existing is None:
+            wref = weakref.ref(widget)
+            def _on_destroyed(_obj=None, _mgr=self, _ref=wref):
+                w = _ref()
+                if w is not None:
+                    try:
+                        _mgr.widgets.pop(w, None)
+                    except (RuntimeError, KeyError, TypeError):
+                        pass
+            try:
+                widget.destroyed.connect(_on_destroyed)
+                widget.installEventFilter(CustomWatcher(widget))
+                widget.installEventFilter(DirtyWatcher(widget))
+            except RuntimeError:
+                return
+            self.widgets[widget] = Compose(_dedup(_flatten(source)) + [Custom(widget)])
+            return
+        base = [] if reset else _flatten(existing)
+        merged = _dedup(base + _flatten(source))
+        self.widgets[widget] = Compose(merged + [Custom(widget)])
+
+    def _safe_deregister(self, widget):
+        try:
+            self.widgets.pop(widget, None)
+        except (RuntimeError, KeyError, TypeError):
+            pass
+
+    _ss.StyleSheetManager.register = _safe_register
+    _ss.StyleSheetManager.deregister = _safe_deregister
+    _ss.StyleSheetManager._adfilter_patched = True
+
+
+def deregister_qfluent_tree(root: QWidget | None) -> None:
+    """安全注销宿主窗口及其全部子控件在 qfluentwidgets 样式表管理器中的登记。"""
+    if root is None:
+        return
+    try:
+        from qfluentwidgets.common import style_sheet as _ss
+        mgr = _ss.styleSheetManager
+    except Exception:
+        return
+    try:
+        children = list(root.findChildren(QWidget))
+    except RuntimeError:
+        children = []
+    for w in [root] + children:
+        try:
+            mgr.deregister(w)
+        except (RuntimeError, KeyError, TypeError):
+            continue
+
+
+def glass_menu_qss(dark: bool) -> str:
+    """生成统一 Apple 液态玻璃风格 QMenu QSS，适配全部右键与下拉菜单。"""
+    bg = _token_or(dark, "glass_elevated", "rgba(255,254,252,0.92)", "rgba(36,33,38,0.92)")
+    spec = _token_or(dark, "glass_specular_soft", "rgba(255,255,255,0.72)", "rgba(255,255,255,0.20)")
+    bdr = _token_or(dark, "border", "rgba(34,28,22,0.14)", "rgba(255,255,255,0.14)")
+    bdr_soft = _token_or(dark, "border_soft", "rgba(34,28,22,0.08)", "rgba(255,255,255,0.09)")
+    txt = _token_or(dark, "text", "#1D1B18", "#F5F2EE")
+    txt_dis = _token_or(dark, "text_3", "#827B72", "#7C7E8A")
+    sel_bg = _token_or(dark, "clay_fill", "rgba(200,90,52,0.12)", "rgba(232,128,88,0.20)")
+    accent = _token_or(dark, "clay", "#C85A34", "#E88058")
+    return (
+        f"QMenu {{ background: {bg};"
+        f" border-top: 1px solid {spec}; border-left: 1px solid {bdr};"
+        f" border-right: 1px solid {bdr}; border-bottom: 1px solid {bdr};"
+        f" border-radius: 10px; padding: 5px; color: {txt};"
+        f" font-family: 'Microsoft YaHei UI'; font-size: 12px; }}"
+        f"QMenu::item {{ padding: 6px 20px 6px 12px; border-radius: 7px; margin: 1px 0; background: transparent; }}"
+        f"QMenu::item:selected {{ background: {sel_bg}; color: {accent}; }}"
+        f"QMenu::item:disabled {{ color: {txt_dis}; background: transparent; }}"
+        f"QMenu::separator {{ height: 1px; background: {bdr_soft}; margin: 4px 8px; }}"
+    )
+
+
+class GlassPointerTracker(QObject):
+    """全局轻量光标高光追踪器：穿透子控件把鼠标位置实时同步给宿主窗口下所有 GlassPanel。"""
+
+    def __init__(self, window: QWidget):
+        super().__init__(window)
+        self._window = window
+        self._last_emit = 0.0
+        self._installed = False
+        qapp = QApplication.instance()
+        if qapp is not None:
+            qapp.installEventFilter(self)
+            self._installed = True
+        window.destroyed.connect(self.uninstall)
+
+    def uninstall(self, *_args):
+        if self._installed:
+            qapp = QApplication.instance()
+            if qapp is not None:
+                try:
+                    qapp.removeEventFilter(self)
+                except RuntimeError:
+                    pass
+            self._installed = False
+
+    def _clear_all(self):
+        win = self._window
+        if win is None:
+            return
+        try:
+            panels = win.findChildren(GlassPanel)
+        except RuntimeError:
+            return
+        for panel in panels:
+            try:
+                if panel._pointer_glow:
+                    panel.set_pointer_pos(None)
+            except RuntimeError:
+                continue
+
+    def _dispatch_global(self, global_pt: QPointF):
+        win = self._window
+        if win is None:
+            return
+        try:
+            if not win.isVisible():
+                return
+            panels = win.findChildren(GlassPanel)
+        except RuntimeError:
+            return
+        gp = global_pt.toPoint()
+        for panel in panels:
+            try:
+                if not panel._pointer_glow or not panel.isVisible():
+                    continue
+                local = panel.mapFromGlobal(gp)
+                if panel.rect().adjusted(-48, -48, 48, 48).contains(local):
+                    panel.set_pointer_pos(QPointF(local))
+                else:
+                    panel.set_pointer_pos(None)
+            except RuntimeError:
+                continue
+
+    def eventFilter(self, watched, event):
+        etype = event.type()
+        if etype == QEvent.MouseMove:
+            win = self._window
+            if win is None:
+                return False
+            if isinstance(watched, QWidget):
+                try:
+                    if watched.window() is not win:
+                        return False
+                except RuntimeError:
+                    return False
+                now = time.monotonic()
+                if now - self._last_emit >= 0.016:
+                    self._last_emit = now
+                    try:
+                        self._dispatch_global(event.globalPosition())
+                    except Exception:
+                        pass
+        elif etype in (QEvent.Leave, QEvent.WindowDeactivate):
+            if watched is self._window:
+                self._clear_all()
+        return False
+
+
+def install_pointer_tracker(window: QWidget) -> GlassPointerTracker:
+    """为指定主窗口安装全局光标动态高光追踪器（随窗口销毁自动卸载）。"""
+    return GlassPointerTracker(window)
+
+
 class GlassPanel(QWidget):
-    """通用交互式磨砂玻璃容器：支持光标追踪高光、镜面顶线与单向折射分隔边。"""
+    """通用交互式磨砂玻璃容器：支持跨子控件光标追踪高光、平滑淡入淡出、镜面顶线与双层折射分隔边。"""
 
     def __init__(
         self,
@@ -571,9 +808,45 @@ class GlassPanel(QWidget):
         self._top_specular = bool(top_specular)
         self._pointer_glow = bool(pointer_glow)
         self._cursor_pos: QPointF | None = None
+        self._glow_alpha = 0.0
+        self._glow_target = 0.0
+        self._glow_timer = QTimer(self)
+        self._glow_timer.setInterval(20)
+        self._glow_timer.timeout.connect(self._tick_glow)
         self.setAttribute(Qt.WA_StyledBackground, False)
         if self._pointer_glow:
             self.setMouseTracking(True)
+
+    def _tick_glow(self):
+        diff = self._glow_target - self._glow_alpha
+        if abs(diff) <= 0.04:
+            self._glow_alpha = self._glow_target
+            self._glow_timer.stop()
+            if self._glow_alpha <= 0.0:
+                self._cursor_pos = None
+        else:
+            self._glow_alpha += diff * 0.30
+        self.update()
+
+    def set_pointer_pos(self, pos: QPointF | None):
+        """外部追踪器或自身鼠标事件更新光标坐标，带平滑淡入/淡出过渡。"""
+        if not self._pointer_glow:
+            return
+        if pos is None:
+            if self._glow_target == 0.0 and self._cursor_pos is None:
+                return
+            self._glow_target = 0.0
+            if not self._glow_timer.isActive():
+                self._glow_timer.start()
+        else:
+            pt = QPointF(pos)
+            changed = (self._cursor_pos != pt) or (self._glow_target < 1.0)
+            self._cursor_pos = pt
+            self._glow_target = 1.0
+            if changed:
+                if self._glow_alpha < 1.0 and not self._glow_timer.isActive():
+                    self._glow_timer.start()
+                self.update()
 
     def _is_dark(self) -> bool:
         try:
@@ -602,14 +875,12 @@ class GlassPanel(QWidget):
 
     def mouseMoveEvent(self, event):
         if self._pointer_glow:
-            self._cursor_pos = event.position()
-            self.update()
+            self.set_pointer_pos(event.position())
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
-        if self._cursor_pos is not None:
-            self._cursor_pos = None
-            self.update()
+        if self._pointer_glow:
+            self.set_pointer_pos(None)
         super().leaveEvent(event)
 
     def paintEvent(self, _event):
@@ -631,10 +902,11 @@ class GlassPanel(QWidget):
                 cursor_pos=self._cursor_pos if self._pointer_glow else None,
                 accent_rgb=CDST.accent_rgb(dark),
                 draw_border=True,
+                glow_alpha=self._glow_alpha,
             )
             return
 
-        # 平面停靠条/栏：铺设半透明玻璃色 + 竖向光泽 + 顶部 1px 镜面高光 + 指针微光 + 单向折射边
+        # 平面停靠条/栏：铺设半透明玻璃色 + 竖向光泽 + 顶部 1px 镜面高光 + 指针微光 + 双层折射边
         p.fillRect(rf, self._role_fill(dark))
 
         sheen = QLinearGradient(rf.left(), rf.top(), rf.left(), rf.bottom())
@@ -648,29 +920,43 @@ class GlassPanel(QWidget):
             sheen.setColorAt(1.0, QColor(18, 22, 30, 8))
         p.fillRect(rf, QBrush(sheen))
 
-        if self._pointer_glow and self._cursor_pos is not None:
+        if self._pointer_glow and self._cursor_pos is not None and self._glow_alpha > 0.01:
+            ga = self._glow_alpha
             glow_r = max(110.0, min(220.0, max(rf.width(), rf.height()) * 0.45))
             rg = QRadialGradient(self._cursor_pos, glow_r)
             ar, ag, ab = CDST.accent_rgb(dark)
-            rg.setColorAt(0.0, QColor(255, 255, 255, 26 if dark else 64))
-            rg.setColorAt(0.48, QColor(ar, ag, ab, 16 if dark else 14))
+            rg.setColorAt(0.0, QColor(255, 255, 255, int(round((28 if dark else 66) * ga))))
+            rg.setColorAt(0.48, QColor(ar, ag, ab, int(round((18 if dark else 15) * ga))))
             rg.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.fillRect(rf, QBrush(rg))
 
+        spec = parse_color(
+            _token_or(dark, "glass_specular_soft", "rgba(255,255,255,0.68)", "rgba(255,255,255,0.14)")
+        )
+        inner_spec = QColor(spec)
+        inner_spec.setAlpha(int(round(spec.alpha() * (0.75 if not dark else 0.65))))
         if self._top_specular:
-            spec = parse_color(
-                _token_or(dark, "glass_specular_soft", "rgba(255,255,255,0.68)", "rgba(255,255,255,0.14)")
-            )
             p.setPen(QPen(spec, 1.0))
             p.drawLine(QPointF(rf.left(), rf.top() + 0.5), QPointF(rf.right(), rf.top() + 0.5))
 
         rim = parse_color(_token_or(dark, "border", "rgba(20,24,32,0.14)", "rgba(255,255,255,0.13)"))
-        p.setPen(QPen(rim, 1.0))
         if "top" in self._borders:
+            p.setPen(QPen(inner_spec, 1.0))
+            p.drawLine(QPointF(rf.left(), rf.top() + 1.5), QPointF(rf.right(), rf.top() + 1.5))
+            p.setPen(QPen(rim, 1.0))
             p.drawLine(QPointF(rf.left(), rf.top() + 0.5), QPointF(rf.right(), rf.top() + 0.5))
         if "bottom" in self._borders:
+            p.setPen(QPen(inner_spec, 1.0))
+            p.drawLine(QPointF(rf.left(), rf.bottom() - 1.5), QPointF(rf.right(), rf.bottom() - 1.5))
+            p.setPen(QPen(rim, 1.0))
             p.drawLine(QPointF(rf.left(), rf.bottom() - 0.5), QPointF(rf.right(), rf.bottom() - 0.5))
         if "left" in self._borders:
+            p.setPen(QPen(inner_spec, 1.0))
+            p.drawLine(QPointF(rf.left() + 1.5, rf.top()), QPointF(rf.left() + 1.5, rf.bottom()))
+            p.setPen(QPen(rim, 1.0))
             p.drawLine(QPointF(rf.left() + 0.5, rf.top()), QPointF(rf.left() + 0.5, rf.bottom()))
         if "right" in self._borders:
+            p.setPen(QPen(inner_spec, 1.0))
+            p.drawLine(QPointF(rf.right() - 1.5, rf.top()), QPointF(rf.right() - 1.5, rf.bottom()))
+            p.setPen(QPen(rim, 1.0))
             p.drawLine(QPointF(rf.right() - 0.5, rf.top()), QPointF(rf.right() - 0.5, rf.bottom()))

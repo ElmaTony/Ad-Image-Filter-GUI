@@ -2260,6 +2260,290 @@ class WorkbenchTests(unittest.TestCase):
         self.assertTrue(d_file.exists())
         self.assertEqual(d_file.read_bytes(), b'existing_dst_data')
 
+    def test_v111_1_glass_and_interaction_fixes(self):
+        from PySide6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QPointF
+        from PySide6.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QPainter, QPixmap
+        from PySide6.QtTest import QTest
+        import glass_engine as GE
+        from dialog_ui import AboutDialog
+
+        # 1) paint_glass_surface 有 backdrop_pix 时不再叠加二次不透明 fill_color（透光融合真实背景）
+        bp = QPixmap(120, 60)
+        bp.fill(QColor(24, 180, 96))
+        out = QImage(120, 60, QImage.Format_ARGB32_Premultiplied)
+        out.fill(QColor(0, 0, 0))
+        painter = QPainter(out)
+        GE.paint_glass_surface(
+            painter, out.rect(), False, radius=8.0,
+            fill_color=QColor(250, 20, 20, 255),  # 若被二次覆盖，中心将变成纯红
+            backdrop_pix=bp, top_specular=False, draw_border=False,
+        )
+        painter.end()
+        mid_c = out.pixelColor(60, 30)
+        self.assertGreater(mid_c.green(), 140)
+        self.assertLess(mid_c.red(), 100)
+
+        # 2) GlassPointerTracker 跨子控件同步高光 + glass_menu_qss 有效
+        self.assertIn('QMenu::item:selected', GE.glass_menu_qss(True))
+        self.assertIn('QMenu::item:selected', GE.glass_menu_qss(False))
+        child_btn = self.app.btn_add
+        gp = child_btn.mapToGlobal(child_btn.rect().center())
+        self.app._glass_tracker._dispatch_global(QPointF(gp))
+        self.assertIsNotNone(self.app.top_bar._cursor_pos)
+        self.app._glass_tracker._clear_all()
+        self.assertEqual(self.app.top_bar._glow_target, 0.0)
+
+        # 3) start_scan 重置 total_files（收集阶段不残留旧总数）
+        scan_dir = self.root / 'scan_reset_dir'
+        scan_dir.mkdir()
+        self.app._roots = [str(scan_dir)]
+        self.app.total_files = 999
+        orig_worker = af.scan_worker
+        gate = __import__('threading').Event()
+        def _blocked_worker(roots, cfg, enable, cache, out_q, cancel, pause=None):
+            gate.wait(2.0)
+            out_q.put(('cancelled', None))
+        with patch.object(af, 'scan_worker', _blocked_worker):
+            self.app.start_scan()
+            self.assertEqual(self.app.total_files, 0)
+            # 4) 扫描暂停且无 _current_file 时 FolderBar 仍显示「已暂停」
+            self.app._current_file = None
+            self.app.pause.set()
+            self.app.folder_bar.update_progress()
+            self.assertEqual(self.app.folder_bar.lbl_current.text(), '已暂停')
+            self.assertTrue(self.app.folder_bar.lbl_current.isVisible())
+            self.app.pause.clear()
+            gate.set()
+            self.pump(until=lambda: not self.app._scan_running(), timeout=5)
+        self.assertIs(af.scan_worker, orig_worker)
+
+        # 5) 重复移除已不存在的目录不重复弹 Toast
+        d_rm = self.root / 'dup_rm_dir'
+        d_rm.mkdir()
+        self.app._roots = [str(d_rm)]
+        toasts = []
+        orig_toast = self.app._toast
+        self.app._toast = lambda msg, ok=True: toasts.append((msg, ok))
+        try:
+            self.app.remove_folder(str(d_rm))
+            self.app.remove_folder(str(d_rm))
+        finally:
+            self.app._toast = orig_toast
+        self.assertEqual(len(toasts), 1)
+
+        # 6) _flush_rows 首批到达自动选中第 0 项
+        self.app.items = []
+        self.app.model.reset_items([])
+        self.app.refresh()
+        self.app._pending_rows = list(self.rows[:2])
+        self.app._flush_rows()
+        self.assertEqual(self.app.grid.currentIndex().row(), 0)
+
+        # 7) 框选拖拽途中不提前写入 checked
+        self.app.items = list(self.rows)
+        self.app.refresh()
+        self.app.clear_sel()
+        self.app._band_dragging = True
+        sm = self.app.grid.selectionModel()
+        sel = QItemSelection(self.app.model.index(0, 0), self.app.model.index(1, 0))
+        sm.select(sel, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+        self.assertEqual(len(self.app.checked), 0)
+        self.app._band_dragging = False
+        self.app.clear_sel()
+
+        # 8) 搜索框 Ctrl+Z 触发 ShortcutOverride 放行文本撤销
+        ov = QKeyEvent(QEvent.ShortcutOverride, Qt.Key_Z, Qt.ControlModifier)
+        handled = self.app._search_esc_filter.eventFilter(self.app.f_search, ov)
+        self.assertTrue(handled)
+        self.assertTrue(ov.isAccepted())
+
+        # 9) 「查看已选」态隐藏 ReviewCategories 滑块，退出后恢复
+        self.app.checked.add(self.rows[0]['path'])
+        self.app.set_selected_only(True)
+        self.pump(0.05)
+        self.assertFalse(self.app.verdict_tabs._indicator.isVisible())
+        self.assertFalse(any(b.isChecked() for b in self.app.verdict_tabs.buttons))
+        self.app.verdict_tabs._on_clicked(0)
+        self.pump(0.05)
+        self.assertFalse(self.app._selected_only)
+        self.assertTrue(self.app.verdict_tabs._indicator.isVisible())
+        self.assertTrue(self.app.verdict_tabs.buttons[0].isChecked())
+
+        # 10) Lightbox：普通筛选隐藏当前图自动切换 + scale<=1 拖拽不锁抓手 + Home 边界不重载
+        self.app.f_verdict.setCurrentIndex(0)
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.open_big()
+        lb = self.app._big_win
+        try:
+            self.assertTrue(self.pump(until=lambda: lb._pix is not None, timeout=5))
+            # rows[0] 是 ad，切到 suspect 分类后自动切至 rows[1]
+            self.app.f_verdict.setCurrentIndex(2)
+            self.pump(0.05)
+            self.assertEqual(lb.path, self.rows[1]['path'])
+            # scale == 1.0 时中央按下不进入平移拖拽
+            mid = QPointF(lb.width() / 2, lb.height() / 2)
+            lb.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, mid, mid, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+            self.assertIsNone(lb._drag_start)
+            # 已在首张按 Home 不重载
+            with patch.object(lb, '_load') as load_mock:
+                lb.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Home, Qt.NoModifier))
+                load_mock.assert_not_called()
+        finally:
+            if self.app._big_win is not None:
+                self.app._big_win.close()
+                self.pump(0.05)
+            self.app.f_verdict.setCurrentIndex(0)
+
+        # 11) ConfigDialog 关闭相似聚类清空主界面残留相似组 + 重复添加目录提示
+        self.app._apply_similar([[self.rows[0]['path'], self.rows[3]['path']]], update_status=False)
+        self.assertEqual(len(self.app.similar_groups), 1)
+        cd = self.app.build_config()
+        try:
+            cd_toasts = []
+            cd.show_toast = lambda txt, kind='ok': cd_toasts.append((txt, kind))
+            dup_dir = self.root / 'dup_cfg_dir'
+            dup_dir.mkdir()
+            with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(dup_dir)):
+                cd._add()
+                cd._add()
+            self.assertTrue(any('已在列表中' in t for t, _ in cd_toasts))
+            cd.cb_sim.setChecked(False)
+            self.assertTrue(cd.validate())
+            self.assertEqual(self.app.similar_groups, [])
+        finally:
+            cd.close()
+            cd.deleteLater()
+
+        # 12) RuleEditorLite 切页无重复提交、切到 tester 自动重算、删除按钮随选区联动
+        rd = self.app.build_rule_editor()
+        try:
+            rd.show()
+            self.qt.processEvents()
+            pg = rd._pages['filename_rules']
+            tbl = pg['table']
+            tbl.clearSelection()
+            tbl.setCurrentCell(-1, -1)
+            pg['sync_del']()
+            self.assertFalse(pg['btn_del'].isEnabled())
+            tbl.selectRow(0)
+            self.qt.processEvents()
+            self.assertTrue(pg['btn_del'].isEnabled())
+            with patch.object(rd, '_commit_all_edits', wraps=rd._commit_all_edits) as c_mock:
+                rd.navigation.setCurrentRow(1)
+                self.assertEqual(c_mock.call_count, 1)
+            rd.t_in.setPlainText('免费发布 关注我的频道 t.me/demo')
+            rd.navigation.setCurrentRow(3)
+            self.assertIn('广告', rd.t_out.toPlainText())
+        finally:
+            rd.close()
+            rd.deleteLater()
+
+        # 13) HistoryDialog / QuarantineDialog 搜索框 Esc 优先清空 + History Ctrl+C + 隔离区隐藏项提示
+        af.append_history(dict(time='2026-12-21 12:00:00', roots=['相册A'], total=12, hits=3, ad=2, suspect=1, error=0, duration=True))
+        hd = gui.HistoryDialog(self.app)
+        try:
+            hd.show()
+            self.qt.processEvents()
+            self.assertEqual(hd.table.item(0, 4).text(), 'True')
+            hd.search.setText('相册A')
+            hd.search.setFocus()
+            self.qt.processEvents()
+            hd._on_escape()
+            self.assertTrue(hd.isVisible())
+            self.assertEqual(hd.search.text(), '')
+            hd.table.selectRow(0)
+            hd.table.setCurrentCell(0, 0)
+            hd.eventFilter(hd.table, QKeyEvent(QEvent.KeyPress, Qt.Key_C, Qt.ControlModifier))
+            self.assertIn('相册A', QApplication.clipboard().text())
+            hd._on_escape()
+            self.assertFalse(hd.isVisible())
+        finally:
+            hd.close()
+            hd.deleteLater()
+
+        qh = self.root / 'q_hidden_hint'
+        qh.mkdir()
+        (qh / 'alpha.jpg').write_bytes(b'1')
+        (qh / 'beta.jpg').write_bytes(b'2')
+        (qh / 'manifest.json').write_text(json.dumps({'items': [
+            {'src': str(self.root / 'alpha.jpg'), 'dst': str(qh / 'alpha.jpg'), 'time': '2026-12-21 00:00:00'},
+            {'src': str(self.root / 'beta.jpg'), 'dst': str(qh / 'beta.jpg'), 'time': '2026-12-21 00:00:01'},
+        ]}), encoding='utf-8')
+        qd = gui.QuarantineDialog(self.app, qh)
+        try:
+            qd.show()
+            self.qt.processEvents()
+            qd.search.setText('alpha')
+            self.qt.processEvents()
+            self.assertEqual(qd.btn_ra.text(), '全部还原 (2)')
+            asks = []
+            orig_ask = self.app._ask
+            self.app._ask = lambda t, c: asks.append((t, c)) or False
+            try:
+                qd._restore_all()
+            finally:
+                self.app._ask = orig_ask
+            self.assertTrue(any('搜索隐藏的 1 项' in c for _, c in asks))
+        finally:
+            qd.close()
+            qd.deleteLater()
+
+        # 14) AboutDialog 切换主题同步超链接颜色
+        ab = AboutDialog(self.app, af.APP_VERSION)
+        try:
+            ab._last_link_info = ('https://github.com/ElmaTony/Ad-Image-Filter-GUI/releases', '查看新版发行页')
+            ab.update_link.show()
+            self.app.toggle_theme()
+            ab.refresh_custom_theme()
+            expected_col = gui.CDST.c(gui.isDarkTheme(), gui.CDSTT.clay)
+            self.assertIn(expected_col, ab.update_link.text())
+        finally:
+            ab.close()
+            ab.deleteLater()
+            if self.app.theme != 'light':
+                self.app.toggle_theme()
+
+        # 15) toggle_check 在搜索防抖未触发时，已过滤出的旧行不误勾新行，仍可见的项精准勾选
+        self.app.items = list(self.rows)
+        self.app.refresh()
+        self.app.clear_sel()
+        self.app.f_search.setText('Image_2')
+        self.app._search_timer.start()
+        target_p = self.rows[0]['path']
+        self.app.toggle_check(0)
+        self.assertNotIn(self.rows[2]['path'], self.app.checked)
+        self.assertNotIn(target_p, self.app.checked)
+        self.app.clear_filters()
+        self.app.f_search.setText('Image_')
+        self.app._search_timer.start()
+        self.app.toggle_check(0)
+        self.assertIn(target_p, self.app.checked)
+        self.app.clear_filters()
+        self.app.clear_sel()
+
+        # 16) qfluentwidgets 样式表管理器防嵌套崩溃与弱引用防泄漏
+        from qfluentwidgets.common import style_sheet as _ss
+        def _compose_depth(obj):
+            if isinstance(obj, _ss.StyleSheetCompose):
+                return 1 + max((_compose_depth(s) for s in obj.sources), default=0)
+            return 0
+        for _ in range(10):
+            gui.setThemeColor('#C85A34')
+        max_depth = max((_compose_depth(v) for v in _ss.styleSheetManager.widgets.values()), default=0)
+        self.assertLessEqual(max_depth, 1)
+        import gc, weakref
+        from PySide6.QtCore import QCoreApplication
+        tmp_dlg = gui.WorkbenchDialog(self.app)
+        tmp_refs = [weakref.ref(w) for w in [tmp_dlg] + list(tmp_dlg.findChildren(gui.QWidget))]
+        tmp_dlg.close()
+        tmp_dlg.deleteLater()
+        del tmp_dlg
+        self.qt.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        gc.collect()
+        mgr_keys = list(_ss.styleSheetManager.widgets.keys())
+        self.assertFalse(any((r() is not None and r() in mgr_keys) for r in tmp_refs))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
