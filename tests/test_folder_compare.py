@@ -1,0 +1,265 @@
+# -*- coding: utf-8 -*-
+"""高精准度多文件夹画质与内容对比引擎及界面回归测试（全独立临时目录）。"""
+import copy
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import ad_filter as af
+import folder_compare as fc
+
+
+def _make_rich_scene(w: int, h: int, seed: int) -> Image.Image:
+    """生成富含边缘、纹理、线条与色彩差异的合成写真/漫画测试图。"""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    base = np.zeros((h, w, 3), dtype=np.float32)
+    c1 = rng.integers(30, 210, size=3).astype(np.float32)
+    c2 = rng.integers(30, 210, size=3).astype(np.float32)
+    t = (xx / max(1, w) * 0.6 + yy / max(1, h) * 0.4)
+    for ch in range(3):
+        base[:, :, ch] = c1[ch] * (1.0 - t) + c2[ch] * t
+    # 细密网格纹理与几何线条（真实高清保留高频细节，缩放拉大后高频明显衰减）
+    pattern = np.sin(xx * (0.18 + (seed % 5) * 0.03)) * np.cos(yy * (0.14 + (seed % 7) * 0.02)) * 26.0
+    base += pattern[:, :, None]
+    base += rng.normal(0, 6.0, size=(h, w, 3))
+    im = Image.fromarray(np.clip(base, 0, 255).astype(np.uint8))
+    d = ImageDraw.Draw(im)
+    for k in range(14):
+        x0 = int(rng.integers(0, max(2, w - 80)))
+        y0 = int(rng.integers(0, max(2, h - 80)))
+        rw = int(rng.integers(30, max(40, w // 4)))
+        rh = int(rng.integers(30, max(40, h // 4)))
+        col = tuple(int(v) for v in rng.integers(10, 245, size=3))
+        if k % 3 == 0:
+            d.ellipse((x0, y0, x0 + rw, y0 + rh), fill=col, outline=(255, 255, 255), width=2)
+        elif k % 3 == 1:
+            d.rectangle((x0, y0, x0 + rw, y0 + rh), outline=col, width=3)
+        else:
+            d.line((x0, y0, x0 + rw, y0 + rh), fill=col, width=2)
+    return im
+
+
+class FolderCompareEngineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="ad_fc_test_")
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_true_hd_beats_compressed_and_fake_upscale(self):
+        dir_hd = self.root / "原画版"
+        dir_low = self.root / "压缩版"
+        dir_fake = self.root / "假高清拉伸版"
+        for d in (dir_hd, dir_low, dir_fake):
+            d.mkdir()
+
+        for i in range(6):
+            hd = _make_rich_scene(1200, 900, 100 + i * 17)
+            hd.save(dir_hd / f"orig_{i:02d}.png")
+            # 低清重度有损压缩版（改用不同文件名检验跨命名匹配）
+            low = hd.resize((600, 450), Image.Resampling.LANCZOS)
+            low.save(dir_low / f"page_{i + 1}.jpg", quality=32)
+            # 假高清拉伸版：先缩到 400×300 再双三次拉回 1600×1200（像素面积最大但高频信息丢失！）
+            fake = hd.resize((400, 300), Image.Resampling.LANCZOS).resize((1600, 1200), Image.Resampling.BICUBIC)
+            fake.save(dir_fake / f"upscaled_{i}.jpg", quality=92)
+
+        rep = fc.compare_folders(
+            [str(dir_hd), str(dir_low), str(dir_fake)],
+            options=fc.CompareOptions(sensitivity="standard", quality_mode="full", check_ads=True),
+        )
+        self.assertEqual(len(rep.matched_groups), 6)
+        self.assertEqual(rep.confidence_level, "high")
+        self.assertGreater(rep.overall_overlap, 0.95)
+        ranked = sorted(rep.folders, key=lambda s: s.rank)
+        # 必须由真实原画版夺冠，而不是像素更大的假高清拉伸版！
+        self.assertEqual(ranked[0].name, "原画版")
+        fake_summary = next(s for s in rep.folders if s.name == "假高清拉伸版")
+        self.assertGreaterEqual(fake_summary.upscale_count, 3)
+        self.assertTrue(any(w["code"] == "upscale_suspect" for w in rep.warnings))
+
+    def test_low_overlap_keeps_all_folders_and_warns(self):
+        d1 = self.root / "图集A"
+        d2 = self.root / "完全不同图集B"
+        d1.mkdir()
+        d2.mkdir()
+        for i in range(4):
+            _make_rich_scene(640, 480, 1 + i).save(d1 / f"a_{i}.jpg", quality=88)
+            _make_rich_scene(640, 480, 500 + i * 31).save(d2 / f"b_{i}.jpg", quality=88)
+        rep = fc.compare_folders([str(d1), str(d2)])
+        self.assertEqual(rep.confidence_level, "low")
+        self.assertLess(rep.overall_overlap, 0.30)
+        self.assertCountEqual(rep.recommended_indices, [0, 1])
+        self.assertTrue(any(w["code"] == "low_overlap" for w in rep.warnings))
+
+    def test_missing_pages_color_diff_internal_dup_corrupt_and_ads(self):
+        d_main = self.root / "高清主版"
+        d_alt = self.root / "黑白多一页版"
+        d_main.mkdir()
+        d_alt.mkdir()
+
+        for i in range(4):
+            im = _make_rich_scene(900, 650, 200 + i * 19)
+            im.save(d_main / f"{i + 1:03d}.png")
+            if i == 0:
+                # 转为黑白灰度版本测试色差检测
+                im.convert("L").convert("RGB").resize((720, 520), Image.Resampling.LANCZOS).save(d_alt / f"p{i + 1}.jpg", quality=75)
+            else:
+                # 加一点白边留白测试抗边框匹配
+                padded = Image.new("RGB", (980, 710), (255, 255, 255))
+                padded.paste(im, (40, 30))
+                padded.save(d_alt / f"p{i + 1}.jpg", quality=80)
+
+        # d_alt 额外独有页 + 内部重复 + 损坏图 + 广告文件名图片
+        extra = _make_rich_scene(800, 600, 999)
+        extra.save(d_alt / "special_bonus.jpg", quality=85)
+        extra.save(d_alt / "special_bonus_copy.jpg", quality=85)
+        (d_alt / "broken.jpg").write_bytes(b"corrupt data")
+        _make_rich_scene(800, 600, 777).save(d_alt / "推广图_banner.jpg", quality=80)
+
+        rep = fc.compare_folders([str(d_main), str(d_alt)], cfg=copy.deepcopy(af.DEFAULT_CONFIG))
+        alt_s = next(s for s in rep.folders if s.name == "黑白多一页版")
+        self.assertEqual(alt_s.corrupt_count, 1)
+        self.assertGreaterEqual(alt_s.internal_dup_pairs, 1)
+        self.assertGreaterEqual(alt_s.ad_count, 1)
+        self.assertGreaterEqual(alt_s.unique_non_ad_count, 1)
+        self.assertTrue(any(g.color_diff for g in rep.matched_groups))
+        self.assertTrue(any(w["code"] == "corrupt_files" for w in rep.warnings))
+        self.assertTrue(any(w["code"] == "missing_pages" for w in rep.warnings))
+
+    def test_copy_unique_and_report_exports_and_quarantine_restore(self):
+        d1 = self.root / "保留版"
+        d2 = self.root / "淘汰版"
+        qroot = self.root / "隔离区"
+        d1.mkdir()
+        d2.mkdir()
+        for i in range(3):
+            im = _make_rich_scene(900, 600, 300 + i * 11)
+            im.save(d1 / f"img_{i}.png")
+            im.resize((450, 300), Image.Resampling.LANCZOS).save(d2 / f"img_{i}.jpg", quality=40)
+        uniq = _make_rich_scene(800, 600, 888)
+        uniq.save(d2 / "img_0_extra.jpg", quality=85)
+        # 故意放同名文件检验不覆盖
+        uniq_same = d2 / "img_0.jpg"
+        rep = fc.compare_folders([str(d1), str(d2)])
+
+        # 导出三种报告
+        html_p = self.root / "report.html"
+        md_p = self.root / "report.md"
+        csv_p = self.root / "report.csv"
+        fc.export_report_html(rep, html_p)
+        fc.export_report_markdown(rep, md_p)
+        fc.export_report_csv(rep, csv_p)
+        self.assertIn("文件夹画质与内容对比报告", html_p.read_text(encoding="utf-8"))
+        self.assertIn("评分口径说明", md_p.read_text(encoding="utf-8"))
+        self.assertIn("文件夹汇总", csv_p.read_text(encoding="utf-8-sig"))
+
+        # 独有图补全复制不覆盖
+        u_recs = rep.unique_by_folder[1]
+        self.assertTrue(u_recs)
+        copied, errs = fc.copy_unique_images_to_folder(u_recs, d1)
+        self.assertEqual((copied, errs), (len(u_recs), []))
+        # 再次复制应自动重命名不覆盖
+        copied2, errs2 = fc.copy_unique_images_to_folder(u_recs, d1)
+        self.assertEqual((copied2, errs2), (len(u_recs), []))
+        self.assertTrue(any("_补全1" in p.name for p in d1.iterdir()))
+
+        # 整目录安全隔离与完整还原
+        done, derrs, ok = fc.dispose_folders([str(d2)], "quarantine", qroot, lambda _: None)
+        self.assertEqual((done, derrs, ok), (1, [], [str(d2)]))
+        self.assertTrue((qroot / "manifest.json").exists())
+        self.assertFalse(d2.exists())
+        restored, rerrs = af.restore_quarantine(qroot, lambda _: None)
+        self.assertGreaterEqual(restored, 4)
+        self.assertEqual(rerrs, [])
+        self.assertTrue(uniq_same.exists())
+
+        # 拒绝操作危险根目录
+        done_bad, errs_bad, _ = fc.dispose_folders([str(Path(self.root.anchor))], "delete", None, lambda _: None)
+        self.assertEqual(done_bad, 0)
+        self.assertTrue(errs_bad)
+
+
+class FolderCompareDialogUITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.qt = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        import ad_filter_gui as gui
+        self.gui = gui
+        self.temp = tempfile.TemporaryDirectory(prefix="ad_fc_ui_")
+        self.root = Path(self.temp.name)
+        self.names = ("CONFIG_PATH", "CACHE_PATH", "LOG_PATH", "HISTORY_PATH")
+        self.orig = [getattr(af, n) for n in self.names]
+        for n in self.names:
+            setattr(af, n, self.root / n.lower())
+        self.app = gui.App(copy.deepcopy(af.DEFAULT_CONFIG))
+        self.app._quarantine_override = self.root / "isolated"
+        self.app._toast = self.app._info = lambda *a, **k: None
+        self.app._ask = lambda *a, **k: True
+
+    def tearDown(self):
+        self.app.close()
+        self.qt.processEvents()
+        for n, v in zip(self.names, self.orig):
+            setattr(af, n, v)
+        self.temp.cleanup()
+
+    def _pump_until(self, cond, timeout=15):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            self.qt.processEvents()
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_compare_dialog_workflow_and_theme(self):
+        from compare_ui import FolderCompareDialog
+        d1 = self.root / "版本A_高清"
+        d2 = self.root / "版本B_压缩"
+        d1.mkdir()
+        d2.mkdir()
+        for i in range(3):
+            im = _make_rich_scene(960, 640, 400 + i * 23)
+            im.save(d1 / f"hd_{i}.png")
+            im.resize((480, 320), Image.Resampling.LANCZOS).save(d2 / f"cp_{i}.jpg", quality=35)
+
+        dlg = FolderCompareDialog(self.app, initial_dirs=[str(d1), str(d2)])
+        try:
+            dlg.show()
+            dlg.start_compare()
+            self.assertTrue(self._pump_until(lambda: dlg._report is not None, timeout=20))
+            self.assertEqual(dlg.overview_table.rowCount(), 2)
+            self.assertIn("版本A_高清", dlg.lbl_headline.text())
+            self.assertTrue(dlg.btn_export_rep.isEnabled())
+            # 切换 PK 视图与独有图视图
+            dlg.tabs.set_index(1)
+            self.assertTrue(self._pump_until(lambda: dlg.pk_canvas.pane_left._pix is not None, timeout=10))
+            dlg.pk_canvas.set_zoom(2.0)
+            self.assertAlmostEqual(dlg.pk_canvas.zoom, 2.0)
+            dlg.tabs.set_index(2)
+            # 深浅主题切换不崩溃
+            self.app.toggle_theme()
+            dlg.refresh_custom_theme()
+            self.qt.processEvents()
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

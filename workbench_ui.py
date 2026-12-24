@@ -373,9 +373,11 @@ def adapt_workbench(app):
     """缩放使用逻辑尺寸；窄窗保留扫描主动作，低频入口转入文字菜单。"""
     if not hasattr(app, 'disposal_controls'):
         return
-    compact = app.width() < 1180
-    for name in ('btn_history', 'btn_restore', 'btn_palette', 'btn_theme', 'btn_about'):
-        getattr(app, name).setVisible(not compact)
+    compact = app.width() < 1260
+    for name in ('btn_history', 'btn_compare', 'btn_restore', 'btn_palette', 'btn_theme', 'btn_about'):
+        btn = getattr(app, name, None)
+        if btn is not None:
+            btn.setVisible(not compact)
     app.btn_more_actions.setVisible(compact)
     narrow = app.width() < 1040
     if getattr(app, '_compact_disposal', None) != narrow:
@@ -431,6 +433,7 @@ def build_workbench(app):
         cls = PrimaryPushButton if primary else TransparentPushButton
         w = cls(icon, text, parent) if icon else cls(text, parent)
         w.setFixedHeight(32)
+        w.setFocusPolicy(Qt.NoFocus)
         w.clicked.connect(callback)
         setattr(app, name, w)
         return w
@@ -453,7 +456,8 @@ def build_workbench(app):
     tl.addWidget(app._vsep(top))
     tl.addWidget(button('btn_rules', '规则', app.open_rule_editor, top, FIF.EDIT))
     tl.addWidget(button('btn_cfg', '设置', app.open_config, top, FIF.SETTING))
-    tl.addWidget(button('btn_history', '历史', app.open_history, top, FIF.HISTORY))
+    tl.addWidget(button('btn_history', '扫描记录', app.open_history, top, FIF.HISTORY))
+    tl.addWidget(button('btn_compare', '画质对比', app.open_folder_compare, top, FIF.PHOTO))
     tl.addWidget(button('btn_restore', '隔离区', app.restore_ui, top, FIF.FOLDER))
     tl.addStretch(1)
     tl.addWidget(button('btn_palette', '命令', app.open_palette, top, FIF.SEARCH))
@@ -688,9 +692,11 @@ def build_workbench(app):
     app.btn_keep.clicked.connect(lambda: app.mark_current(False))
     for w in (app.btn_mark, app.btn_keep):
         w.setFixedHeight(32)
+        w.setFocusPolicy(Qt.NoFocus)
         actions.addWidget(w)
     app.btn_big = PushButton(FIF.ZOOM_IN, '大图', detail)
     app.btn_big.setFixedHeight(32)
+    app.btn_big.setFocusPolicy(Qt.NoFocus)
     app.btn_big.clicked.connect(app.open_big)
     actions.addWidget(app.btn_big)
     dv.addLayout(actions)

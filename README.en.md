@@ -32,9 +32,11 @@ Image archives and download batches often contain unwanted QR-code promos, socia
 ## Key Highlights
 
 - **100% Offline Multi-Channel Detection**: Combines QR decoding, local RapidOCR (ONNX Runtime) text recognition (with bright-stroke enhancement for semi-transparent watermarks), tall-image edge strip sampling, animated GIF/WebP frame sampling, dimension/aspect-ratio heuristics, and optional dHash similarity clustering—no cloud APIs or GPU required.
+- **Scan Records Center**: Dual-view history dialog (**Scan Batches** master-detail view + **Scanned Folders Ledger**) tracking full paths, per-folder counts, active channels, and disposal results across the latest 300 runs, with hit-status filters, single-record deletion, CSV export, and one-click send to scanning or quality comparison.
+- **Multi-Folder Quality & Content Compare**: Compare 2 or more image folders holding different quality editions of the same set (e.g., photo shoots or manga sources) using multi-fingerprint matching, scale-aligned sharpness scoring, suspected fake-upscale forensics, and missing-page/color/ad warnings; provides a decision overview, synchronized side-by-side zoom PK canvas, unique-image copy completion, HTML / Markdown / CSV export, and safe quarantine/recycle/delete execution.
 - **Explainable Evidence & Review-First Workflow**: Inspect image size and resolution, exact triggered rules, composite score, decoded QR/URL details, and OCR excerpts right in the detail pane, or filter by verdict (`Ad` / `Suspect` / `Error`) and specific reason.
-- **Safe & Reversible Actions**: Defaults to **Quarantine** instead of permanent deletion—cross-drive moves target `_广告隔离` on the drive root with a JSON manifest, write-ahead journal (`.ad-filter-journal.jsonl`), directory locking, one-click undo, and a dedicated Quarantine manager with keyword search, visible-only `Ctrl+A` selection, quick directory access, and selective restore.
-- **High-Throughput Scanning & Smart Caching**: Uses `os.scandir` directory traversal, bounded low-memory RGB decoding with EXIF orientation alignment, single-pass full-image OCR (avoiding redundant strip + full-image inference on standard images), tight-cropped bright-stroke watermark OCR, smoother streaming result and thumbnail loading, and a SQLite cache keyed by `(path, cfg_hash)` that automatically invalidates on rule changes and prunes stale entries.
+- **Safe & Reversible Actions**: Defaults to **Quarantine** instead of permanent deletion—cross-drive moves target `_广告隔离` on the drive root with a JSON manifest, write-ahead journal (`.ad-filter-journal.jsonl`), directory locking, one-click undo, and a dedicated Quarantine manager with keyword search, missing-entry cleanup, visible-only `Ctrl+A` selection, quick directory access, and selective restore.
+- **High-Throughput Scanning & Smart Caching**: Uses `os.scandir` directory traversal, bounded low-memory RGB decoding with EXIF orientation alignment, single-decode mid-section reuse on tall images, bright-background suppression for watermark checks, fast banner QR routing, and batched SQLite cache writes keyed by `(path, cfg_hash)` to speed up large albums without sacrificing accuracy.
 - **Apple Liquid Glass Workbench**: Redesigned on PySide6 and QFluentWidgets with real backdrop blur & refraction, four-source ambient lighting, top specular hairlines, global cursor-following highlights that track smoothly across child controls, unified translucent glass menus and dialogs, dual-specular sliding pill indicators, 4 refreshed palettes (**Liquid Porcelain** `atelier`, **Crystal Sky** `slate`, **Misty Jade** `sage`, **Interstellar Obsidian** `obsidian`), 3 card densities, an enhanced `Ctrl+K` command palette, and a zoomable Lightbox viewer.
 
 ## Detection Pipeline
@@ -171,6 +173,8 @@ This produces the single-file executable `广告图过滤.exe` in the repository
 ad-filter-gui/
 ├── ad_filter.py           # Scan engine: 4 detection channels, whitelist, edge/animated sampling, SQLite cache, quarantine & journal
 ├── ad_filter_gui.py       # Main GUI controller: thumbnail/display loaders, grid cards, Lightbox, Config/Rule/History/Quarantine dialogs
+├── folder_compare.py      # Folder compare engine: multi-fingerprint matching, scale-aligned sharpness, fake-upscale forensics, exports & disposal
+├── compare_ui.py          # Quality compare dialog: decision overview, synchronized side-by-side zoom PK canvas & unique-image review
 ├── workbench_ui.py        # Workbench layout & responsive adaptation: review filters, density switcher, typography setup
 ├── dialog_ui.py           # Dialog framework & dynamic theme sync: WorkbenchDialog, AboutDialog, NoticeDialog
 ├── glass_engine.py        # Optical glass engine: backdrop blur/refraction, ambient canvas, dynamic specular & native window styling
@@ -183,7 +187,7 @@ ad-filter-gui/
 ├── scripts/               # Versioning, PyInstaller packaging, and GitHub release scripts
 ├── tests/                 # Unit tests, accuracy/speed benchmarks, E2E tests, and UI pixel audit
 ├── docs/                  # Screenshots, workbench spec, and review/benchmark reports
-├── VERSION                # Current SemVer version string (e.g., 1.12.0)
+├── VERSION                # Current SemVer version string (e.g., 1.13.0)
 ├── FEATURE_INVENTORY.md   # Detailed feature inventory and module map
 ├── RELEASE_NOTES.md       # User-facing release notes
 └── AGENTS.md              # Repository packaging, test-isolation, and delivery rules

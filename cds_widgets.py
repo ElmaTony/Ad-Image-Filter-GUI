@@ -278,7 +278,7 @@ class CDSToast(QFrame):
         except RuntimeError:
             return
         bottom_safe = T.TOAST_MARGIN
-        for bar_name in ("bot", "footer", "log"):
+        for bar_name in ("bot", "footer", "decision_bar", "log"):
             bar = getattr(host, bar_name, None)
             if bar is not None:
                 try:
@@ -744,6 +744,11 @@ class CDSCommandPalette(QWidget):
             except RuntimeError:
                 pass
             return False
+        if event.type() == QEvent.WindowDeactivate and self.isVisible():
+            host = getattr(self, "_host", None)
+            if watched is self.window() or (host is not None and watched is host):
+                self.close()
+                return False
         if watched not in (self.edit, self.list, self.list.viewport()) and event.type() == QEvent.MouseButtonPress and self.isVisible():
             if isinstance(watched, QWidget):
                 if watched is self or self.isAncestorOf(watched):

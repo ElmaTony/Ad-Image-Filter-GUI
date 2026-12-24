@@ -649,6 +649,31 @@ class Cache:
         if need_prune:
             self.prune()
 
+    def put_batch(self, entries: list[tuple]):
+        """批量写入分析结果：(path, size, mtime, verdict, score, reasons, ocr_text, version)。"""
+        if not entries:
+            return
+        rows = [
+            (os.path.normcase(p), s, m, v, sc,
+             "[]" if not rs else json.dumps(rs, ensure_ascii=False),
+             ot, time.time(), ver)
+            for p, s, m, v, sc, rs, ot, ver in entries
+        ]
+        need_prune = False
+        with self.lock:
+            if self._closed:
+                return
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO results VALUES(?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            self._writes_since_prune += len(rows)
+            if self._writes_since_prune >= 2000:
+                self._writes_since_prune = 0
+                need_prune = True
+        if need_prune:
+            self.prune()
+
     def commit(self):
         with self.lock:
             if self._closed:
@@ -861,6 +886,31 @@ def _crop_bright_roi(dilated, pad: int = 32):
     return dilated
 
 
+def _strip_large_solid_bright(dilated, ksize: int = 41):
+    """剔除亮通二值图（0=亮笔画前景, 255=背景）中宽于 ksize 的大块连续实心亮白背景。
+    专治漫画白底/对话框/高光墙面导致的无效二次 OCR，完整保留细小半透明水印文字笔画。"""
+    import cv2
+    import numpy as np
+
+    h, w = dilated.shape[:2]
+    if min(h, w) < ksize:
+        return dilated
+    fg = (dilated == 0).astype(np.uint8)
+    sh, sw = max(1, h // 2), max(1, w // 2)
+    fg_s = cv2.resize(fg, (sw, sh), interpolation=cv2.INTER_AREA)
+    fg_bin = (fg_s > 0).astype(np.uint8)
+    k = max(3, (ksize // 2) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
+    opened = cv2.morphologyEx(fg_bin, cv2.MORPH_OPEN, kernel)
+    if not np.any(opened):
+        return dilated
+    solid = cv2.dilate(opened, np.ones((3, 3), dtype=np.uint8))
+    solid_full = cv2.resize(solid, (w, h), interpolation=cv2.INTER_NEAREST) > 0
+    cleaned = dilated.copy()
+    cleaned[solid_full] = 255
+    return cleaned
+
+
 def is_blank_image(img: Image.Image) -> bool:
     """只有每个 RGB 通道均完全一致时才跳过；稀疏文字和等亮度色差不能跳过。"""
     rgb = img if img.mode == 'RGB' else img.convert('RGB')
@@ -1020,8 +1070,10 @@ def _has_qr_structure(gray, corners) -> bool:
     quad = np.asarray(corners, dtype=np.float32).reshape(4, 2)
     if not np.isfinite(quad).all() or not cv2.isContourConvex(quad):
         return False
-    min_edge = np.linalg.norm(quad - np.roll(quad, 1, axis=0), axis=1).min()
-    if min_edge < 21:
+    edges = np.linalg.norm(quad - np.roll(quad, 1, axis=0), axis=1)
+    min_edge = float(edges.min())
+    max_edge = float(edges.max())
+    if min_edge < 21 or max_edge / max(min_edge, 1e-5) > 3.2:
         return False
     side = 354  # QR 最多 177×177 个模块，每个模块至少两点用于采样。
     target = np.float32([(0, 0), (side-1, 0), (side-1, side-1), (0, side-1)])
@@ -1076,6 +1128,8 @@ def detect_qr(img, *, retry_image=None) -> tuple[list[str], bool]:
         else:
             rgb = image if image.mode == "RGB" else image.convert("RGB")
             gray = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2GRAY)
+        if min(gray.shape[:2]) < 21:
+            return [], verified
         try:
             _, decoded, points, _ = detector.detectAndDecodeMulti(gray)
         except cv2.error:
@@ -1091,14 +1145,20 @@ def detect_qr(img, *, retry_image=None) -> tuple[list[str], bool]:
             return texts, True
         if points is None or not len(points):
             break
-        # 缩图识别出的候选若具备定位结构或尺寸过小（<100px），才在更大图上重试解码；
-        # 大尺寸非二维码矩形框（漫画分格/窗框）无需重复全图检测。
+        # 缩图识别出的候选若具备定位结构或尺寸过小（21<=min_edge<100 且边长比合法），才在更大图上重试解码；
+        # 大尺寸非二维码矩形框（漫画分格/窗框）或极端狭长假框（文字噪点）无需重复全图检测。
         has_small = False
         for corners in points:
             quad = np.asarray(corners, dtype=np.float32).reshape(4, 2)
-            if np.isfinite(quad).all():
-                if np.linalg.norm(quad - np.roll(quad, 1, axis=0), axis=1).min() < 100:
-                    has_small = True
+            if not np.isfinite(quad).all():
+                continue
+            edges = np.linalg.norm(quad - np.roll(quad, 1, axis=0), axis=1)
+            min_e = float(edges.min())
+            max_e = float(edges.max())
+            if min_e < 21 or max_e / max(min_e, 1e-5) > 3.2:
+                continue
+            if min_e < 100:
+                has_small = True
             if _has_qr_structure(gray, corners):
                 verified = True
         if pass_idx == 0 and not verified and not has_small:
@@ -1223,13 +1283,15 @@ def _bright_stroke_mask(rgb_arr, thr: int, vmax=None, vmin=None):
     return mask, vmax, vmin
 
 
-def _extract_frame_inputs(im: Image.Image, orient: int, max_dim: int, strip_ratio: float):
-    """从当前帧提取缩放整图；仅真正的竖长图才先转正切首尾高清拼图，普通大图走低内存降采样。"""
+def _extract_frame_inputs_with_mid(im: Image.Image, orient: int, max_dim: int, strip_ratio: float,
+                                   *, extract_mid: bool = False):
+    """从当前帧提取缩放整图；仅真正的竖长图才先转正切首尾高清拼图，按需顺手缓存居中段避免二次开文件解码。"""
     raw_w, raw_h = im.size
     eff_w, eff_h = (raw_h, raw_w) if orient in (5, 6, 7, 8) else (raw_w, raw_h)
     src = im
     transposed = False
     edge_combo = None
+    mid_part = None
     if eff_h > eff_w * 2.5 and eff_h > max_dim:
         src = _apply_orientation(im, orient)
         transposed = True
@@ -1244,14 +1306,29 @@ def _extract_frame_inputs(im: Image.Image, orient: int, max_dim: int, strip_rati
             edge_combo = Image.new("RGB", (cw, top_part.height + gap + bot_part.height), (255, 255, 255))
             edge_combo.paste(top_part, (0, 0))
             edge_combo.paste(bot_part, (0, top_part.height + gap))
+        if extract_mid and fw > 0 and fh > 0:
+            est_scale = 1100.0 / max(fw, fh)
+            if min(fw, fh) * est_scale < 220:
+                mid_h = min(fh, max(int(fw * 2.5), 1000))
+                y0 = max(0, (fh - mid_h) // 2)
+                y1 = min(fh, y0 + mid_h)
+                if y1 - y0 >= 24:
+                    mid_part = _decode_bounded_rgb(src.crop((0, y0, fw, y1)), max_dim, transpose_exif=False)
     img = _decode_bounded_rgb(src, max_dim, transpose_exif=(not transposed and orient != 1), orient=orient)
+    return img, edge_combo, mid_part
+
+
+def _extract_frame_inputs(im: Image.Image, orient: int, max_dim: int, strip_ratio: float):
+    """兼容既有双返回值签名：从当前帧提取缩放整图与可选头尾高清拼图。"""
+    img, edge_combo, _ = _extract_frame_inputs_with_mid(im, orient, max_dim, strip_ratio, extract_mid=False)
     return img, edge_combo
 
 
 def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                  _stat: tuple[int, float] | None = None,
                  _version: str | None = None,
-                 _skip_cache_get: bool = False) -> dict:
+                 _skip_cache_get: bool = False,
+                 _defer_cache_put: list | None = None) -> dict:
     """单图全流程分析。verdict: ad / suspect / clean / error"""
     path_str = str(path)
     if _stat is not None:
@@ -1298,6 +1375,7 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
     need_pixels = bool(enable.get("qr") or enable.get("ocr"))
     img = None
     edge_combo = None
+    mid_cached = None
     is_anim = False
     n_frames = 1
     orient = 1
@@ -1305,6 +1383,7 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
         opened = False
         max_dim = cfg["ocr"]["max_dim"]
         strip_ratio = cfg["ocr"]["strip_ratio"]
+        want_mid = bool(enable.get("ocr") and cfg["ocr"].get("full_image_if_nothing", False))
         try:
             with Image.open(path) as im:
                 opened = True
@@ -1324,7 +1403,9 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                         reasons.append({"type": "shape", "label": f"分辨率过小 {w}x{h}"})
                         verdict, score = "suspect", 20
                 if verdict == "clean" and need_pixels:
-                    img, edge_combo = _extract_frame_inputs(im, orient, max_dim, strip_ratio)
+                    img, edge_combo, mid_cached = _extract_frame_inputs_with_mid(
+                        im, orient, max_dim, strip_ratio, extract_mid=want_mid
+                    )
         except Exception as e:
             prefix = "读取失败" if (need_shape and not opened) else ("解码失败" if need_pixels else "读取失败")
             reasons.append({"type": "error", "label": f"{prefix} {e}"})
@@ -1357,88 +1438,8 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                 small_1100 = ImageOps.contain(frame_img, (1100, 1100)) if max(frame_img.size) > 1100 else frame_img
             return small_1100
 
-        if enable.get("qr"):
-            try:
-                import cv2
-                import numpy as np
-                qr_targets = [frame_img] + ([frame_edge] if frame_edge is not None else [])
-                all_texts: list[str] = []
-                link = None
-                structure = False
-                for qtarget in qr_targets:
-                    if qtarget.mode == "L":
-                        gray_arr = np.asarray(qtarget)
-                    else:
-                        gray_arr = cv2.cvtColor(_get_rgb_arr(qtarget), cv2.COLOR_RGB2GRAY)
-                    texts = decode_qr_texts(gray_arr)
-                    all_texts.extend(texts)
-                    link = _qr_link(texts)
-                    if link:
-                        break
-                    # 偏暗场景补充反色二维码解码（黑底白码）：仅在确有高亮像素时触发，避免纯暗图与纯黑底白字误耗算力
-                    sample = gray_arr[::4, ::4] if min(gray_arr.shape[:2]) >= 16 else gray_arr
-                    sample_mean = float(sample.mean()) if sample.size else 255.0
-                    bright_ratio = (float(np.count_nonzero(sample > 175)) / sample.size) if sample.size else 0.0
-                    dark_ratio = (float(np.count_nonzero(sample < 80)) / sample.size) if sample.size else 0.0
-                    is_dark_scene = bright_ratio >= 0.02 and (sample_mean < 115.0 or dark_ratio >= 0.25)
-                    inv_gray = None
-                    if is_dark_scene:
-                        inv_gray = 255 - gray_arr
-                        inv_texts = decode_qr_texts(inv_gray)
-                        all_texts.extend(inv_texts)
-                        link = _qr_link(inv_texts)
-                        if link:
-                            break
-                    gh, gw = gray_arr.shape[:2]
-                    if max(gh, gw) > 880:
-                        scale = 880.0 / max(gh, gw)
-                        qr_arr = cv2.resize(
-                            gray_arr,
-                            (max(1, int(round(gw * scale))), max(1, int(round(gh * scale)))),
-                            interpolation=cv2.INTER_AREA,
-                        )
-                    else:
-                        qr_arr = gray_arr
-                    decoded, st_hit = detect_qr(qr_arr, retry_image=gray_arr if qr_arr is not gray_arr else None)
-                    all_texts.extend(decoded)
-                    structure = structure or st_hit
-                    link = _qr_link(decoded)
-                    if link:
-                        break
-                    # 仅对高对比深暗且含明显亮块的图（可能藏白码）在正常检测未命中时尝试反色 OpenCV 检测兜底
-                    if inv_gray is not None and sample_mean < 95.0 and bright_ratio >= 0.05 and not decoded and not st_hit:
-                        if max(gh, gw) > 880:
-                            inv_small = cv2.resize(
-                                inv_gray,
-                                (qr_arr.shape[1], qr_arr.shape[0]),
-                                interpolation=cv2.INTER_AREA,
-                            )
-                        else:
-                            inv_small = inv_gray
-                        inv_dec, inv_st = detect_qr(
-                            inv_small,
-                            retry_image=inv_gray if inv_small is not inv_gray else None,
-                        )
-                        all_texts.extend(inv_dec)
-                        structure = structure or inv_st
-                        link = _qr_link(inv_dec)
-                        if link:
-                            break
-                all_texts = list(dict.fromkeys(t.strip() for t in all_texts if t and t.strip()))
-                if link:
-                    frame_reasons.append({"type": "qr", "label": f"二维码含链接 {link[:60]}"})
-                    verdict, score = "ad", 80
-                elif all_texts or structure:
-                    label = '二维码无链接内容' if all_texts else '疑似二维码图形（未能解码）'
-                    reason_item = {"type": "qr", "label": label}
-                    if all_texts:
-                        reason_item["detail"] = all_texts[0][:120]
-                    frame_reasons.append(reason_item)
-                    qr_suspect = True
-            except Exception:
-                pass
-
-        if verdict == "clean" and enable.get("ocr"):
+        def _run_ocr_channel():
+            nonlocal verdict, score, frame_ocr, frame_reasons
             try:
                 full_fallback = bool(cfg["ocr"]["full_image_if_nothing"])
                 already_full = False
@@ -1494,9 +1495,10 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                                 region_results[key] = []
                             else:
                                 dilated = _bright_dilated_array(mask)
+                                dilated = _strip_large_solid_bright(dilated)
                                 n_black = int(np.count_nonzero(dilated == 0))
                                 min_px = dilated.size * 0.0005
-                                # 膨胀后全白（仅剩孤立噪点）或几乎全黑（纯白底翻转）时无损跳过 OCR 推理
+                                # 剔除大块纯白背景后全白（仅剩孤立噪点/纯白纸）或几乎全黑时无损跳过 OCR 推理
                                 if n_black < min_px or n_black > dilated.size * 0.998:
                                     region_results[key] = []
                                 else:
@@ -1518,7 +1520,7 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                     if extra is None and frame_edge is not None:
                         fb = _get_1100()
                         if min(fb.size) < 220:
-                            # 竖长图整图缩到 1100 后短边过窄时，仅在首尾未达高分时按需从原图高清截取居中段
+                            # 竖长图整图缩到 1100 后短边过窄时，仅在首尾未达高分时使用已缓存或按需截取的居中段
                             if mid_loader is not None:
                                 extra = mid_loader()
                             if extra is None:
@@ -1541,9 +1543,134 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                 frame_reasons.append({"type": "error", "label": f"OCR失败 {e}"})
                 verdict, score = "error", 0
 
+        def _prepare_qr_targets():
+            if frame_edge is not None and min(frame_img.size) < 180:
+                return [frame_edge, frame_img]
+            return [frame_img] + ([frame_edge] if frame_edge is not None else [])
+
+        fw_f, fh_f = frame_img.size
+        is_thin_banner = (
+            enable.get("qr") and enable.get("ocr")
+            and frame_edge is None
+            and min(fw_f, fh_f) < 110
+            and max(fw_f, fh_f) / max(1, min(fw_f, fh_f)) >= 5.0
+        )
+        qr_pyzbar_done = []
+
+        if enable.get("qr"):
+            try:
+                import cv2
+                import numpy as np
+                qr_targets = _prepare_qr_targets()
+                all_texts: list[str] = []
+                link = None
+                structure = False
+                for qtarget in qr_targets:
+                    if qtarget.mode == "L":
+                        gray_arr = np.asarray(qtarget)
+                    else:
+                        gray_arr = cv2.cvtColor(_get_rgb_arr(qtarget), cv2.COLOR_RGB2GRAY)
+                    texts = decode_qr_texts(gray_arr)
+                    all_texts.extend(texts)
+                    link = _qr_link(texts)
+                    if link:
+                        break
+                    # 偏暗场景补充反色二维码解码（黑底白码）：仅在确有高亮像素时触发，避免纯暗图与纯黑底白字误耗算力
+                    sample = gray_arr[::4, ::4] if min(gray_arr.shape[:2]) >= 16 else gray_arr
+                    sample_mean = float(sample.mean()) if sample.size else 255.0
+                    bright_ratio = (float(np.count_nonzero(sample > 175)) / sample.size) if sample.size else 0.0
+                    dark_ratio = (float(np.count_nonzero(sample < 80)) / sample.size) if sample.size else 0.0
+                    is_dark_scene = bright_ratio >= 0.02 and (sample_mean < 115.0 or dark_ratio >= 0.25)
+                    inv_gray = None
+                    if is_dark_scene:
+                        inv_gray = 255 - gray_arr
+                        inv_texts = decode_qr_texts(inv_gray)
+                        all_texts.extend(inv_texts)
+                        link = _qr_link(inv_texts)
+                        if link:
+                            break
+                    if is_thin_banner:
+                        qr_pyzbar_done.append((gray_arr, inv_gray, sample_mean, bright_ratio))
+                        continue
+                    gh, gw = gray_arr.shape[:2]
+                    if max(gh, gw) > 880 and min(gh, gw) >= 120:
+                        scale = 880.0 / max(gh, gw)
+                        qr_arr = cv2.resize(
+                            gray_arr,
+                            (max(1, int(round(gw * scale))), max(1, int(round(gh * scale)))),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                    else:
+                        qr_arr = gray_arr
+                    decoded, st_hit = detect_qr(qr_arr, retry_image=gray_arr if qr_arr is not gray_arr else None)
+                    all_texts.extend(decoded)
+                    structure = structure or st_hit
+                    link = _qr_link(decoded)
+                    if link:
+                        break
+                    # 仅对高对比深暗且含明显亮块的图（可能藏白码）在正常检测未命中时尝试反色 OpenCV 检测兜底
+                    if inv_gray is not None and sample_mean < 95.0 and bright_ratio >= 0.05 and not decoded and not st_hit:
+                        if max(gh, gw) > 880 and min(gh, gw) >= 120:
+                            inv_small = cv2.resize(
+                                inv_gray,
+                                (qr_arr.shape[1], qr_arr.shape[0]),
+                                interpolation=cv2.INTER_AREA,
+                            )
+                        else:
+                            inv_small = inv_gray
+                        inv_dec, inv_st = detect_qr(
+                            inv_small,
+                            retry_image=inv_gray if inv_small is not inv_gray else None,
+                        )
+                        all_texts.extend(inv_dec)
+                        structure = structure or inv_st
+                        link = _qr_link(inv_dec)
+                        if link:
+                            break
+                if is_thin_banner and not link:
+                    # 短高横条图：先跑 OCR，若已达到广告高分直接跳过耗时的 OpenCV 二维码兜底；未达高分则照常补跑
+                    _run_ocr_channel()
+                    if verdict != "ad":
+                        for gray_arr, inv_gray, sample_mean, bright_ratio in qr_pyzbar_done:
+                            decoded, st_hit = detect_qr(gray_arr, retry_image=None)
+                            all_texts.extend(decoded)
+                            structure = structure or st_hit
+                            link = _qr_link(decoded)
+                            if link:
+                                break
+                            if inv_gray is not None and sample_mean < 95.0 and bright_ratio >= 0.05 and not decoded and not st_hit:
+                                inv_dec, inv_st = detect_qr(inv_gray, retry_image=None)
+                                all_texts.extend(inv_dec)
+                                structure = structure or inv_st
+                                link = _qr_link(inv_dec)
+                                if link:
+                                    break
+                        if link:
+                            # OCR 已命中但未达 ad，此处 QR 解出链接应升级为 ad（与原逻辑完全等价）
+                            frame_reasons[:] = [{"type": "qr", "label": f"二维码含链接 {link[:60]}"}] + frame_reasons
+                            verdict, score = "ad", 80
+                all_texts = list(dict.fromkeys(t.strip() for t in all_texts if t and t.strip()))
+                if link and not is_thin_banner:
+                    frame_reasons.append({"type": "qr", "label": f"二维码含链接 {link[:60]}"})
+                    verdict, score = "ad", 80
+                elif (all_texts or structure) and verdict != "ad":
+                    label = '二维码无链接内容' if all_texts else '疑似二维码图形（未能解码）'
+                    reason_item = {"type": "qr", "label": label}
+                    if all_texts:
+                        reason_item["detail"] = all_texts[0][:120]
+                    frame_reasons.append(reason_item)
+                    qr_suspect = True
+            except Exception:
+                pass
+
+        if verdict == "clean" and enable.get("ocr") and not is_thin_banner:
+            _run_ocr_channel()
+
         return qr_suspect, frame_reasons, frame_ocr
 
     def _load_tall_mid():
+        if mid_cached is not None:
+            return mid_cached
         try:
             with Image.open(path) as mid_im:
                 src_m = _apply_orientation(mid_im, orient) if orient != 1 else mid_im
@@ -1595,8 +1722,14 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
     result = {"path": path_str, "verdict": verdict, "score": score, "reasons": reasons,
               "ocr_text": ocr_text, "_stat": (size, mtime)}
     if verdict != "error":
-        cache.put(path_str, size, mtime, verdict, score, reasons, ocr_text, version)
+        if _defer_cache_put is not None:
+            _defer_cache_put.append((path_str, size, mtime, verdict, score, reasons, ocr_text, version))
+        else:
+            cache.put(path_str, size, mtime, verdict, score, reasons, ocr_text, version)
     return result
+
+
+_ORIG_ANALYZE_CODE = analyze_file.__code__
 
 
 # ---------------------------------------------------------------- 扫描编排
@@ -1978,6 +2111,21 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
     cur_lock = threading.Lock()
     last_cur_emit = [0.0]
 
+    pending_cache: list[tuple] = []
+    pending_cache_lock = threading.Lock()
+
+    def _flush_pending_cache(force: bool = False):
+        with pending_cache_lock:
+            if not pending_cache or (not force and len(pending_cache) < 32):
+                return
+            batch_rows = list(pending_cache)
+            pending_cache.clear()
+        try:
+            cache.put_batch(batch_rows)
+            cache.commit()
+        except Exception:
+            pass
+
     def _analyze(p_):
         p_str = str(p_)
         try:
@@ -1991,6 +2139,17 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
                 out_q.put(("current", (file_root.get(p_str), Path(p_).name)))
         except Exception:
             pass
+        # 仅当 analyze_file 未被外部测试 monkeypatch 替换时才传内部批量缓存参数
+        if getattr(analyze_file, "__code__", None) is _ORIG_ANALYZE_CODE:
+            local_buf: list[tuple] = []
+            res = analyze_file(p_, cfg, cache, enable, stat_by_path.get(p_str), sig, True, local_buf)
+            if local_buf:
+                with pending_cache_lock:
+                    pending_cache.extend(local_buf)
+                    should_flush = len(pending_cache) >= 32
+                if should_flush:
+                    _flush_pending_cache(force=True)
+            return res
         return analyze_file(p_, cfg, cache, enable, stat_by_path.get(p_str), sig, True)
 
     with _limit_cv2_threads(workers >= 2):
@@ -2011,6 +2170,7 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
                         futs[ex.submit(_analyze, p_)] = p_
                 if not futs:
                     if not paused_committed:
+                        _flush_pending_cache(force=True)
                         cache.commit()  # 暂停期间主动释放写事务锁，避免阻塞其他进程
                         paused_committed = True
                     cancel.wait(.05)
@@ -2036,6 +2196,7 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
                         batch_dirty_roots.add(r_key)
                     batch_progressed = True
                     if done % 50 == 0:
+                        _flush_pending_cache(force=True)
                         cache.commit()  # 中途退出/崩溃时少丢缓存
                     if cancel.is_set():
                         cancelled_scan = True
@@ -2046,6 +2207,7 @@ def _scan_worker(roots, cfg, enable, cache, out_q, cancel, pause):
                         out_q.put(("folder_progress", (dr, folder_done[dr], folder_total[dr])))
         finally:
             ex.shutdown(wait=True, cancel_futures=True)
+    _flush_pending_cache(force=True)
     cache.commit()
     if cancelled_scan or cancel.is_set():
         out_q.put(('cancelled', None))
@@ -2521,8 +2683,14 @@ def restore_quarantine(quarantine_root: Path, log_fn) -> tuple[int, list[str]]:
 _HISTORY_LOCK = threading.Lock()
 
 
-def append_history(entry: dict, keep: int = 100) -> None:
-    """追加一条扫描历史（时间/根/总数/命中/耗时），最多保留 keep 条。"""
+def save_history(records: list[dict]) -> None:
+    """原子覆盖保存扫描历史。"""
+    with _HISTORY_LOCK:
+        _write_json_atomic(HISTORY_PATH, list(records))
+
+
+def append_history(entry: dict, keep: int = 300) -> None:
+    """追加一条扫描历史（时间/根/完整路径/分目录统计/总数/命中/耗时/处置），最多保留 keep 条。"""
     with _HISTORY_LOCK:
         try:
             hist = load_history()
@@ -2531,6 +2699,169 @@ def append_history(entry: dict, keep: int = 100) -> None:
             _write_json_atomic(HISTORY_PATH, trimmed)
         except Exception:
             pass
+
+
+def delete_history_records(ids_or_indices) -> int:
+    """按记录 id 集合（优先）或倒序位置索引集合删除指定扫描历史。返回实际删除数。"""
+    targets = list(ids_or_indices or [])
+    if not targets:
+        return 0
+    with _HISTORY_LOCK:
+        hist = load_history()
+        id_set = {str(x) for x in targets if isinstance(x, str) and x}
+        idx_set = {x for x in targets if isinstance(x, int) and not isinstance(x, bool)}
+        kept = []
+        removed = 0
+        for i, rec in enumerate(hist):
+            rid = str(rec.get("id", "")) if isinstance(rec, dict) else ""
+            if (rid and rid in id_set) or (i in idx_set):
+                removed += 1
+            else:
+                kept.append(rec)
+        if removed:
+            _write_json_atomic(HISTORY_PATH, kept)
+        return removed
+
+
+def update_history_disposal(record_id: str, mode: str, count: int) -> bool:
+    """原子回写指定扫描记录的处置数量统计。"""
+    if not record_id or count <= 0 or mode not in ("quarantine", "recycle", "delete"):
+        return False
+    with _HISTORY_LOCK:
+        try:
+            hist = load_history()
+            updated = False
+            for rec in reversed(hist):
+                if isinstance(rec, dict) and rec.get("id") == record_id:
+                    disp = rec.get("disposed")
+                    if not isinstance(disp, dict):
+                        disp = {"quarantine": 0, "recycle": 0, "delete": 0}
+                    disp[mode] = int(disp.get(mode, 0) or 0) + int(count)
+                    rec["disposed"] = disp
+                    updated = True
+                    break
+            if updated:
+                _write_json_atomic(HISTORY_PATH, hist)
+            return updated
+        except Exception:
+            return False
+
+
+def aggregate_history_folders(records: list[dict]) -> list[dict]:
+    """从扫描历史聚合出「已扫描文件夹台账」（兼容仅含短名的早期记录）。"""
+    agg: dict[str, dict] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        rtime = str(rec.get("time", "") or "")
+        disp = rec.get("disposed") if isinstance(rec.get("disposed"), dict) else {}
+        disp_sum = sum(int(disp.get(k, 0) or 0) for k in ("quarantine", "recycle", "delete"))
+        fstats = rec.get("folder_stats")
+        if isinstance(fstats, list) and fstats:
+            single_root = len(fstats) == 1
+            for fs in fstats:
+                if not isinstance(fs, dict):
+                    continue
+                fp = str(fs.get("path", "") or "").strip()
+                name = str(fs.get("name", "") or (Path(fp).name if fp else ""))
+                has_full = bool(fp and Path(fp).is_absolute())
+                key = ("p:" + os.path.normcase(_norm_root(fp))) if has_full else ("n:" + name.casefold())
+                slot = agg.get(key)
+                if slot is None:
+                    exists = False
+                    if has_full:
+                        try:
+                            exists = Path(fp).is_dir()
+                        except OSError:
+                            exists = False
+                    slot = {
+                        "path": _norm_root(fp) if has_full else "",
+                        "name": name or fp,
+                        "has_full_path": has_full,
+                        "exists": exists,
+                        "scan_count": 0,
+                        "last_time": "",
+                        "last_total": 0,
+                        "last_hits": 0,
+                        "last_ad": 0,
+                        "last_suspect": 0,
+                        "last_error": 0,
+                        "total_scanned": 0,
+                        "total_hits": 0,
+                        "total_disposed": 0,
+                    }
+                    agg[key] = slot
+                ftotal = int(fs.get("total", 0) or 0)
+                fhits = int(fs.get("hits", 0) or 0)
+                fad = int(fs.get("ad", 0) or 0)
+                fsu = int(fs.get("suspect", 0) or 0)
+                fer = int(fs.get("error", 0) or 0)
+                slot["scan_count"] += 1
+                slot["total_scanned"] += ftotal
+                slot["total_hits"] += fhits
+                if single_root:
+                    slot["total_disposed"] += disp_sum
+                if rtime >= slot["last_time"]:
+                    slot["last_time"] = rtime
+                    slot["last_total"] = ftotal
+                    slot["last_hits"] = fhits
+                    slot["last_ad"] = fad
+                    slot["last_suspect"] = fsu
+                    slot["last_error"] = fer
+            continue
+        root_paths = rec.get("root_paths") if isinstance(rec.get("root_paths"), list) else []
+        root_names = rec.get("roots") if isinstance(rec.get("roots"), list) else []
+        items_src = root_paths if root_paths else root_names
+        single = len(items_src) == 1
+        for i, raw in enumerate(items_src):
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            has_full = bool(root_paths and Path(text).is_absolute())
+            name = (str(root_names[i]) if i < len(root_names) and root_names[i] else Path(text).name) if has_full else text
+            key = ("p:" + os.path.normcase(_norm_root(text))) if has_full else ("n:" + name.casefold())
+            slot = agg.get(key)
+            if slot is None:
+                exists = False
+                if has_full:
+                    try:
+                        exists = Path(text).is_dir()
+                    except OSError:
+                        exists = False
+                slot = {
+                    "path": _norm_root(text) if has_full else "",
+                    "name": name or text,
+                    "has_full_path": has_full,
+                    "exists": exists,
+                    "scan_count": 0,
+                    "last_time": "",
+                    "last_total": 0,
+                    "last_hits": 0,
+                    "last_ad": 0,
+                    "last_suspect": 0,
+                    "last_error": 0,
+                    "total_scanned": 0,
+                    "total_hits": 0,
+                    "total_disposed": 0,
+                }
+                agg[key] = slot
+            slot["scan_count"] += 1
+            if single:
+                tot = int(rec.get("total", 0) or 0) if isinstance(rec.get("total"), (int, float)) else 0
+                hits = int(rec.get("hits", 0) or 0) if isinstance(rec.get("hits"), (int, float)) else 0
+                slot["total_scanned"] += tot
+                slot["total_hits"] += hits
+                slot["total_disposed"] += disp_sum
+                if rtime >= slot["last_time"]:
+                    slot["last_time"] = rtime
+                    slot["last_total"] = tot
+                    slot["last_hits"] = hits
+                    slot["last_ad"] = int(rec.get("ad", 0) or 0)
+                    slot["last_suspect"] = int(rec.get("suspect", 0) or 0)
+                    slot["last_error"] = int(rec.get("error", 0) or 0)
+            elif rtime >= slot["last_time"]:
+                slot["last_time"] = rtime
+    return sorted(agg.values(), key=lambda x: (x["last_time"], x["scan_count"]), reverse=True)
 
 
 def load_history() -> list[dict]:
@@ -2745,11 +3076,14 @@ _POPCOUNT_U8 = None
 
 
 def cluster_similar(paths: list[str], threshold: int = 6, cache: Cache | None = None,
-                    *, stats: dict[str, tuple[int, float]] | None = None) -> list[list[str]]:
+                    *, stats: dict[str, tuple[int, float]] | None = None,
+                    cancel: threading.Event | None = None) -> list[list[str]]:
     """贪心代表聚类：与已有组代表指纹距离 ≤ 阈值入组，否则自成新组。
     只返回成员 ≥2 的组。贪心代表法不传递合并，避免链式漂移把不相似的串到一起。"""
     from concurrent.futures import ThreadPoolExecutor
 
+    if cancel is not None and cancel.is_set():
+        return []
     unique_paths: list[str] = []
     seen: set[str] = set()
     for p in paths:
@@ -2760,11 +3094,18 @@ def cluster_similar(paths: list[str], threshold: int = 6, cache: Cache | None = 
     if len(unique_paths) < 2:
         return []
 
+    def _dhash_cancelable(p_):
+        if cancel is not None and cancel.is_set():
+            return None
+        return dhash_bits(Path(p_), None)
+
     hash_map: dict[str, int | None] = {}
     if cache is not None:
         infos: list[tuple[str, int, float]] = []
         stat_map: dict[str, tuple[int, float]] = {}
         for p in unique_paths:
+            if cancel is not None and cancel.is_set():
+                return []
             known = stats.get(p) if stats else None
             if known is not None:
                 p_str = str(Path(p))
@@ -2792,9 +3133,11 @@ def cluster_similar(paths: list[str], threshold: int = 6, cache: Cache | None = 
             workers = min(len(missing), os.cpu_count() or 4, 8)
             if workers >= 2 and len(missing) >= 4:
                 with ThreadPoolExecutor(max_workers=workers) as ex:
-                    computed = list(ex.map(lambda p_: dhash_bits(Path(p_), None), missing))
+                    computed = list(ex.map(_dhash_cancelable, missing))
             else:
-                computed = [dhash_bits(Path(p_), None) for p_ in missing]
+                computed = [_dhash_cancelable(p_) for p_ in missing]
+            if cancel is not None and cancel.is_set():
+                return []
             to_store: list[tuple[str, int, float, int]] = []
             for p, h in zip(missing, computed):
                 hash_map[p] = h
@@ -2807,11 +3150,15 @@ def cluster_similar(paths: list[str], threshold: int = 6, cache: Cache | None = 
         workers = min(len(unique_paths), os.cpu_count() or 4, 8)
         if workers >= 2 and len(unique_paths) >= 4:
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                computed = list(ex.map(lambda p_: dhash_bits(Path(p_), None), unique_paths))
+                computed = list(ex.map(_dhash_cancelable, unique_paths))
+            if cancel is not None and cancel.is_set():
+                return []
             for p, h in zip(unique_paths, computed):
                 hash_map[p] = h
         else:
             for p in unique_paths:
+                if cancel is not None and cancel.is_set():
+                    return []
                 hash_map[p] = dhash_bits(Path(p), None)
 
     groups: list[tuple[int, list[str]]] = []
@@ -2830,7 +3177,9 @@ def cluster_similar(paths: list[str], threshold: int = 6, cache: Cache | None = 
         reps_cap = min(max(64, len(unique_paths)), 1024)
         reps_np = np.empty(reps_cap, dtype=np.uint64)
 
-    for p in unique_paths:
+    for idx_p, p in enumerate(unique_paths):
+        if idx_p and idx_p % 512 == 0 and cancel is not None and cancel.is_set():
+            return []
         h = hash_map.get(p)
         if h is None:
             continue

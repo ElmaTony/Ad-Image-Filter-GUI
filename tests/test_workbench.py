@@ -2854,6 +2854,166 @@ class WorkbenchTests(unittest.TestCase):
         tracker._clear_all()
         self.assertEqual(self.app.top_bar._glow_target, 0.0)
 
+    def test_v113_fixes_history_center_and_compare_entry(self):
+        import queue as _q
+        import threading as _th
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtCore import QEvent
+
+        # 1) BUG-01: 非输入操作按钮 NoFocus 且主窗 keyPressEvent 支持 Space/Enter
+        for btn_name in ('btn_prev', 'btn_next', 'btn_mark', 'btn_keep', 'btn_big', 'btn_all', 'btn_compare', 'btn_history'):
+            self.assertEqual(getattr(self.app, btn_name).focusPolicy(), Qt.NoFocus, btn_name)
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.clear_sel()
+        self.app.setFocus()
+        self.app.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Space, Qt.NoModifier))
+        self.assertIn(self.rows[0]['path'], self.app.checked)
+        self.app.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
+        self.assertIsNotNone(self.app._big_win)
+        if self.app._big_win is not None:
+            # 2) BUG-05: Lightbox 纯净模式提示倒计时 + contextMenuEvent
+            self.app._big_win.toggle_controls()
+            self.assertGreater(self.app._big_win._clean_hint_until, time.monotonic())
+            self.assertTrue(hasattr(self.app._big_win, 'contextMenuEvent'))
+            self.app._big_win.close()
+            self.qt.processEvents()
+
+        # 3) BUG-02: step() 立即刷清防抖搜索
+        self.app.f_search.setText('Image_2')
+        self.app._search_timer.start()
+        self.app.step(1)
+        self.assertEqual(len(self.app.model.items), 1)
+        self.app.clear_filters()
+
+        # 4) BUG-06: 配置缺省 ocr.enabled 与 DEFAULT_CONFIG 一致
+        self.assertFalse(af.DEFAULT_CONFIG['ocr']['enabled'])
+        dlg_cfg = gui.ConfigDialog(self.app, {'ocr': {}, 'qr': {}, 'phash': {}, 'shape': {}})
+        try:
+            self.assertFalse(dlg_cfg.cb_ocr.isChecked())
+        finally:
+            dlg_cfg.close()
+            dlg_cfg.deleteLater()
+
+        # 5) BUG-08: RuleEditorLite score_high_override 与恢复默认清错横幅
+        rd = self.app.build_rule_editor(score_high_override=12.0)
+        try:
+            rd._err_banner.setText('测试错误')
+            rd._err_banner.show()
+            rd.t_in.setPlainText('t.me/demo 免费发布')
+            rd._run_test()
+            self.assertIn('12', rd.t_out.toPlainText())
+            self.assertIn('疑似', rd.t_out.toPlainText())
+            orig_ask = self.app._ask
+            self.app._ask = lambda *a, **k: True
+            try:
+                rd._reset_rule_page(rd._pages['filename_rules']['table'], False, '文件名规则', 'filename_rules')
+            finally:
+                self.app._ask = orig_ask
+            self.assertFalse(rd._err_banner.isVisible())
+        finally:
+            rd.close()
+            rd.deleteLater()
+
+        # 6) BUG-09: FolderBar.build_more() 空目录隐藏表格
+        self.app._roots = []
+        md = self.app.folder_bar.build_more()
+        try:
+            md.show()
+            self.qt.processEvents()
+            self.assertFalse(md.table.isVisible())
+            self.assertTrue(md.empty_label.isVisible())
+        finally:
+            md.close()
+            md.deleteLater()
+
+        # 7) BUG-10: QuarantineDialog 清理失效记录
+        q_miss = self.root / 'q_missing'
+        q_miss.mkdir()
+        (q_miss / 'manifest.json').write_text(
+            json.dumps({'items': [{'src': str(self.root / 'gone.jpg'), 'dst': str(q_miss / 'gone.jpg'), 'time': '2026-01-01'}]}),
+            encoding='utf-8',
+        )
+        qd = gui.QuarantineDialog(self.app, q_miss)
+        self.app._qdlg = qd
+        try:
+            self.assertTrue(qd.btn_clean_missing.isEnabled())
+            qd._clean_missing()
+            self.assertTrue(self.pump(until=lambda: not self.app._file_busy))
+            self.assertEqual(qd.table.rowCount(), 0)
+            self.assertFalse(qd.btn_clean_missing.isEnabled())
+        finally:
+            self.app._qdlg = None
+            qd.close()
+            qd.deleteLater()
+
+        # 8) BUG-11: CDSCommandPalette 宿主失焦自动关闭
+        self.app.open_palette()
+        pal = self.app._palette
+        self.assertTrue(pal.isVisible())
+        pal.eventFilter(self.app, QEvent(QEvent.WindowDeactivate))
+        self.assertFalse(pal.isVisible())
+
+        # 9) BUG-12 & _GenQueue clean 过滤
+        ev = _th.Event()
+        ev.set()
+        self.assertEqual(af.cluster_similar([self.rows[0]['path'], self.rows[1]['path']], cancel=ev), [])
+        base_q = _q.Queue()
+        clean_counts = {}
+        gq = gui._GenQueue(base_q, 1, lambda: 1, roots_norm=[str(self.root)], clean_counts=clean_counts, clean_lock=_th.Lock())
+        gq.put(('item', {'path': self.rows[0]['path'], 'verdict': 'clean'}))
+        gq.put(('item', {'path': self.rows[1]['path'], 'verdict': 'ad'}))
+        self.assertEqual(base_q.qsize(), 1)
+        self.assertEqual(sum(clean_counts.values()), 1)
+
+        # 10) HistoryDialog 双视图、处置回写、删除单条、文件夹台账聚合
+        d1 = self.root / 'hist_album_a'
+        d2 = self.root / 'hist_album_b'
+        d1.mkdir()
+        d2.mkdir()
+        af.save_history([])
+        af.append_history({
+            'id': 'rec_001',
+            'time': '2026-12-25 10:00:00',
+            'roots': ['hist_album_a', 'hist_album_b'],
+            'root_paths': [str(d1), str(d2)],
+            'folder_stats': [
+                {'path': str(d1), 'name': 'hist_album_a', 'total': 20, 'hits': 2, 'ad': 2, 'suspect': 0, 'error': 0, 'clean': 18},
+                {'path': str(d2), 'name': 'hist_album_b', 'total': 30, 'hits': 1, 'ad': 0, 'suspect': 1, 'error': 0, 'clean': 29},
+            ],
+            'total': 50, 'cached': 10, 'hits': 3, 'ad': 2, 'suspect': 1, 'error': 0,
+            'enable': {'filename': True, 'shape': True, 'qr': True, 'ocr': False},
+            'disposed': {'quarantine': 0, 'recycle': 0, 'delete': 0},
+            'hit_samples': [{'path': self.rows[0]['path'], 'verdict': 'ad', 'score': 99, 'reason': '测试广告'}],
+            'duration': 12.3,
+        })
+        self.assertTrue(af.update_history_disposal('rec_001', 'quarantine', 2))
+        hd = gui.HistoryDialog(self.app)
+        try:
+            self.assertEqual(hd.table.rowCount(), 1)
+            self.assertIn('2 个', hd._kpi_labels['folders'][1].text())
+            hd.view_tabs.set_index(1)
+            self.assertEqual(hd.folder_table.rowCount(), 2)
+            hd.folder_table.selectAll()
+            hd._sync_ledger_buttons()
+            self.assertTrue(hd.btn_fld_compare.isEnabled())
+            # 切回批次页删除该记录
+            hd.view_tabs.set_index(0)
+            hd.table.selectRow(0)
+            hd._delete_selected()
+            self.assertEqual(hd.table.rowCount(), 0)
+            self.assertEqual(af.load_history(), [])
+        finally:
+            hd.close()
+            hd.deleteLater()
+
+        # 11) 顶栏画质对比按钮可见且命令面板已收录
+        self.assertTrue(hasattr(self.app, 'btn_compare'))
+        self.app.open_palette()
+        names = [self.app._palette.list.item(i).text() for i in range(self.app._palette.list.count())]
+        self.assertTrue(any('画质对比' in n for n in names))
+        self.assertTrue(any('扫描记录' in n for n in names))
+        self.app._palette.close()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
