@@ -1049,6 +1049,63 @@ class ScanEngineTests(unittest.TestCase):
         groups = af.cluster_similar(paths, threshold=6, cache=None)
         self.assertEqual(groups, [[paths[0], paths[2], paths[4]]])
 
+    def test_v112_inverted_qr_det_lut_bright_roi_and_tall_mid_fallback(self):
+        import numpy as np
+        import qrcode
+        from rapidocr_onnxruntime.ch_ppocr_det.utils import DetPreProcess
+
+        # 1) 暗底反色二维码（黑底白码）可检出且判为 ad，普通亮图无额外误报
+        qr = qrcode.QRCode(border=3, box_size=6)
+        qr.add_data('https://t.me/inverted_v112')
+        qr.make(fit=True)
+        dark_poster = Image.new('RGB', (600, 500), (16, 20, 28))
+        inv_qr = qr.make_image(fill_color='white', back_color='#10141c').convert('RGB').resize((260, 260))
+        dark_poster.paste(inv_qr, (170, 120))
+        inv_path = self.root / 'dark_inv_qr.png'
+        dark_poster.save(inv_path)
+        res_inv = af.analyze_file(inv_path, self.cfg, self.cache, dict(filename=False, shape=False, qr=True, ocr=False))
+        self.assertEqual(res_inv['verdict'], 'ad')
+        self.assertIn('t.me/inverted_v112', res_inv['reasons'][0]['label'])
+
+        bright_plain = self.root / 'bright_plain.png'
+        Image.new('RGB', (600, 500), (240, 240, 245)).save(bright_plain)
+        res_bp = af.analyze_file(bright_plain, self.cfg, self.cache, dict(filename=False, shape=False, qr=True, ocr=False))
+        self.assertEqual(res_bp['verdict'], 'clean')
+
+        # 2) RapidOCR DetPreProcess LUT 与原始预处理数值误差 < 1e-6，且 limit_side_len=1200 生效
+        ocr = af.get_ocr()
+        dp_fast = ocr.text_det.get_preprocess(1600)
+        dp_ref = DetPreProcess(1200, 'max', ocr.text_det.mean, ocr.text_det.std)
+        rng = np.random.default_rng(112)
+        sample = rng.integers(0, 256, size=(1200, 1600, 3), dtype=np.uint8)
+        got = dp_fast(sample)
+        ref = dp_ref(sample)
+        self.assertEqual(got.dtype, np.float32)
+        self.assertEqual(got.shape, ref.shape)
+        self.assertLess(float(np.max(np.abs(got - ref))), 1e-6)
+
+        # 3) _crop_bright_roi 紧致裁剪局部水印并保留白边 padding，全白返回 None
+        all_white = np.full((300, 400), 255, dtype=np.uint8)
+        self.assertIsNone(af._crop_bright_roi(all_white))
+        canvas = np.full((600, 800), 255, dtype=np.uint8)
+        canvas[200:240, 300:460] = 0
+        roi = af._crop_bright_roi(canvas, pad=32)
+        self.assertIsNotNone(roi)
+        self.assertEqual(roi.shape, (40 + 64, 160 + 64))
+
+        # 4) 竖长图首尾干净、仅中段夹带推广文案时，开启全图兜底可检出
+        tall = Image.new('RGB', (900, 12000), (245, 245, 245))
+        draw = ImageDraw.Draw(tall)
+        draw.text((80, 5900), 'https://t.me/mid_banner 免费发布', font=af._load_font(42), fill=(20, 20, 20))
+        tall_path = self.root / 'tall_mid_ad.png'
+        tall.save(tall_path)
+        cfg_tall = copy.deepcopy(self.cfg)
+        cfg_tall['ocr']['enabled'] = True
+        cfg_tall['ocr']['full_image_if_nothing'] = True
+        res_tall = af.analyze_file(tall_path, cfg_tall, self.cache, dict(filename=False, shape=False, qr=False, ocr=True))
+        self.assertEqual(res_tall['verdict'], 'ad')
+        self.assertIn('t.me/mid_banner', res_tall['ocr_text'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

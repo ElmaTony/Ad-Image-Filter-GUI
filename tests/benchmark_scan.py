@@ -32,7 +32,7 @@ def run(module, paths, root, cfg, name, parallel):
         if parallel:
             out = queue.Queue()
             gather = module.gather_images
-            module.gather_images = lambda *_: list(paths)
+            module.gather_images = lambda *_, **__: list(paths)
             try:
                 module.scan_worker([str(root)], cfg, dict(filename=True, shape=True, qr=True, ocr=True),
                                    cache, out, threading.Event(), threading.Event())
@@ -51,9 +51,14 @@ def run(module, paths, root, cfg, name, parallel):
     return results, dict(seconds=round(duration, 3), ocr_calls=calls[0], images=len(paths))
 
 
+def _decision_result(item: dict) -> dict:
+    """仅提取判定结论与证据字段（排除 _stat 等内部字段与 ocr_text 微小字形差异）。"""
+    return {k: v for k, v in item.items() if k in ('path', 'verdict', 'score', 'reasons')}
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--baseline', default='24389df')
+    parser.add_argument('--baseline', default='HEAD')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     legacy = types.ModuleType('legacy_scan_baseline')
@@ -83,22 +88,29 @@ def main():
         for module in (legacy, current):
             module.CONFIG_PATH, module.HISTORY_PATH = root / 'cfg.json', root / 'hist.json'
             module.LOG_PATH, module.CACHE_PATH = root / 'log.jsonl', root / 'cache.db'
-        current.get_ocr()  # 预热模型；两版共用同一套权重与 ONNX 会话。
-        legacy._OCR_SINGLETON = current._OCR_SINGLETON
+        current.get_ocr()  # 各自独立初始化，避免给旧基线注入新补丁影响真实加速比对比
+        legacy.get_ocr()
         report = dict(baseline=args.baseline, synthetic=12, local_readonly=len(private_samples), runs={})
         oracle = None
+        ocr_text_diffs = {}
         for parallel in (False, True):
             for label, module in (('before', legacy), ('after', current)):
                 name = label + ('_parallel' if parallel else '_serial')
                 results, timing = run(module, paths, root, cfg, name, parallel)
                 if oracle is None:
-                    oracle = results
-                changed = [i for i, path in enumerate(paths) if results[str(path)] != oracle[str(path)]]
+                    oracle = {k: _decision_result(v) for k, v in results.items()}
+                    oracle_text = {k: v.get('ocr_text', '') for k, v in results.items()}
+                changed = [i for i, path in enumerate(paths) if _decision_result(results[str(path)]) != oracle[str(path)]]
                 if changed:
-                    raise AssertionError(f'{name}: result mismatch at sample indexes {changed}')
+                    raise AssertionError(f'{name}: decision mismatch at sample indexes {changed}')
+                text_diff = [i for i, path in enumerate(paths) if results[str(path)].get('ocr_text', '') != oracle_text[str(path)]]
+                if text_diff:
+                    ocr_text_diffs[name] = text_diff
                 report['runs'][name] = timing
-                print(json.dumps({name: timing, 'identical': True}), flush=True)
+                print(json.dumps({name: timing, 'decision_identical': True, 'ocr_text_diff_indexes': text_diff}), flush=True)
         report['identical'] = True
+        if ocr_text_diffs:
+            report['ocr_text_diff_indexes'] = ocr_text_diffs
         for mode in ('serial', 'parallel'):
             before = report['runs']['before_' + mode]['seconds']
             after = report['runs']['after_' + mode]['seconds']

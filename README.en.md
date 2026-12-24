@@ -34,7 +34,7 @@ Image archives and download batches often contain unwanted QR-code promos, socia
 - **100% Offline Multi-Channel Detection**: Combines QR decoding, local RapidOCR (ONNX Runtime) text recognition (with bright-stroke enhancement for semi-transparent watermarks), tall-image edge strip sampling, animated GIF/WebP frame sampling, dimension/aspect-ratio heuristics, and optional dHash similarity clustering—no cloud APIs or GPU required.
 - **Explainable Evidence & Review-First Workflow**: Inspect image size and resolution, exact triggered rules, composite score, decoded QR/URL details, and OCR excerpts right in the detail pane, or filter by verdict (`Ad` / `Suspect` / `Error`) and specific reason.
 - **Safe & Reversible Actions**: Defaults to **Quarantine** instead of permanent deletion—cross-drive moves target `_广告隔离` on the drive root with a JSON manifest, write-ahead journal (`.ad-filter-journal.jsonl`), directory locking, one-click undo, and a dedicated Quarantine manager with keyword search, visible-only `Ctrl+A` selection, quick directory access, and selective restore.
-- **High-Throughput Scanning & Smart Caching**: Uses `os.scandir` directory traversal, bounded low-memory RGB decoding with EXIF orientation alignment, single-pass full-image OCR (avoiding redundant strip + full-image inference on standard images), viewport-first thumbnail loading, and a SQLite cache keyed by `(path, cfg_hash)` that automatically invalidates on rule changes and prunes stale entries.
+- **High-Throughput Scanning & Smart Caching**: Uses `os.scandir` directory traversal, bounded low-memory RGB decoding with EXIF orientation alignment, single-pass full-image OCR (avoiding redundant strip + full-image inference on standard images), tight-cropped bright-stroke watermark OCR, smoother streaming result and thumbnail loading, and a SQLite cache keyed by `(path, cfg_hash)` that automatically invalidates on rule changes and prunes stale entries.
 - **Apple Liquid Glass Workbench**: Redesigned on PySide6 and QFluentWidgets with real backdrop blur & refraction, four-source ambient lighting, top specular hairlines, global cursor-following highlights that track smoothly across child controls, unified translucent glass menus and dialogs, dual-specular sliding pill indicators, 4 refreshed palettes (**Liquid Porcelain** `atelier`, **Crystal Sky** `slate`, **Misty Jade** `sage`, **Interstellar Obsidian** `obsidian`), 3 card densities, an enhanced `Ctrl+K` command palette, and a zoomable Lightbox viewer.
 
 ## Detection Pipeline
@@ -60,8 +60,8 @@ flowchart LR
 
 | Channel | What It Catches | Key Behavior |
 | --- | --- | --- |
-| **QR Recognition** | Promotional QR codes, referral links, and mini-program codes | Combines OpenCV, pyzbar, and multi-scale sliding-window ROIs; extracts both URL/naked-domain links and text QR details |
-| **Local OCR** | Chinese, English, and Japanese promo text and call-to-action banners | Powered by offline RapidOCR (ONNX Runtime); evaluates keywords and regex weights per line to prevent cross-line false positives; bright-stroke pass catches semi-transparent watermarks and samples head/tail edge strips on tall vertical images |
+| **QR Recognition** | Promotional QR codes, referral links, and mini-program codes | Combines OpenCV, pyzbar, and multi-scale sliding-window ROIs, including inverted white-on-dark QR codes; extracts both URL/naked-domain links and text QR details |
+| **Local OCR** | Chinese, English, and Japanese promo text and call-to-action banners | Powered by offline RapidOCR (ONNX Runtime); evaluates keywords and regex weights per line to prevent cross-line false positives; bright-stroke pass catches semi-transparent watermarks using tight text-area crops and samples head/tail edges plus clear mid-sections on ultra-tall images |
 | **Animated & Size Rules** | Hidden promo frames in GIF/WebP files and extreme banner/icon sizes | Samples multiple frames across animated images; scores tiny icons, extreme banner aspect ratios, and stitched long posters |
 | **dHash Clustering (Optional)** | Duplicate promotional flyers distributed across multiple folders | Computes perceptual dHash distances and groups related candidates (`⟲N`) for rapid batch review |
 | **Whitelist Protection** | Legitimate photos or assets matching known safe naming patterns | Suppresses promo scoring when filename matches user-defined whitelist keywords/regexes |
@@ -183,7 +183,7 @@ ad-filter-gui/
 ├── scripts/               # Versioning, PyInstaller packaging, and GitHub release scripts
 ├── tests/                 # Unit tests, accuracy/speed benchmarks, E2E tests, and UI pixel audit
 ├── docs/                  # Screenshots, workbench spec, and review/benchmark reports
-├── VERSION                # Current SemVer version string (e.g., 1.11.1)
+├── VERSION                # Current SemVer version string (e.g., 1.12.0)
 ├── FEATURE_INVENTORY.md   # Detailed feature inventory and module map
 ├── RELEASE_NOTES.md       # User-facing release notes
 └── AGENTS.md              # Repository packaging, test-isolation, and delivery rules

@@ -124,6 +124,8 @@ class WorkbenchDialog(QDialog):
         self.vBoxLayout.addWidget(self.footer)
         self.cancelButton.clicked.connect(self.reject)
         self.yesButton.clicked.connect(self._confirm)
+        self._centered_once = False
+        self.finished.connect(self._cleanup_toasts)
         self._escape = QShortcut(QKeySequence('Esc'), self)
         self._escape.setContext(Qt.WidgetWithChildrenShortcut)
         self._escape.activated.connect(self._on_escape)
@@ -208,20 +210,41 @@ class WorkbenchDialog(QDialog):
     def validate(self):
         return True
 
+    def _cleanup_toasts(self, *_args):
+        try:
+            from cds_widgets import CDSToast
+            CDSToast.close_for_host(self)
+        except Exception:
+            pass
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        try:
+            from cds_widgets import CDSToast
+            CDSToast._layout_stack(self)
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        self._cleanup_toasts()
+        super().closeEvent(event)
+
     def showEvent(self, event):
         super().showEvent(event)
         GE.apply_window_glass(self, isDarkTheme())
-        parent = self.parentWidget()
-        if parent:
-            center = parent.mapToGlobal(parent.rect().center())
-            x = center.x() - self.width() // 2
-            y = center.y() - self.height() // 2
-            screen = parent.screen() or self.screen() or QGuiApplication.primaryScreen()
-            if screen is not None:
-                avail = screen.availableGeometry()
-                x = max(avail.left(), min(x, avail.right() - self.width() + 1))
-                y = max(avail.top(), min(y, avail.bottom() - self.height() + 1))
-            self.move(x, y)
+        if not getattr(self, '_centered_once', False):
+            self._centered_once = True
+            parent = self.parentWidget()
+            if parent:
+                center = parent.mapToGlobal(parent.rect().center())
+                x = center.x() - self.width() // 2
+                y = center.y() - self.height() // 2
+                screen = parent.screen() or self.screen() or QGuiApplication.primaryScreen()
+                if screen is not None:
+                    avail = screen.availableGeometry()
+                    x = max(avail.left(), min(x, avail.right() - self.width() + 1))
+                    y = max(avail.top(), min(y, avail.bottom() - self.height() + 1))
+                self.move(x, y)
 
 
 def section(title, description='', parent=None):

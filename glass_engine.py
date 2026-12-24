@@ -746,11 +746,44 @@ class GlassPointerTracker(QObject):
         self._window = window
         self._last_emit = 0.0
         self._installed = False
+        self._panels: "weakref.WeakSet[GlassPanel]" = weakref.WeakSet()
+        self._cache_scanned = False
+        self._rebuild_panel_cache()
         qapp = QApplication.instance()
         if qapp is not None:
             qapp.installEventFilter(self)
             self._installed = True
         window.destroyed.connect(self.uninstall)
+
+    def register_panel(self, panel: "GlassPanel") -> None:
+        if panel is not None and getattr(panel, "_pointer_glow", False):
+            self._panels.add(panel)
+            self._cache_scanned = True
+
+    def _rebuild_panel_cache(self) -> list["GlassPanel"]:
+        win = self._window
+        if win is None:
+            return []
+        try:
+            found = win.findChildren(GlassPanel)
+        except RuntimeError:
+            return []
+        alive = []
+        for panel in found:
+            try:
+                if panel._pointer_glow:
+                    self._panels.add(panel)
+                    alive.append(panel)
+            except RuntimeError:
+                continue
+        self._cache_scanned = True
+        return alive
+
+    def _get_panels(self) -> list["GlassPanel"]:
+        panels = list(self._panels)
+        if not panels and not self._cache_scanned:
+            return self._rebuild_panel_cache()
+        return panels
 
     def uninstall(self, *_args):
         if self._installed:
@@ -761,16 +794,10 @@ class GlassPointerTracker(QObject):
                 except RuntimeError:
                     pass
             self._installed = False
+        self._panels.clear()
 
     def _clear_all(self):
-        win = self._window
-        if win is None:
-            return
-        try:
-            panels = win.findChildren(GlassPanel)
-        except RuntimeError:
-            return
-        for panel in panels:
+        for panel in self._get_panels():
             try:
                 if panel._pointer_glow:
                     panel.set_pointer_pos(None)
@@ -784,9 +811,11 @@ class GlassPointerTracker(QObject):
         try:
             if not win.isVisible():
                 return
-            panels = win.findChildren(GlassPanel)
         except RuntimeError:
             return
+        panels = self._get_panels()
+        if not panels:
+            panels = self._rebuild_panel_cache()
         gp = global_pt.toPoint()
         for panel in panels:
             try:
@@ -858,6 +887,13 @@ class GlassPanel(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, False)
         if self._pointer_glow:
             self.setMouseTracking(True)
+            try:
+                win = self.window()
+                tracker = getattr(win, "_glass_tracker", None) if win is not None else None
+                if tracker is not None and hasattr(tracker, "register_panel"):
+                    tracker.register_panel(self)
+            except RuntimeError:
+                pass
 
     def _tick_glow(self):
         diff = self._glow_target - self._glow_alpha

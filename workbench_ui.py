@@ -171,7 +171,15 @@ class ReviewCategories(QWidget):
             anim.setEasingCurve(T.EASE_OUT)
             anim.setStartValue(self._indicator.geometry())
             anim.setEndValue(target)
-            anim.finished.connect(lambda: setattr(self, '_slide', None))
+
+            def _on_slide_done():
+                try:
+                    self._slide = None
+                    self._position_indicator(animate=False)
+                except RuntimeError:
+                    pass
+
+            anim.finished.connect(_on_slide_done)
             self._slide = anim
             anim.start()
         else:
@@ -641,6 +649,7 @@ def build_workbench(app):
     app.preview = QLabel('选择图片查看预览', detail_body)
     app.preview.setObjectName('previewCanvas')
     app.preview.setAlignment(Qt.AlignCenter)
+    app.preview.setWordWrap(True)
     app.preview.setMinimumHeight(130)
     app.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
     body_layout.addWidget(app.preview, 1)

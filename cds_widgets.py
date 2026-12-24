@@ -13,6 +13,17 @@ from cds_tokens import T as TT
 import glass_engine as GE
 
 
+def _parent_is_dark(parent) -> bool:
+    theme = getattr(parent, "theme", None) if parent is not None else None
+    if theme in ("dark", "light"):
+        return theme == "dark"
+    try:
+        from qfluentwidgets import isDarkTheme
+        return bool(isDarkTheme())
+    except Exception:
+        return False
+
+
 def _font(px=13, bold=False):
     f = QFont("Microsoft YaHei UI")
     f.setPixelSize(px)
@@ -146,7 +157,7 @@ class CDSToast(QFrame):
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.kind = kind
-        self.dark = getattr(parent, "theme", "dark") == "dark"
+        self.dark = _parent_is_dark(parent)
         self._closing = False
         self._raw_text = text
         self._backdrop_pix = None
@@ -394,7 +405,6 @@ class _PaletteItemDelegate(QStyledItemDelegate):
 
         right_pad = 12
         if shortcut:
-            fm_k = painter.fontMetrics()
             painter.setFont(self._f_key)
             fm_k = painter.fontMetrics()
             kw = fm_k.horizontalAdvance(shortcut) + 12
@@ -427,7 +437,7 @@ class CDSCommandPalette(QWidget):
     def __init__(self, parent, commands):
         super().__init__(parent)
         self.cmds = commands  # [(显示名, 回调), (显示名, 回调, 可用), (显示名, 回调, 可用, 快捷键)]
-        self.dark = getattr(parent, 'theme', 'light') == 'dark'
+        self.dark = _parent_is_dark(parent)
         self._backdrop_pix = None
         self._cursor_pos: QPointF | None = None
         self._prev_focus = QApplication.focusWidget()
@@ -592,6 +602,7 @@ class CDSCommandPalette(QWidget):
     def closeEvent(self, event):
         self._remove_app_filter()
         self._restore_host_focus()
+        self._backdrop_pix = None
         self._host = None
         super().closeEvent(event)
 

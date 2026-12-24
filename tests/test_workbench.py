@@ -2657,6 +2657,203 @@ class WorkbenchTests(unittest.TestCase):
         self.assertNotIn('border-top:', CDST.glass_pill_qss(False, 'ok'))
         self.assertNotIn('border-top:', CDST.glass_pill_qss(True, 'danger'))
 
+    def test_v112_interaction_and_performance_fixes(self):
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QKeyEvent, QMouseEvent
+        from PySide6.QtWidgets import QApplication
+        from cds_widgets import CDSToast
+        from dialog_ui import AboutDialog
+
+        # 1) 浅色主题下弹窗内 CDSToast 自动使用浅色外观，且 app._toast 路由至当前可见模态弹窗
+        if self.app.theme != 'light':
+            self.app.toggle_theme()
+            self.pump(0.1)
+        dlg = AboutDialog(self.app, af.APP_VERSION)
+        try:
+            dlg.show()
+            self.qt.processEvents()
+            t = dlg.show_toast('浅色提示', 'ok')
+            self.assertFalse(t.dark)
+            CDSToast.close_for_host(dlg)
+            with patch.object(QApplication, 'activeModalWidget', return_value=dlg):
+                gui.App._toast(self.app, '路由至弹窗提示', ok=True)
+            self.assertTrue(any(item.parent() is dlg for item in CDSToast._stack))
+            CDSToast.close_for_host(dlg)
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+        # 2) Lightbox 左右翻页热区连续双击连续翻页且不误缩放
+        self.app.items = list(self.rows)
+        self.app.refresh()
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.open_big()
+        lb = self.app._big_win
+        try:
+            self.assertTrue(self.pump(until=lambda: lb._pix is not None, timeout=5))
+            mid_y = lb.height() / 2.0
+            right_pt = QPointF(lb.width() - 20.0, mid_y)
+            lb.mouseDoubleClickEvent(QMouseEvent(
+                QEvent.MouseButtonDblClick, right_pt, right_pt, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier
+            ))
+            self.assertEqual(lb.path, self.rows[1]['path'])
+            self.assertEqual(lb.scale, 1.0)
+        finally:
+            if self.app._big_win is not None:
+                self.app._big_win.close()
+                self.pump(0.05)
+
+        # 3) _sim_generation 隔离延迟旧聚类结果
+        self.app._apply_similar([], update_status=False)
+        old_gen = self.app._sim_generation
+        cd = self.app.build_config()
+        try:
+            cd.cb_sim.setChecked(False)
+            cd._sync_similar_after_change({'enabled': True, 'threshold': 6}, {'enabled': False, 'threshold': 6})
+            self.assertGreater(self.app._sim_generation, old_gen)
+            self.app.scan_q.put(('similar', (old_gen, [[self.rows[0]['path'], self.rows[1]['path']]])))
+            self.app._poll_queue()
+            self.assertEqual(self.app.similar_groups, [])
+        finally:
+            cd.close()
+            cd.deleteLater()
+
+        # 4) 移除全部扫描文件夹后重置 _scan_outcome 与 total_files
+        only_dir = self.root / 'only_root_v112'
+        only_dir.mkdir()
+        self.app._roots = [str(only_dir)]
+        self.app._scan_outcome = 'complete'
+        self.app._had_review_hits = True
+        self.app.total_files = 42
+        self.app._last_progress = 42
+        self.app.remove_folder(str(only_dir))
+        self.assertIsNone(self.app._scan_outcome)
+        self.assertFalse(self.app._had_review_hits)
+        self.assertEqual(self.app.total_files, 0)
+        self.assertEqual(self.app._last_progress, 0)
+
+        # 5) 取消扫描途中 toggle_pause 不置位暂停
+        import threading
+        gate = threading.Event()
+        self.app.scan_thread = threading.Thread(target=gate.wait, args=(2.0,), daemon=True)
+        self.app.scan_thread.start()
+        try:
+            self.app.cancel.set()
+            self.app.pause.clear()
+            self.app.toggle_pause()
+            self.assertFalse(self.app.pause.is_set())
+        finally:
+            self.app.cancel.clear()
+            gate.set()
+            self.app.scan_thread.join(timeout=2.0)
+            self.app.scan_thread = None
+
+        # 6) undo_disposal 遇物理丢失隔离文件不再保留死循环 retry_batch
+        q_lost = self.root / 'q_lost_v112'
+        q_lost.mkdir()
+        lost_src = self.root / 'orig_lost.jpg'
+        lost_dst = q_lost / 'orig_lost.jpg'
+        (q_lost / 'manifest.json').write_text(json.dumps({'items': [
+            {'src': str(lost_src), 'dst': str(lost_dst), 'dst_rel': 'orig_lost.jpg', 'time': '2026-12-24 00:00:00'}
+        ]}), encoding='utf-8')
+        self.app._undo_batch = (str(q_lost), [str(lost_src)])
+        self.app._undo_dsts = [str(lost_dst)]
+        self.app._ask = lambda *_a, **_k: True
+        self.app.undo_disposal()
+        self.assertTrue(self.pump(until=lambda: not self.app._disposing, timeout=5))
+        self.assertIsNone(self.app._undo_batch)
+
+        # 7) HistoryDialog._filter 隐藏行同步取消选区
+        af.append_history(dict(time='2026-12-24 10:00:00', roots=['相册甲'], total=5, hits=1, ad=1, suspect=0, error=0, duration=0.5))
+        af.append_history(dict(time='2026-12-24 10:01:00', roots=['相册乙'], total=8, hits=2, ad=1, suspect=1, error=0, duration=1.0))
+        hd = gui.HistoryDialog(self.app)
+        try:
+            hd.table.selectRow(0)
+            hd._filter('相册甲')
+            for r in range(hd.table.rowCount()):
+                if hd.table.isRowHidden(r):
+                    self.assertFalse(any(hd.table.item(r, c).isSelected() for c in range(hd.table.columnCount())))
+        finally:
+            hd.close()
+            hd.deleteLater()
+
+        # 8) RuleEditorLite 校验失败显示内联错误条，测试器支持 Ctrl+Enter 快速计算
+        rd = self.app.build_rule_editor()
+        try:
+            rd.show()
+            self.qt.processEvents()
+            t0 = rd._pages['filename_rules']['table']
+            t0.setItem(0, 0, __import__('PySide6.QtWidgets', fromlist=['QTableWidgetItem']).QTableWidgetItem('([bad'))
+            self.assertFalse(rd.do_save())
+            self.assertTrue(rd._err_banner.isVisible())
+            self.assertIn('无效', rd._err_banner.text())
+            rd.navigation.setCurrentRow(3)
+            rd.t_in.setPlainText('免费发布 关注我的频道 t.me/demo')
+            rd.t_out.clear()
+            rd.eventFilter(rd.t_in, QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.ControlModifier))
+            self.assertIn('广告', rd.t_out.toPlainText())
+        finally:
+            rd.close()
+            rd.deleteLater()
+
+        # 9) QuarantineDialog _run 显示忙碌文案 + Enter 键预览 + restore_ui 自动回退有效历史隔离区
+        q_hist = self.root / 'q_hist_v112'
+        q_hist.mkdir()
+        pic_q = q_hist / 'item.jpg'
+        pic_q.write_bytes(b'123')
+        (q_hist / 'manifest.json').write_text(json.dumps({'items': [
+            {'src': str(self.root / 'item.jpg'), 'dst': str(pic_q), 'dst_rel': 'item.jpg', 'time': '2026-12-24 00:00:00'}
+        ]}), encoding='utf-8')
+        qd = gui.QuarantineDialog(self.app, q_hist)
+        try:
+            qd.table.selectRow(0)
+            qd.table.setCurrentCell(0, 0)
+            opened = []
+            with patch.object(gui.QDesktopServices, 'openUrl', side_effect=lambda u: opened.append(u.toLocalFile())):
+                qd.eventFilter(qd.table, QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
+            self.assertEqual(len(opened), 1)
+            done_ev = threading.Event()
+            qd._run(lambda *_a: (done_ev.wait(2.0), (0, []))[1], [str(pic_q)], '还原')
+            self.assertIn('正在还原 1 项', qd.selection_info.text())
+            done_ev.set()
+            self.assertTrue(self.pump(until=lambda: not self.app._file_busy, timeout=5))
+        finally:
+            qd.close()
+            qd.deleteLater()
+
+        # restore_ui 在默认隔离区为空时自动定位到最近有记录的历史隔离区
+        empty_root = self.root / 'empty_album_root'
+        empty_root.mkdir()
+        self.app._quarantine_override = None
+        self.app.cfg['quarantine_dir'] = ''
+        self.app.cfg['quarantine_locations'] = [str(q_hist)]
+        self.app._roots = [str(empty_root)]
+        captured_q = []
+
+        class _CaptureQDialog:
+            def __init__(self, _app, qroot):
+                captured_q.append(Path(qroot))
+
+            def exec(self):
+                return 0
+
+            def deleteLater(self):
+                pass
+
+        with patch.object(gui, 'QuarantineDialog', _CaptureQDialog), \
+                patch.object(self.app, '_quarantine_root', return_value=self.root / 'missing_default_q'):
+            self.app.restore_ui()
+        self.assertEqual(captured_q, [q_hist])
+        self.app._quarantine_override = self.root / 'isolated'
+
+        # 10) GlassPointerTracker 面板缓存可用
+        tracker = self.app._glass_tracker
+        self.assertGreater(len(tracker._get_panels()), 0)
+        tracker._dispatch_global(QPointF(self.app.btn_add.mapToGlobal(self.app.btn_add.rect().center())))
+        self.assertIsNotNone(self.app.top_bar._cursor_pos)
+        tracker._clear_all()
+        self.assertEqual(self.app.top_bar._glow_target, 0.0)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

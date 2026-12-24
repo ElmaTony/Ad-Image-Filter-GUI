@@ -1,11 +1,11 @@
-- 优化四套深浅主题配色与界面层次：提亮浅色底色、收敛背景环境光斑，去除控件圆角接缝处的毛边与白点、弹窗外角白灰锯齿、右下角原生点阵以及卡片选中时的多层重影。
-- 统一全界面与弹窗控件形状：主窗口按钮、分段切换器、输入框、下拉框以及配套弹窗的按钮与表单统一采用清爽协调的圆角风格，修正深色主题主按钮图标发黑与浅色禁用态图标过淡的问题，详情栏「大图」按钮与同排操作保持一致。
-- 修复多项界面显示缺陷：解决正中央空状态提示文案截断问题，修复底部状态标签变成直角方框的问题，并修复大图查看器底部证据栏与左右翻页按钮不显示的故障。
-- 改进细节排版与交互：窄屏下底部主处置按钮不再被异常拉长，展开操作日志时轻提示会自动上移避让底部按钮，下拉选项文字与右侧箭头留出充足间距，扫描文件夹列表中的长路径改为单行中间省略显示。
+- 新增暗底反色二维码识别与超长竖图中段清晰补采：在深色海报中可准确捕获黑底白码推广链接，并在超长竖图首尾干净时自动补扫中段画面，减少漏检。
+- 提升扫描与界面流畅度：在不降低识别准确度的前提下加快图片文字与水印扫描速度，同时优化大相册结果流式加载、缩略图缓存容量及鼠标移动时的界面响应。
+- 完善全页面交互体验：浅色模式下弹窗内轻提示不再显示为深色且不再被弹窗遮挡，弹窗缩放或关闭时会同步定位与清理提示；修复大图查看器连点左右翻页热区被吞击的问题，优化规则编辑器的持久错误提示与测试器 `Ctrl+Enter` 快捷计算，隔离区管理支持回车预览并显示还原/删除进度，默认隔离区为空时自动打开最近有记录的历史隔离区，更多文件夹弹窗支持双击打开目录。
+- 修复多项细节缺陷：解决取消扫描途中误触暂停、关闭相似聚类后旧结果延迟覆盖、移除全部目录后空状态残留旧统计、撤销隔离遇已丢失文件重复报错、分类滑块数字变宽后未重新对齐、扫描历史搜索隐藏行仍保持选中以及 `Ctrl+Shift+A` 误触全选等问题；命令面板新增“查看已选 / 返回筛选”快捷项并同步最新搜索结果，扫描或处置期间拖拽文件夹会明确提示不可投放。
 
 ---
 
-- Refined all four light/dark palettes and visual hierarchy: brightened light backgrounds, toned down ambient glow spots, and eliminated rounded-corner seam artifacts, jagged dialog outer corners, bottom-right native size-grip dots, and layered card selection ghosts.
-- Unified control shapes across the workbench and dialogs: aligned buttons, segmented switchers, text inputs, dropdowns, and dialog forms to a clean, consistent corner style; fixed dark-theme primary button icons rendering dark and light-theme disabled icons fading out; matched the detail panel's full-size preview button with adjacent action buttons.
-- Fixed multiple display defects: resolved center empty-state text truncation, restored rounded pill corners on the bottom status badge, and fixed the missing evidence bar and navigation arrows in the Lightbox viewer.
-- Improved layout polish: prevented the primary disposal button from stretching across narrow windows, shifted toast notifications above the expanded operation log so bottom buttons stay unobstructed, added proper spacing between dropdown labels and arrows, and switched long paths in the scanned folders dialog to clean single-line middle ellipsis.
+- Added inverted white-on-dark QR detection and clear mid-section sampling for ultra-tall images: promotional white QR codes on dark posters and mid-page banners inside ultra-tall vertical images are now caught reliably.
+- Faster scanning and smoother UI: accelerated text and watermark scanning without sacrificing detection accuracy, while improving streaming result loading, thumbnail cache capacity, and pointer responsiveness in large albums.
+- Polished end-to-end interactions: fixed dialog toast notifications appearing dark in light mode or hidden behind modal windows, synced toast layout/cleanup on dialog resize and close, fixed rapid double-clicks on Lightbox arrow zones being swallowed, added a persistent inline error banner and `Ctrl+Enter` quick evaluation in the Rule Editor, added Enter-to-preview and live progress text in Quarantine Manager, automatically opened the most recent non-empty historical quarantine folder when the default one is empty, and added double-click to open folders in the overflow folders dialog.
+- Fixed multiple edge-case bugs: prevented pausing during scan cancellation, stopped stale similarity clustering results from overwriting disabled settings, cleared stale scan summaries after removing all folders, avoided retry loops when undoing quarantine batches with missing files, realigned the sliding category indicator after count-width changes, cleared selection on hidden rows while filtering scan history, and restricted Select All to exact `Ctrl+A`; also added a "View Selected / Return to Filter" entry to the command palette, flushed pending search before opening it, and ignored folder drops while scanning or disposing.

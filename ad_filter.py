@@ -240,7 +240,7 @@ def result_signature(cfg, enable=None):
         conf['shape'].pop('max_ratio', None)
     if isinstance(conf.get('ocr'), dict):
         conf['ocr'].pop('score_low', None)
-    blob = dict(config=conf, enable=switches, revision=4 if switches['qr'] else 2)
+    blob = dict(config=conf, enable=switches, revision=5 if switches['qr'] else 2)
     return hashlib.sha256(json.dumps(blob, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
@@ -687,6 +687,63 @@ def get_ocr():
     return _OCR_LOCAL.engine
 
 
+def _patch_ocr_det_preprocess(ocr, det_limit_side_len: int = 1200):
+    """修复 RapidOCR max 模式下忽略 limit_side_len 的问题，并用 float32 LUT 零误差加速归一化。"""
+    text_det = getattr(ocr, "text_det", None)
+    if text_det is None or not hasattr(text_det, "get_preprocess"):
+        return
+    if getattr(text_det, "limit_type", None) != "max":
+        return
+    try:
+        import numpy as np
+        from rapidocr_onnxruntime.ch_ppocr_det.utils import DetPreProcess
+    except Exception:
+        return
+    mean = getattr(text_det, "mean", None)
+    std = getattr(text_det, "std", None)
+    if mean is None or std is None or len(mean) != 3 or len(std) != 3:
+        return
+    try:
+        vals = np.arange(256, dtype=np.float32) * np.float32(1.0 / 255.0)
+        mean_f32 = [np.float32(m) for m in mean]
+        std_f32 = [np.float32(s) for s in std]
+        if not all(s != 0 for s in std_f32):
+            return
+        cap = int(getattr(text_det, "limit_side_len", det_limit_side_len) or det_limit_side_len)
+        cap = max(32, cap)
+        dp_inst = DetPreProcess(cap, "max", mean, std)
+        uniform = (mean_f32[0] == mean_f32[1] == mean_f32[2]
+                   and std_f32[0] == std_f32[1] == std_f32[2])
+        if uniform:
+            lut_1d = ((vals - mean_f32[0]) / std_f32[0]).astype(np.float32)
+
+            def _fast_preprocess(img, _dp=dp_inst, _lut=lut_1d):
+                resized = _dp.resize(img)
+                if resized is None:
+                    return None
+                return np.ascontiguousarray(_lut[resized].transpose((2, 0, 1))[np.newaxis, :])
+        else:
+            luts = [((vals - mean_f32[c]) / std_f32[c]).astype(np.float32) for c in range(3)]
+
+            def _fast_preprocess(img, _dp=dp_inst, _luts=luts):
+                resized = _dp.resize(img)
+                if resized is None:
+                    return None
+                out = np.empty((1, 3, resized.shape[0], resized.shape[1]), dtype=np.float32)
+                out[0, 0] = _luts[0][resized[:, :, 0]]
+                out[0, 1] = _luts[1][resized[:, :, 1]]
+                out[0, 2] = _luts[2][resized[:, :, 2]]
+                return out
+
+        # 冒烟校验一次，失败时保持原始 get_preprocess
+        probe = _fast_preprocess(np.zeros((64, 64, 3), dtype=np.uint8))
+        if probe is None or probe.dtype != np.float32 or probe.ndim != 4 or probe.shape[1] != 3:
+            return
+        text_det.get_preprocess = lambda _max_wh, _fn=_fast_preprocess: _fn
+    except Exception:
+        return
+
+
 def _create_ocr():
     from rapidocr_onnxruntime import RapidOCR
     try:
@@ -742,6 +799,7 @@ def _create_ocr():
                 sess.get_output_names = lambda _n=out_names: _n
             except Exception:
                 pass
+    _patch_ocr_det_preprocess(ocr, common["det_limit_side_len"])
     return ocr
 
 
@@ -780,6 +838,27 @@ def _bright_dilated_array(mask):
 
 def _bright_from_mask(mask) -> Image.Image:
     return Image.fromarray(_bright_dilated_array(mask))
+
+
+def _crop_bright_roi(dilated, pad: int = 32):
+    """裁剪亮通二值图（黑字 0 / 白底 255）的紧致外接框，保留白边以提速 OCR。"""
+    import numpy as np
+
+    dark_px = dilated == 0
+    ys = np.flatnonzero(dark_px.any(axis=1))
+    if ys.size == 0:
+        return None
+    xs = np.flatnonzero(dark_px.any(axis=0))
+    if xs.size == 0:
+        return None
+    h, w = dilated.shape[:2]
+    y0 = max(0, int(ys[0]) - pad)
+    y1 = min(h, int(ys[-1]) + pad + 1)
+    x0 = max(0, int(xs[0]) - pad)
+    x1 = min(w, int(xs[-1]) + pad + 1)
+    if (y1 - y0) * (x1 - x0) < dilated.size * 0.78:
+        return np.ascontiguousarray(dilated[y0:y1, x0:x1])
+    return dilated
 
 
 def is_blank_image(img: Image.Image) -> bool:
@@ -1027,14 +1106,33 @@ def detect_qr(img, *, retry_image=None) -> tuple[list[str], bool]:
     return [], verified
 
 
+_PYZBAR_SENTINEL = object()
+_PYZBAR_CACHE = _PYZBAR_SENTINEL
+_PYZBAR_LOCK = threading.Lock()
+
+
+def _get_pyzbar():
+    """进程级缓存 pyzbar 模块引用，避免无库环境下每张图重复 import。"""
+    global _PYZBAR_CACHE
+    if _PYZBAR_CACHE is _PYZBAR_SENTINEL:
+        with _PYZBAR_LOCK:
+            if _PYZBAR_CACHE is _PYZBAR_SENTINEL:
+                try:
+                    from pyzbar.pyzbar import ZBarSymbol, decode as _zb_decode
+                    _PYZBAR_CACHE = (ZBarSymbol, _zb_decode)
+                except Exception:
+                    _PYZBAR_CACHE = None
+    return _PYZBAR_CACHE
+
+
 def decode_qr_texts(img: Image.Image) -> list[str]:
     """pyzbar 主解码通道：实测对 OpenCV 解不出的真实二维码（带 logo 的低清贴片）
     也能解出 t.me 链接，且仅 10~20ms/张，不比 OpenCV 慢。
     pyzbar 未安装或解码失败时返回 []（调用方回退 OpenCV 行为）。"""
-    try:
-        from pyzbar.pyzbar import ZBarSymbol, decode as _zb_decode
-    except Exception:
+    mod = _get_pyzbar()
+    if mod is None:
         return []
+    ZBarSymbol, _zb_decode = mod
     try:
         res = _zb_decode(img, symbols=[ZBarSymbol.QRCODE])
     except Exception:
@@ -1232,7 +1330,7 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
             reasons.append({"type": "error", "label": f"{prefix} {e}"})
             verdict, score = "error", 0
 
-    def _analyze_frame(frame_img: Image.Image, frame_edge: Image.Image | None):
+    def _analyze_frame(frame_img: Image.Image, frame_edge: Image.Image | None, mid_loader=None):
         nonlocal verdict, score
         frame_reasons: list[dict] = []
         frame_ocr = ""
@@ -1241,6 +1339,17 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
             return False, [], ""
 
         small_1100 = None
+        rgb_cache: dict[int, object] = {}
+
+        def _get_rgb_arr(pil_im: Image.Image):
+            import numpy as np
+            key = id(pil_im)
+            arr = rgb_cache.get(key)
+            if arr is None:
+                rgb_im = pil_im if pil_im.mode == "RGB" else pil_im.convert("RGB")
+                arr = np.asarray(rgb_im)
+                rgb_cache[key] = arr
+            return arr
 
         def _get_1100():
             nonlocal small_1100
@@ -1260,16 +1369,29 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                     if qtarget.mode == "L":
                         gray_arr = np.asarray(qtarget)
                     else:
-                        rgb_q = qtarget if qtarget.mode == "RGB" else qtarget.convert("RGB")
-                        gray_arr = cv2.cvtColor(np.asarray(rgb_q), cv2.COLOR_RGB2GRAY)
+                        gray_arr = cv2.cvtColor(_get_rgb_arr(qtarget), cv2.COLOR_RGB2GRAY)
                     texts = decode_qr_texts(gray_arr)
                     all_texts.extend(texts)
                     link = _qr_link(texts)
                     if link:
                         break
+                    # 偏暗场景补充反色二维码解码（黑底白码）：仅在确有高亮像素时触发，避免纯暗图与纯黑底白字误耗算力
+                    sample = gray_arr[::4, ::4] if min(gray_arr.shape[:2]) >= 16 else gray_arr
+                    sample_mean = float(sample.mean()) if sample.size else 255.0
+                    bright_ratio = (float(np.count_nonzero(sample > 175)) / sample.size) if sample.size else 0.0
+                    dark_ratio = (float(np.count_nonzero(sample < 80)) / sample.size) if sample.size else 0.0
+                    is_dark_scene = bright_ratio >= 0.02 and (sample_mean < 115.0 or dark_ratio >= 0.25)
+                    inv_gray = None
+                    if is_dark_scene:
+                        inv_gray = 255 - gray_arr
+                        inv_texts = decode_qr_texts(inv_gray)
+                        all_texts.extend(inv_texts)
+                        link = _qr_link(inv_texts)
+                        if link:
+                            break
                     gh, gw = gray_arr.shape[:2]
-                    if max(gh, gw) > 1100:
-                        scale = 1100.0 / max(gh, gw)
+                    if max(gh, gw) > 880:
+                        scale = 880.0 / max(gh, gw)
                         qr_arr = cv2.resize(
                             gray_arr,
                             (max(1, int(round(gw * scale))), max(1, int(round(gh * scale)))),
@@ -1283,6 +1405,25 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                     link = _qr_link(decoded)
                     if link:
                         break
+                    # 仅对高对比深暗且含明显亮块的图（可能藏白码）在正常检测未命中时尝试反色 OpenCV 检测兜底
+                    if inv_gray is not None and sample_mean < 95.0 and bright_ratio >= 0.05 and not decoded and not st_hit:
+                        if max(gh, gw) > 880:
+                            inv_small = cv2.resize(
+                                inv_gray,
+                                (qr_arr.shape[1], qr_arr.shape[0]),
+                                interpolation=cv2.INTER_AREA,
+                            )
+                        else:
+                            inv_small = inv_gray
+                        inv_dec, inv_st = detect_qr(
+                            inv_small,
+                            retry_image=inv_gray if inv_small is not inv_gray else None,
+                        )
+                        all_texts.extend(inv_dec)
+                        structure = structure or inv_st
+                        link = _qr_link(inv_dec)
+                        if link:
+                            break
                 all_texts = list(dict.fromkeys(t.strip() for t in all_texts if t and t.strip()))
                 if link:
                     frame_reasons.append({"type": "qr", "label": f"二维码含链接 {link[:60]}"})
@@ -1334,7 +1475,7 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                 def _scan_region(reg, acc):
                     nonlocal hits_left, ocr_score, joined
                     import numpy as np
-                    rgb_arr = np.asarray(reg) if getattr(reg, "mode", None) == "RGB" else None
+                    rgb_arr = _get_rgb_arr(reg) if getattr(reg, "mode", None) == "RGB" else None
                     key = (id(reg), None)
                     if key not in region_results:
                         region_results[key] = _ocr_ndarray(rgb_arr if rgb_arr is not None else reg)
@@ -1347,7 +1488,7 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                         key = (id(reg), thr)
                         if key not in region_results:
                             if rgb_arr is None:
-                                rgb_arr = np.asarray(reg if reg.mode == "RGB" else reg.convert("RGB"))
+                                rgb_arr = _get_rgb_arr(reg)
                             mask, vmax, vmin = _bright_stroke_mask(rgb_arr, thr, vmax, vmin)
                             if mask is None:
                                 region_results[key] = []
@@ -1359,7 +1500,8 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                                 if n_black < min_px or n_black > dilated.size * 0.998:
                                     region_results[key] = []
                                 else:
-                                    region_results[key] = _ocr_ndarray(dilated)
+                                    roi = _crop_bright_roi(dilated)
+                                    region_results[key] = [] if roi is None else _ocr_ndarray(roi)
                         acc += region_results[key]
                         hits_left, ocr_score, joined = score_ocr_texts(acc, cfg["ocr_keywords"])
                         if ocr_score >= cfg["ocr"]["score_high"]:
@@ -1372,7 +1514,22 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                     if hit:
                         break
                 if ocr_score < cfg["ocr"]["score_high"] and full_fallback and not already_full:
-                    extra = fallback_region if fallback_region is not None else _get_1100()
+                    extra = fallback_region
+                    if extra is None and frame_edge is not None:
+                        fb = _get_1100()
+                        if min(fb.size) < 220:
+                            # 竖长图整图缩到 1100 后短边过窄时，仅在首尾未达高分时按需从原图高清截取居中段
+                            if mid_loader is not None:
+                                extra = mid_loader()
+                            if extra is None:
+                                fw, fh = frame_img.size
+                                mid_h = min(fh, max(int(fh * 0.34), int(fw * 2.5)))
+                                y0 = max(0, (fh - mid_h) // 2)
+                                y1 = min(fh, y0 + mid_h)
+                                if y1 - y0 >= 24:
+                                    extra = frame_img.crop((0, y0, fw, y1))
+                    if extra is None:
+                        extra = _get_1100()
                     if id(extra) not in scanned_ids:
                         texts, _ = _scan_region(extra, texts)
                 frame_ocr = joined
@@ -1386,10 +1543,26 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
 
         return qr_suspect, frame_reasons, frame_ocr
 
+    def _load_tall_mid():
+        try:
+            with Image.open(path) as mid_im:
+                src_m = _apply_orientation(mid_im, orient) if orient != 1 else mid_im
+                fw, fh = src_m.size
+                mid_h = min(fh, max(int(fw * 2.5), 1000))
+                y0 = max(0, (fh - mid_h) // 2)
+                y1 = min(fh, y0 + mid_h)
+                if y1 - y0 < 24:
+                    return None
+                return _decode_bounded_rgb(src_m.crop((0, y0, fw, y1)), cfg["ocr"]["max_dim"], transpose_exif=False)
+        except Exception:
+            return None
+
     # 3) 二维码 + 4) OCR（需要像素，前面的强命中就不必再跑）
     qr_suspect = False
     if verdict == "clean" and need_pixels and img is not None:
-        qr_suspect, frame_reasons, frame_ocr = _analyze_frame(img, edge_combo)
+        qr_suspect, frame_reasons, frame_ocr = _analyze_frame(
+            img, edge_combo, mid_loader=_load_tall_mid if edge_combo is not None else None
+        )
         reasons.extend(frame_reasons)
         if frame_ocr:
             ocr_text = frame_ocr
