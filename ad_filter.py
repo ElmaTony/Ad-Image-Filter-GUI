@@ -347,6 +347,11 @@ class Cache:
             self.conn.execute(
                 "CREATE TABLE IF NOT EXISTS hashes(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, hash INTEGER)"
             )
+            self.conn.execute(
+                """CREATE TABLE IF NOT EXISTS compare_features(
+                    path TEXT PRIMARY KEY, size INTEGER, mtime REAL,
+                    version INTEGER, payload BLOB, ts REAL)"""
+            )
             self.conn.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
             cols = list(self.conn.execute("PRAGMA table_info(results)"))
             col_names = {row[1] for row in cols}
@@ -374,6 +379,7 @@ class Cache:
                 self.conn.execute("DROP TABLE results")
                 self.conn.execute("ALTER TABLE results_v2 RENAME TO results")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_results_ts ON results(ts)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_compare_features_ts ON compare_features(ts)")
             self.conn.commit()
             self._prune_unlocked()
         except Exception:
@@ -450,6 +456,17 @@ class Cache:
                 self.conn.execute(
                     "DELETE FROM hashes WHERE rowid IN (SELECT rowid FROM hashes ORDER BY rowid ASC LIMIT ?)",
                     (drop_h,),
+                )
+                changed = True
+        cf_max = min(max_rows, 60000)
+        cf_keep = min(keep_rows, 45000)
+        n_cf = self.conn.execute("SELECT COUNT(*) FROM compare_features").fetchone()[0]
+        if n_cf > cf_max:
+            drop_cf = max(0, n_cf - cf_keep)
+            if drop_cf:
+                self.conn.execute(
+                    "DELETE FROM compare_features WHERE rowid IN (SELECT rowid FROM compare_features ORDER BY ts ASC LIMIT ?)",
+                    (drop_cf,),
                 )
                 changed = True
         if changed:
@@ -629,6 +646,57 @@ class Cache:
                     if r[1] == s and r[2] == m:
                         out[orig_p] = r[3] & mask64
         return out
+
+    def get_compare_features_batch(self, file_infos: list[tuple[str, int, float]], version: int) -> dict[str, bytes]:
+        """批量读取画质对比独立特征缓存，与主扫描 hashes 表完全隔离。"""
+        if not file_infos:
+            return {}
+        want_by_norm: dict[str, list[tuple[str, int, float]]] = {}
+        for p, s, m in file_infos:
+            want_by_norm.setdefault(os.path.normcase(p), []).append((p, s, m))
+        out: dict[str, bytes] = {}
+        BATCH = 400
+        for i in range(0, len(file_infos), BATCH):
+            query_keys = list(dict.fromkeys(
+                k for p, _, _ in file_infos[i:i + BATCH] for k in (os.path.normcase(p), p)
+            ))
+            ph = ",".join("?" * len(query_keys))
+            with self.lock:
+                if self._closed:
+                    return out
+                rows = self.conn.execute(
+                    f"SELECT path, size, mtime, payload FROM compare_features WHERE path IN ({ph}) AND version=?",
+                    query_keys + [int(version)],
+                ).fetchall()
+            for r in rows:
+                if r[3] is None:
+                    continue
+                candidates = want_by_norm.get(os.path.normcase(r[0]))
+                if not candidates:
+                    continue
+                payload_b = bytes(r[3])
+                for orig_p, s, m in candidates:
+                    if r[1] == s and r[2] == m:
+                        out[orig_p] = payload_b
+        return out
+
+    def put_compare_features_batch(self, entries: list[tuple[str, int, float, int, bytes]]):
+        """批量写入画质对比独立特征缓存：(path, size, mtime, version, payload_bytes)。"""
+        if not entries:
+            return
+        now_ts = time.time()
+        rows = [(os.path.normcase(p), s, m, int(ver), payload, now_ts) for p, s, m, ver, payload in entries]
+        need_prune = False
+        with self.lock:
+            if self._closed:
+                return
+            self.conn.executemany("INSERT OR REPLACE INTO compare_features VALUES(?,?,?,?,?,?)", rows)
+            self._writes_since_prune += len(rows)
+            if self._writes_since_prune >= 2000:
+                self._writes_since_prune = 0
+                need_prune = True
+        if need_prune:
+            self.prune()
 
     def put(self, path: str, size: int, mtime: float, verdict: str, score: float, reasons: list, ocr_text: str, version=None):
         reasons_str = "[]" if not reasons else json.dumps(reasons, ensure_ascii=False)
@@ -856,9 +924,9 @@ def _bright_dilated_array(mask):
     import cv2
     import numpy as np
 
-    out = np.where(mask, np.uint8(0), np.uint8(255))  # 笔画黑字白底
-    # 单通道形态学膨胀与原 3 通道 Pillow MaxFilter(3) 像素级 100% 等价，耗时从 ~38ms 降至 <1ms
-    return cv2.dilate(out, np.ones((3, 3), dtype=np.uint8))
+    # 对 bool 掩码（True=黑字前景, False=白底背景）执行 erode 与原 dilate(where(mask, 0, 255), 3x3) 逐像素等价
+    eroded = cv2.erode(mask.astype(np.uint8, copy=False), np.ones((3, 3), dtype=np.uint8))
+    return np.where(eroded != 0, np.uint8(0), np.uint8(255))
 
 
 def _bright_from_mask(mask) -> Image.Image:
@@ -895,14 +963,16 @@ def _strip_large_solid_bright(dilated, ksize: int = 41):
     h, w = dilated.shape[:2]
     if min(h, w) < ksize:
         return dilated
-    fg = (dilated == 0).astype(np.uint8)
-    sh, sw = max(1, h // 2), max(1, w // 2)
-    fg_s = cv2.resize(fg, (sw, sh), interpolation=cv2.INTER_AREA)
-    fg_bin = (fg_s > 0).astype(np.uint8)
-    k = max(3, (ksize // 2) | 1)
+    # 大图使用 4× 降采样提速形态学开运算，小图保持 2× 确保细小背景也能精准剔除
+    factor = 4 if min(h, w) >= ksize * 2 else 2
+    fg_u8 = (dilated == 0).view(np.uint8)
+    sh, sw = max(1, h // factor), max(1, w // factor)
+    fg_s = cv2.resize(fg_u8, (sw, sh), interpolation=cv2.INTER_AREA)
+    fg_bin = (fg_s > 0).view(np.uint8)
+    k = max(3, (ksize // factor) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
     opened = cv2.morphologyEx(fg_bin, cv2.MORPH_OPEN, kernel)
-    if not np.any(opened):
+    if cv2.countNonZero(opened) == 0:
         return dilated
     solid = cv2.dilate(opened, np.ones((3, 3), dtype=np.uint8))
     solid_full = cv2.resize(solid, (w, h), interpolation=cv2.INTER_NEAREST) > 0
@@ -914,6 +984,12 @@ def _strip_large_solid_bright(dilated, ksize: int = 41):
 def is_blank_image(img: Image.Image) -> bool:
     """只有每个 RGB 通道均完全一致时才跳过；稀疏文字和等亮度色差不能跳过。"""
     rgb = img if img.mode == 'RGB' else img.convert('RGB')
+    w, h = rgb.size
+    if w >= 32 and h >= 32:
+        import numpy as np
+        sample = np.asarray(rgb)[::16, ::16]
+        if not np.all(sample == sample[0, 0]):
+            return False
     return all(low == high for low, high in rgb.getextrema())
 
 
@@ -1185,7 +1261,7 @@ def _get_pyzbar():
     return _PYZBAR_CACHE
 
 
-def decode_qr_texts(img: Image.Image) -> list[str]:
+def decode_qr_texts(img) -> list[str]:
     """pyzbar 主解码通道：实测对 OpenCV 解不出的真实二维码（带 logo 的低清贴片）
     也能解出 t.me 链接，且仅 10~20ms/张，不比 OpenCV 慢。
     pyzbar 未安装或解码失败时返回 []（调用方回退 OpenCV 行为）。"""
@@ -1193,8 +1269,16 @@ def decode_qr_texts(img: Image.Image) -> list[str]:
     if mod is None:
         return []
     ZBarSymbol, _zb_decode = mod
+    target = img
     try:
-        res = _zb_decode(img, symbols=[ZBarSymbol.QRCODE])
+        import numpy as np
+        if isinstance(img, np.ndarray) and img.ndim == 2 and img.dtype == np.uint8:
+            arr = img if img.flags["C_CONTIGUOUS"] else np.ascontiguousarray(img)
+            target = (arr.tobytes(), int(arr.shape[1]), int(arr.shape[0]))
+    except Exception:
+        target = img
+    try:
+        res = _zb_decode(target, symbols=[ZBarSymbol.QRCODE])
     except Exception:
         return []
     out = []
@@ -1206,6 +1290,43 @@ def decode_qr_texts(img: Image.Image) -> list[str]:
         if t:
             out.append(t)
     return out
+
+
+def _find_dark_qr_roi(gray_arr):
+    """检测暗底高对比反色白码候选区域。
+    返回 (roi_box_or_None, should_try_inverted, sample_mean, bright_ratio)。
+    普通柔和暗景照片缺乏双轴硬边跳变，直接跳过避免无效反色解码。"""
+    import numpy as np
+
+    gh, gw = gray_arr.shape[:2]
+    if gh < 21 or gw < 21:
+        return None, False, 255.0, 0.0
+    sample = gray_arr[::4, ::4] if min(gh, gw) >= 16 else gray_arr
+    if sample.size == 0:
+        return None, False, 255.0, 0.0
+    sample_mean = float(sample.mean())
+    dark_ratio = float(np.count_nonzero(sample < 80)) / sample.size
+    bright_ratio = float(np.count_nonzero(sample > 175)) / sample.size
+    if not ((sample_mean < 125.0 or dark_ratio >= 0.20) and bright_ratio >= 0.0008):
+        return None, False, sample_mean, bright_ratio
+    if sample.shape[0] < 2 or sample.shape[1] < 2:
+        return None, True, sample_mean, bright_ratio
+    s16 = sample.astype(np.int16)
+    hjump = np.abs(s16[:, 1:] - s16[:, :-1]) >= 90
+    vjump = np.abs(s16[1:, :] - s16[:-1, :]) >= 90
+    if int(np.count_nonzero(hjump)) < 6 or int(np.count_nonzero(vjump)) < 6:
+        return None, False, sample_mean, bright_ratio
+    step = 4 if min(gh, gw) >= 16 else 1
+    hys, hxs = np.nonzero(hjump)
+    vys, vxs = np.nonzero(vjump)
+    pad = 56
+    y0 = max(0, int(min(hys.min(), vys.min())) * step - pad)
+    y1 = min(gh, int(max(hys.max(), vys.max() + 1)) * step + pad + 1)
+    x0 = max(0, int(min(hxs.min(), vxs.min())) * step - pad)
+    x1 = min(gw, int(max(hxs.max() + 1, vxs.max())) * step + pad + 1)
+    if (y1 - y0) >= 40 and (x1 - x0) >= 40 and (y1 - y0) * (x1 - x0) < gray_arr.size * 0.65:
+        return (x0, y0, x1, y1), True, sample_mean, bright_ratio
+    return None, True, sample_mean, bright_ratio
 
 
 def _qr_link(texts):
@@ -1258,27 +1379,37 @@ def score_ocr_texts(texts: list[str], kw_rules: list[dict]) -> tuple[list[dict],
     return hits, total, joined[:500]
 
 
+_LOW_SAT_LUT = None
+
+
+def _get_low_sat_lut():
+    global _LOW_SAT_LUT
+    if _LOW_SAT_LUT is None:
+        import numpy as np
+        v = np.arange(256, dtype=np.uint16)[:, None]
+        m = np.arange(256, dtype=np.uint16)[None, :]
+        # 与 (V == 0) | ((V - min) * 255 < 71 * V) 在全部 256×256 组合上位级等价
+        _LOW_SAT_LUT = (v == 0) | ((np.maximum(v, m) - m) * 255 < 71 * v)
+    return _LOW_SAT_LUT
+
+
 def _bright_stroke_mask(rgb_arr, thr: int, vmax=None, vmin=None):
     """与 Pillow convert('HSV') 后 `(V >= thr) & (S <= 70)` 在全部 256^3 RGB 颜色上位级 100% 等价，
     跳过无用的色相计算；当高亮像素占比不足 0.05% 时直接短路返回 (None, vmax, vmin)。"""
     import cv2
-    import numpy as np
 
     min_pixels = rgb_arr.shape[0] * rgb_arr.shape[1] * 0.0005
     if vmax is None:
         c0, c1, c2 = rgb_arr[:, :, 0], rgb_arr[:, :, 1], rgb_arr[:, :, 2]
         vmax = cv2.max(cv2.max(c0, c1), c2)
     bright = vmax >= thr
-    if float(np.count_nonzero(bright)) < min_pixels:
+    if float(cv2.countNonZero(bright.view("uint8"))) < min_pixels:
         return None, vmax, vmin
     if vmin is None:
         c0, c1, c2 = rgb_arr[:, :, 0], rgb_arr[:, :, 1], rgb_arr[:, :, 2]
         vmin = cv2.min(cv2.min(c0, c1), c2)
-    v16 = vmax.astype(np.uint16)
-    d16 = (vmax - vmin).astype(np.uint16)
-    low_sat = (vmax == 0) | (d16 * 255 < 71 * v16)
-    mask = bright & low_sat
-    if float(np.count_nonzero(mask)) < min_pixels:
+    mask = bright & _get_low_sat_lut()[vmax, vmin]
+    if float(cv2.countNonZero(mask.view("uint8"))) < min_pixels:
         return None, vmax, vmin
     return mask, vmax, vmin
 
@@ -1359,7 +1490,10 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
         result = {"path": path_str, "verdict": "clean", "score": 0,
                   "reasons": [{"type": "whitelist", "label": "白名单"}], "ocr_text": "",
                   "_stat": (size, mtime)}
-        cache.put(path_str, size, mtime, result["verdict"], 0, result["reasons"], "", version)
+        if _defer_cache_put is not None:
+            _defer_cache_put.append((path_str, size, mtime, result["verdict"], 0, result["reasons"], "", version))
+        else:
+            cache.put(path_str, size, mtime, result["verdict"], 0, result["reasons"], "", version)
         return result
 
     # 1) 文件名规则（受 enable 开关控制）
@@ -1565,6 +1699,7 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                 all_texts: list[str] = []
                 link = None
                 structure = False
+                qr_link_recorded = False
                 for qtarget in qr_targets:
                     if qtarget.mode == "L":
                         gray_arr = np.asarray(qtarget)
@@ -1575,22 +1710,24 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                     link = _qr_link(texts)
                     if link:
                         break
-                    # 偏暗场景补充反色二维码解码（黑底白码）：仅在确有高亮像素时触发，避免纯暗图与纯黑底白字误耗算力
-                    sample = gray_arr[::4, ::4] if min(gray_arr.shape[:2]) >= 16 else gray_arr
-                    sample_mean = float(sample.mean()) if sample.size else 255.0
-                    bright_ratio = (float(np.count_nonzero(sample > 175)) / sample.size) if sample.size else 0.0
-                    dark_ratio = (float(np.count_nonzero(sample < 80)) / sample.size) if sample.size else 0.0
-                    is_dark_scene = bright_ratio >= 0.02 and (sample_mean < 115.0 or dark_ratio >= 0.25)
-                    inv_gray = None
-                    if is_dark_scene:
-                        inv_gray = 255 - gray_arr
-                        inv_texts = decode_qr_texts(inv_gray)
+                    # 偏暗场景补充反色二维码解码（黑底白码）：基于双轴硬边跳变精准定位，跳过普通柔和暗景图
+                    roi_box, try_inv, sample_mean, bright_ratio = _find_dark_qr_roi(gray_arr)
+                    inv_target = None
+                    inv_is_roi = False
+                    if try_inv:
+                        if roi_box is not None:
+                            x0, y0, x1, y1 = roi_box
+                            inv_target = np.ascontiguousarray(255 - gray_arr[y0:y1, x0:x1])
+                            inv_is_roi = True
+                        else:
+                            inv_target = 255 - gray_arr
+                        inv_texts = decode_qr_texts(inv_target)
                         all_texts.extend(inv_texts)
                         link = _qr_link(inv_texts)
                         if link:
                             break
                     if is_thin_banner:
-                        qr_pyzbar_done.append((gray_arr, inv_gray, sample_mean, bright_ratio))
+                        qr_pyzbar_done.append((gray_arr, inv_target, inv_is_roi, sample_mean, bright_ratio))
                         continue
                     gh, gw = gray_arr.shape[:2]
                     if max(gh, gw) > 880 and min(gh, gw) >= 120:
@@ -1608,19 +1745,21 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                     link = _qr_link(decoded)
                     if link:
                         break
-                    # 仅对高对比深暗且含明显亮块的图（可能藏白码）在正常检测未命中时尝试反色 OpenCV 检测兜底
-                    if inv_gray is not None and sample_mean < 95.0 and bright_ratio >= 0.05 and not decoded and not st_hit:
-                        if max(gh, gw) > 880 and min(gh, gw) >= 120:
+                    # 仅对高对比深暗且含明显硬边跳变的图（可能藏白码）在正常检测未命中时尝试反色 OpenCV 检测兜底
+                    if inv_target is not None and sample_mean < 105.0 and bright_ratio >= 0.002 and not decoded and not st_hit:
+                        ih, iw = inv_target.shape[:2]
+                        if (not inv_is_roi) and max(ih, iw) > 880 and min(ih, iw) >= 120:
+                            inv_scale = 880.0 / max(ih, iw)
                             inv_small = cv2.resize(
-                                inv_gray,
-                                (qr_arr.shape[1], qr_arr.shape[0]),
+                                inv_target,
+                                (max(1, int(round(iw * inv_scale))), max(1, int(round(ih * inv_scale)))),
                                 interpolation=cv2.INTER_AREA,
                             )
                         else:
-                            inv_small = inv_gray
+                            inv_small = inv_target
                         inv_dec, inv_st = detect_qr(
                             inv_small,
-                            retry_image=inv_gray if inv_small is not inv_gray else None,
+                            retry_image=inv_target if inv_small is not inv_target else None,
                         )
                         all_texts.extend(inv_dec)
                         structure = structure or inv_st
@@ -1631,15 +1770,25 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                     # 短高横条图：先跑 OCR，若已达到广告高分直接跳过耗时的 OpenCV 二维码兜底；未达高分则照常补跑
                     _run_ocr_channel()
                     if verdict != "ad":
-                        for gray_arr, inv_gray, sample_mean, bright_ratio in qr_pyzbar_done:
+                        for gray_arr, inv_target, inv_is_roi, sample_mean, bright_ratio in qr_pyzbar_done:
                             decoded, st_hit = detect_qr(gray_arr, retry_image=None)
                             all_texts.extend(decoded)
                             structure = structure or st_hit
                             link = _qr_link(decoded)
                             if link:
                                 break
-                            if inv_gray is not None and sample_mean < 95.0 and bright_ratio >= 0.05 and not decoded and not st_hit:
-                                inv_dec, inv_st = detect_qr(inv_gray, retry_image=None)
+                            if inv_target is not None and sample_mean < 105.0 and bright_ratio >= 0.002 and not decoded and not st_hit:
+                                ih, iw = inv_target.shape[:2]
+                                if (not inv_is_roi) and max(ih, iw) > 880 and min(ih, iw) >= 120:
+                                    inv_scale = 880.0 / max(ih, iw)
+                                    inv_small = cv2.resize(
+                                        inv_target,
+                                        (max(1, int(round(iw * inv_scale))), max(1, int(round(ih * inv_scale)))),
+                                        interpolation=cv2.INTER_AREA,
+                                    )
+                                else:
+                                    inv_small = inv_target
+                                inv_dec, inv_st = detect_qr(inv_small, retry_image=None)
                                 all_texts.extend(inv_dec)
                                 structure = structure or inv_st
                                 link = _qr_link(inv_dec)
@@ -1649,8 +1798,9 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                             # OCR 已命中但未达 ad，此处 QR 解出链接应升级为 ad（与原逻辑完全等价）
                             frame_reasons[:] = [{"type": "qr", "label": f"二维码含链接 {link[:60]}"}] + frame_reasons
                             verdict, score = "ad", 80
+                            qr_link_recorded = True
                 all_texts = list(dict.fromkeys(t.strip() for t in all_texts if t and t.strip()))
-                if link and not is_thin_banner:
+                if link and not qr_link_recorded:
                     frame_reasons.append({"type": "qr", "label": f"二维码含链接 {link[:60]}"})
                     verdict, score = "ad", 80
                 elif (all_texts or structure) and verdict != "ad":

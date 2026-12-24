@@ -1106,6 +1106,78 @@ class ScanEngineTests(unittest.TestCase):
         self.assertEqual(res_tall['verdict'], 'ad')
         self.assertIn('t.me/mid_banner', res_tall['ocr_text'])
 
+    def test_v114_thin_banner_qr_small_dark_qr_blank_bright_and_compare_cache(self):
+        import cv2
+        import numpy as np
+        import qrcode
+
+        # 1) 短高横条图内嵌可解码引流二维码（is_thin_banner=True + QR + OCR）应判 ad 80 分而非 suspect
+        qr = qrcode.QRCode(version=1, border=2, box_size=3)
+        qr.add_data('https://t.me/b')
+        qr.make(fit=True)
+        q_im = qr.make_image(fill_color='black', back_color='white').convert('RGB').resize((88, 88), Image.Resampling.NEAREST)
+        banner = Image.new('RGB', (720, 96), (255, 255, 255))
+        banner.paste(q_im, (12, 4))
+        ImageDraw.Draw(banner).text((120, 26), '欢迎参观风景图集', font=af._load_font(28), fill=(40, 40, 40))
+        b_path = self.root / 'thin_banner_qr.png'
+        banner.save(b_path)
+        res_b = af.analyze_file(b_path, self.cfg, self.cache, dict(filename=False, shape=False, qr=True, ocr=True))
+        self.assertEqual((res_b['verdict'], res_b['score']), ('ad', 80))
+        self.assertIn('t.me/b', res_b['reasons'][0]['label'])
+
+        # 2) 大图（1200×900）小面积暗底白码（<1% 面积）可精准检出，柔和暗景图零误报
+        qr2 = qrcode.QRCode(version=2, border=2, box_size=4)
+        qr2.add_data('https://t.me/tinyinv')
+        qr2.make(fit=True)
+        dark_bg = Image.new('RGB', (1200, 900), (18, 22, 28))
+        inv_q = qr2.make_image(fill_color='white', back_color='#12161c').convert('RGB').resize((116, 116), Image.Resampling.NEAREST)
+        dark_bg.paste(inv_q, (80, 60))
+        tiny_inv_path = self.root / 'tiny_dark_inv.png'
+        dark_bg.save(tiny_inv_path)
+        res_ti = af.analyze_file(tiny_inv_path, self.cfg, self.cache, dict(filename=False, shape=False, qr=True, ocr=False))
+        self.assertEqual((res_ti['verdict'], res_ti['score']), ('ad', 80))
+        self.assertIn('t.me/tinyinv', res_ti['reasons'][0]['label'])
+
+        rng = np.random.default_rng(114)
+        night = np.clip(np.linspace(15, 95, 900)[:, None] + rng.normal(0, 8, (900, 1200)), 0, 255).astype(np.uint8)
+        cv2.circle(night, (900, 180), 110, 220, -1)
+        night = cv2.GaussianBlur(night, (15, 15), 4.0)
+        night_p = self.root / 'soft_night.png'
+        Image.fromarray(np.stack([night, night, night], axis=-1)).save(night_p)
+        roi_box, try_inv, _, _ = af._find_dark_qr_roi(night)
+        self.assertIsNone(roi_box)
+        self.assertFalse(try_inv)
+        self.assertEqual(af.analyze_file(night_p, self.cfg, self.cache, dict(filename=False, shape=False, qr=True, ocr=False))['verdict'], 'clean')
+
+        # 3) is_blank_image 快速路径与 _bright_stroke_mask / _bright_dilated_array 像素级等价性
+        blank = Image.new('RGB', (400, 300), (120, 130, 140))
+        self.assertTrue(af.is_blank_image(blank))
+        dot_im = blank.copy()
+        dot_im.putpixel((399, 299), (121, 130, 140))
+        self.assertFalse(af.is_blank_image(dot_im))
+        rgb_arr = rng.integers(100, 255, size=(128, 160, 3), dtype=np.uint8)
+        mask, vmax, vmin = af._bright_stroke_mask(rgb_arr, 200)
+        self.assertIsNotNone(mask)
+        v16 = vmax.astype(np.uint16)
+        ref_mask = (vmax >= 200) & ((vmax == 0) | ((vmax - vmin).astype(np.uint16) * 255 < 71 * v16))
+        self.assertTrue(np.array_equal(mask, ref_mask))
+        ref_dil = cv2.dilate(np.where(mask, np.uint8(0), np.uint8(255)), np.ones((3, 3), dtype=np.uint8))
+        self.assertTrue(np.array_equal(af._bright_dilated_array(mask), ref_dil))
+
+        # 4) Cache.compare_features 读写、版本隔离与容量裁剪
+        with af.Cache(self.root / 'cf_test.db') as c2:
+            c2.put_compare_features_batch([
+                ('a.jpg', 100, 1.0, 1, b'p1'),
+                ('b.jpg', 200, 2.0, 1, b'p2'),
+                ('c.jpg', 300, 3.0, 2, b'p3'),
+            ])
+            c2.commit()
+            got_v1 = c2.get_compare_features_batch([('A.JPG', 100, 1.0), ('b.jpg', 200, 2.0), ('c.jpg', 300, 3.0)], 1)
+            self.assertEqual(got_v1, {'A.JPG': b'p1', 'b.jpg': b'p2'})
+            c2.prune(max_rows=2, keep_rows=1)
+            n_left = c2.conn.execute('SELECT COUNT(*) FROM compare_features').fetchone()[0]
+            self.assertEqual(n_left, 1)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

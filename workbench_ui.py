@@ -711,7 +711,7 @@ def build_workbench(app):
     bot.setFixedHeight(60)
     app.bot = bot
     bl = QGridLayout(bot)
-    bl.setContentsMargins(16, 4, 16, 4)
+    bl.setContentsMargins(16, 5, 16, 5)
     bl.setSpacing(4)
     app.lbl_count = QWidget(bot)
     cl = QVBoxLayout(app.lbl_count)

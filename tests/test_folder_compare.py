@@ -190,6 +190,43 @@ class FolderCompareEngineTests(unittest.TestCase):
         self.assertEqual(done_bad, 0)
         self.assertTrue(errs_bad)
 
+    def test_compare_feature_cache_isolation_and_dup_excess_and_exports(self):
+        d1 = self.root / "dir_cache_A"
+        d2 = self.root / "dir_cache_B"
+        d1.mkdir()
+        d2.mkdir()
+        base = _make_rich_scene(960, 640, 612)
+        for i in range(4):
+            base.save(d1 / f"same_{i}.png")
+        base.resize((720, 480), Image.Resampling.LANCZOS).save(d2 / "only_one.jpg", quality=80)
+
+        cache_path = self.root / "isolated_cmp.db"
+        with af.Cache(cache_path) as cache:
+            rep1 = fc.compare_folders([str(d1), str(d2)], cache=cache)
+            # 确认主扫描 hashes 表未被污染
+            n_hashes = cache.conn.execute("SELECT COUNT(*) FROM hashes").fetchone()[0]
+            n_cf = cache.conn.execute("SELECT COUNT(*) FROM compare_features").fetchone()[0]
+            self.assertEqual(n_hashes, 0)
+            self.assertEqual(n_cf, 5)
+            # 4 张相同图共有 6 对重复，但多余副本数应为 3（连通分量冗余），重合度为 1.0 而非虚高被夹紧前除 1
+            self.assertEqual(len(rep1.internal_dups[0]), 6)
+            self.assertEqual(fc._count_dup_excess(rep1.internal_dups[0]), 3)
+            self.assertAlmostEqual(rep1.overall_overlap, 1.0, places=3)
+
+            # 二次缓存命中结果一致
+            rep2 = fc.compare_folders([str(d1), str(d2)], cache=cache)
+            self.assertEqual(len(rep1.matched_groups), len(rep2.matched_groups))
+            self.assertAlmostEqual(rep1.overall_overlap, rep2.overall_overlap, places=4)
+            self.assertEqual(rep1.folders[0].total_score, rep2.folders[0].total_score)
+
+            # Markdown 转义与 CSV 原子导出
+            self.assertEqual(fc._md_cell("a|b\nc"), "a\\|b c")
+            csv_p = self.root / "atomic.csv"
+            fc.export_report_csv(rep2, csv_p)
+            raw_bytes = csv_p.read_bytes()
+            self.assertTrue(raw_bytes.startswith(b"\xef\xbb\xbf"))
+            self.assertIn("文件夹汇总", raw_bytes.decode("utf-8-sig"))
+
 
 class FolderCompareDialogUITests(unittest.TestCase):
     @classmethod
@@ -256,9 +293,49 @@ class FolderCompareDialogUITests(unittest.TestCase):
             self.app.toggle_theme()
             dlg.refresh_custom_theme()
             self.qt.processEvents()
+            # 增删目录自动清理过期报告
+            d3 = self.root / "版本C_新增"
+            d3.mkdir()
+            dlg.add_folders([str(d3)])
+            self.assertIsNone(dlg._report)
+            self.assertEqual(dlg.overview_table.rowCount(), 0)
+            self.assertFalse(dlg.btn_export_rep.isEnabled())
+            # 过期代次消息被丢弃，不会污染当前视图
+            dlg._run_gen = 5
+            dlg._event_q.put(("error", (4, "stale error")))
+            dlg._poll_events()
+            self.qt.processEvents()
+            self.assertFalse(dlg._running)
         finally:
             dlg.close()
             dlg.deleteLater()
+
+    def test_sync_canvas_lru_cache_and_anchor_zoom(self):
+        from compare_ui import SyncCompareCanvas
+        p1 = self.root / "lru_1.png"
+        p2 = self.root / "lru_2.png"
+        _make_rich_scene(640, 480, 11).save(p1)
+        _make_rich_scene(640, 480, 22).save(p2)
+        canvas = SyncCompareCanvas()
+        try:
+            canvas.resize(900, 460)
+            canvas.show()
+            canvas.load_pair(str(p1), str(p2))
+            self.assertTrue(self._pump_until(lambda: canvas.pane_left._pix is not None and canvas.pane_right._pix is not None, timeout=10))
+            self.assertIn(str(p1), canvas._pix_cache)
+            self.assertIn(str(p2), canvas._pix_cache)
+            # 再次加载直接命中 LRU 缓存，无需等待加载中状态
+            canvas.load_pair(str(p1), str(p2))
+            self.assertFalse(canvas.pane_left._loading)
+            self.assertFalse(canvas.pane_right._loading)
+            canvas.set_zoom(3.0)
+            cx, cy = canvas.pane_left._clamp_center(0.0, 0.0, 3.0)
+            self.assertGreater(cx, 0.0)
+            self.assertLess(cx, 0.5)
+        finally:
+            canvas.stop()
+            canvas.close()
+            canvas.deleteLater()
 
 
 if __name__ == "__main__":

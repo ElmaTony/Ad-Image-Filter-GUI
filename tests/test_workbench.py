@@ -3014,6 +3014,93 @@ class WorkbenchTests(unittest.TestCase):
         self.assertTrue(any('扫描记录' in n for n in names))
         self.app._palette.close()
 
+    def test_v114_keyboard_nav_sim_cancel_history_export_and_detail_html(self):
+        from unittest.mock import patch
+        from PySide6.QtCore import Qt, QEvent
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtWidgets import QFileDialog
+        import ad_filter_gui as gui
+
+        # 1) 主窗口非输入框焦点下 Up / Down / Home / End 导航
+        self.app.items = list(self.rows)
+        self.app.refresh()
+        self.app.btn_add.setFocus()
+        self.qt.processEvents()
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_End, Qt.NoModifier))
+        self.assertEqual(self.app.grid.currentIndex().row(), len(self.app.model.items) - 1)
+        self.app.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Home, Qt.NoModifier))
+        self.assertEqual(self.app.grid.currentIndex().row(), 0)
+        self.app.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Down, Qt.NoModifier))
+        self.assertGreaterEqual(self.app.grid.currentIndex().row(), 1)
+        self.app.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Up, Qt.NoModifier))
+        self.assertEqual(self.app.grid.currentIndex().row(), 0)
+
+        # 2) ConfigDialog 关闭相似聚类触发 _sim_cancel
+        import threading
+        self.app._sim_cancel = threading.Event()
+        cd = self.app.build_config()
+        try:
+            cd._sync_similar_after_change({'enabled': True, 'threshold': 6}, {'enabled': False, 'threshold': 6})
+            self.assertTrue(self.app._sim_cancel.is_set())
+        finally:
+            cd.close()
+            cd.deleteLater()
+
+        # 3) HistoryDialog 仅导出筛选可见记录、台账搜索清选与空提示、无重复 Toast
+        d_a = self.root / 'v114_alpha'
+        d_b = self.root / 'v114_beta'
+        d_a.mkdir()
+        d_b.mkdir()
+        af.save_history([
+            {'id': 'h1', 'time': '2026-12-25 10:00:00', 'roots': ['v114_alpha'], 'root_paths': [str(d_a)],
+             'total': 10, 'hits': 2, 'ad': 2, 'suspect': 0, 'error': 0, 'duration': 1.0},
+            {'id': 'h2', 'time': '2026-12-25 11:00:00', 'roots': ['v114_beta'], 'root_paths': [str(d_b)],
+             'total': 20, 'hits': 0, 'ad': 0, 'suspect': 0, 'error': 0, 'duration': 2.0},
+        ])
+        hd = gui.HistoryDialog(self.app)
+        try:
+            hd.search.setText('v114_alpha')
+            out_csv = self.root / 'hist_filtered.csv'
+            with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(out_csv), 'csv')):
+                hd._export_history_csv()
+            lines = out_csv.read_text(encoding='utf-8-sig').strip().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn('v114_alpha', lines[1])
+
+            hd.view_tabs.set_index(1)
+            hd.folder_table.selectAll()
+            hd.folder_search.setText('no_such_dir_xyz')
+            self.assertFalse(hd._empty_folder_lbl.isHidden())
+            self.assertEqual(hd._selected_ledger_rows(), [])
+
+            hd.folder_search.clear()
+            hd.folder_table.selectRow(0)
+            toasts = []
+            orig_toast = self.app._toast
+            hd.show_toast = lambda msg, *a, **k: toasts.append(('dlg', msg))
+            self.app._toast = lambda msg, *a, **k: toasts.append(('app', msg))
+            try:
+                hd._add_selected_ledger_to_scan()
+            finally:
+                self.app._toast = orig_toast
+            self.assertEqual(len(toasts), 1)
+        finally:
+            hd.close()
+            hd.deleteLater()
+
+        # 4) 详情区富文本渲染保持 toPlainText() 关键内容及选区不被重置
+        self.app._refresh_detail_text(self.rows[1])
+        plain = self.app.info.toPlainText()
+        self.assertIn('OCR 识别文本', plain)
+        self.assertIn(self.rows[1]['ocr_text'], plain)
+        cur = self.app.info.textCursor()
+        cur.setPosition(0)
+        cur.movePosition(cur.MoveOperation.Right, cur.MoveMode.KeepAnchor, 4)
+        self.app.info.setTextCursor(cur)
+        self.app._refresh_detail_text(self.rows[1])
+        self.assertEqual(self.app.info.textCursor().selectedText(), cur.selectedText())
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

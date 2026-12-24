@@ -288,13 +288,14 @@ def navigation(dialog, entries):
 
 
 def _spin_arrow_urls(color_hex):
-    """生成并缓存 QSpinBox 上下小三角 PNG 文件路径（跨平台兼容 QSS url()）。"""
+    """生成并缓存 QSpinBox 上下小三角 PNG 文件路径（原子落盘防并发冲突）。"""
+    import os
     import tempfile
     from pathlib import Path
     from PySide6.QtCore import QPointF, Qt
     from PySide6.QtGui import QColor, QImage, QPainter, QPen
     cache = getattr(_spin_arrow_urls, '_cache', {})
-    if color_hex in cache and all(Path(p).exists() for p in cache[color_hex]):
+    if color_hex in cache and all(Path(p).exists() and Path(p).stat().st_size > 0 for p in cache[color_hex]):
         return cache[color_hex]
     base = Path(tempfile.gettempdir()) / 'ad_filter_spin_icons'
     try:
@@ -303,6 +304,9 @@ def _spin_arrow_urls(color_hex):
         paths = []
         for direction in ('up', 'down'):
             out = base / f'arrow_{direction}_{safe}.png'
+            if out.exists() and out.stat().st_size > 0:
+                paths.append(out.as_posix())
+                continue
             img = QImage(16, 16, QImage.Format_ARGB32_Premultiplied)
             img.fill(Qt.transparent)
             p = QPainter(img)
@@ -314,8 +318,16 @@ def _spin_arrow_urls(color_hex):
             else:
                 p.drawPolyline([QPointF(3.5, 5.8), QPointF(8.0, 10.4), QPointF(12.5, 5.8)])
             p.end()
-            if not img.save(str(out), 'PNG'):
-                return ('', '')
+            fd, tmp_name = tempfile.mkstemp(dir=str(base), prefix=f'arrow_{direction}_', suffix='.tmp')
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                if not img.save(str(tmp_path), 'PNG'):
+                    tmp_path.unlink(missing_ok=True)
+                    return ('', '')
+                os.replace(tmp_path, out)
+            finally:
+                tmp_path.unlink(missing_ok=True)
             paths.append(out.as_posix())
     except OSError:
         return ('', '')
@@ -393,8 +405,13 @@ def refresh_dialog_theme(dialog):
         f'QScrollBar:vertical {{ background:transparent; width:8px; margin:4px 2px 4px 0; }}'
         f'QScrollBar::handle:vertical {{ background:{c(T.T.border_strong)}; min-height:28px; border-radius:4px; }}'
         f'QScrollBar::handle:vertical:hover {{ background:{muted}; }}'
+        f'QScrollBar:horizontal {{ background:transparent; height:8px; margin:0 2px 2px 2px; }}'
+        f'QScrollBar::handle:horizontal {{ background:{c(T.T.border_strong)}; min-width:28px; border-radius:4px; }}'
+        f'QScrollBar::handle:horizontal:hover {{ background:{muted}; }}'
         f'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,'
-        f'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background:none; height:0px; }}'
+        f'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,'
+        f'QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,'
+        f'QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background:none; height:0px; width:0px; }}'
         f'{menu_qss}'
     )
     primary_qss = (
@@ -436,12 +453,13 @@ def refresh_dialog_theme(dialog):
             continue
         compact = btn.height() <= 28
         if compact:
+            cls_name = 'TransparentPushButton' if isinstance(btn, TransparentPushButton) else 'PushButton'
             c_push = (
-                f'PushButton {{ background:{sec_bg}; color:{text}; border:1px solid {border};'
+                f'{cls_name} {{ background:{sec_bg}; color:{text}; border:1px solid {border};'
                 f' border-radius:6px; padding:0 10px; font-size:12px; font-weight:500; outline:none; }}'
-                f'PushButton:hover {{ background:{sec_hover}; border-color:{border_strong}; }}'
-                f'PushButton:pressed {{ background:{sec_hover}; }}'
-                f'PushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{border}; }}'
+                f'{cls_name}:hover {{ background:{sec_hover}; border-color:{border_strong}; }}'
+                f'{cls_name}:pressed {{ background:{sec_hover}; }}'
+                f'{cls_name}:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{border}; }}'
             )
             setCustomStyleSheet(btn, c_push, c_push)
             continue

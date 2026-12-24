@@ -173,7 +173,7 @@ class CDSToast(QFrame):
         lay.addWidget(self.lbl)
         self.setFixedHeight(38)
         self.adjustSize()
-        self.refresh_theme(self.dark)
+        self.refresh_theme(self.dark, capture_backdrop=False)
         self._effect = QGraphicsOpacityEffect(self)
         self._effect.setOpacity(0.0)
         self.setGraphicsEffect(self._effect)
@@ -250,14 +250,15 @@ class CDSToast(QFrame):
             cx, cy = ig.center().x(), ig.center().y()
             p.drawEllipse(QRectF(cx - 10, cy - 10, 20, 20))
 
-    def refresh_theme(self, dark: bool):
+    def refresh_theme(self, dark: bool, *, capture_backdrop: bool = True):
         self.dark = bool(dark)
         color = {"ok": T.c(dark, TT.ok), "warn": T.c(dark, TT.warn), "err": T.c(dark, TT.danger)}.get(
             self.kind, T.c(dark, TT.ok))
         self.setStyleSheet("CDSToast { background: transparent; border: none; }")
         self.ico.setStyleSheet(f"color: {color}; background: transparent;")
         self.lbl.setStyleSheet(f"color: {T.c(dark, TT.text)}; background: transparent;")
-        self._capture_backdrop()
+        if capture_backdrop:
+            self._capture_backdrop()
         self.update()
 
     @classmethod
@@ -493,7 +494,7 @@ class CDSCommandPalette(QWidget):
             self._app_filter_installed = True
         self.destroyed.connect(self._remove_app_filter)
         self._filter("")
-        self.refresh_theme(self.dark)
+        self.refresh_theme(self.dark, capture_backdrop=False)
         self.reposition(parent)
         self.edit.setFocus()
 
@@ -621,7 +622,7 @@ class CDSCommandPalette(QWidget):
             self._capture_backdrop()
             self.update()
 
-    def refresh_theme(self, dark: bool):
+    def refresh_theme(self, dark: bool, *, capture_backdrop: bool = True):
         self.dark = dark
         accent = T.c(dark, TT.clay)
         bdr = T.c(dark, TT.border)
@@ -646,7 +647,8 @@ class CDSCommandPalette(QWidget):
             f"QScrollBar::handle:vertical:hover {{ background: {sb_h}; }}"
             f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,"
             f"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; height: 0px; }}")
-        self._capture_backdrop()
+        if capture_backdrop and self.isVisible():
+            self._capture_backdrop()
         self.list.viewport().update()
         self.update()
 
@@ -702,6 +704,16 @@ class CDSCommandPalette(QWidget):
                 return
         self.list.setCurrentRow(-1)
 
+    def _select_edge(self, first: bool):
+        count = self.list.count()
+        order = range(count) if first else range(count - 1, -1, -1)
+        for row in order:
+            it = self.list.item(row)
+            if it is not None and it.data(Qt.UserRole + 1) is not False and (it.flags() & Qt.ItemIsEnabled):
+                self.list.setCurrentRow(row)
+                self.list.scrollToItem(it)
+                return
+
     def _run_current(self, item=None):
         if not self.isVisible():
             return
@@ -731,6 +743,8 @@ class CDSCommandPalette(QWidget):
             self.close()
         elif e.key() in (Qt.Key_Up, Qt.Key_Down):
             self._move_selection(-1 if e.key() == Qt.Key_Up else 1)
+        elif e.key() in (Qt.Key_Home, Qt.Key_End):
+            self._select_edge(e.key() == Qt.Key_Home)
         else:
             super().keyPressEvent(e)
 
@@ -768,12 +782,18 @@ class CDSCommandPalette(QWidget):
             if event.key() in (Qt.Key_Up, Qt.Key_Down):
                 self._move_selection(-1 if event.key() == Qt.Key_Up else 1)
                 return True
+            if event.key() in (Qt.Key_Home, Qt.Key_End) and not self.edit.text():
+                self._select_edge(event.key() == Qt.Key_Home)
+                return True
         if watched is self.list and event.type() == QEvent.KeyPress:
             if event.key() == Qt.Key_Escape:
                 self.close()
                 return True
             if event.key() in (Qt.Key_Up, Qt.Key_Down):
                 self._move_selection(-1 if event.key() == Qt.Key_Up else 1)
+                return True
+            if event.key() in (Qt.Key_Home, Qt.Key_End):
+                self._select_edge(event.key() == Qt.Key_Home)
                 return True
             if event.key() in (Qt.Key_Return, Qt.Key_Enter):
                 self._run_current()
@@ -791,6 +811,5 @@ class CDSCommandPalette(QWidget):
         p = cls(parent, commands)
         p.show()
         p.raise_()
-        p._capture_backdrop()
         p.edit.setFocus(Qt.ShortcutFocusReason)
         return p
