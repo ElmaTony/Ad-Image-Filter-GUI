@@ -184,3 +184,76 @@ ICON_B64 = (
     "huSh3aHVAFHKTBgiw88bAegOiQFRCkwYYqPvTt4MpDskBEQxMiGPDL+LvBvQoZAYEIXMhDw0+u7k9eBSQYJA5DMT8tzgD6WgBtsb"
     "JArEUDChwIw9Ff8fRHjOsedHYX4AAAAASUVORK5CYII="
 )
+
+
+_ICON_IMG_CACHE = None
+_ICON_PIX_CACHE: dict[tuple[int, float, float], object] = {}
+_APP_QICON_CACHE = None
+
+
+def get_app_image():
+    """解码并缓存 256×256 应用图标原图，全局只解码一次 Base64。"""
+    global _ICON_IMG_CACHE
+    if _ICON_IMG_CACHE is None:
+        import base64
+        from PySide6.QtGui import QImage
+        try:
+            _ICON_IMG_CACHE = QImage.fromData(base64.b64decode(ICON_B64), "PNG")
+        except Exception:
+            _ICON_IMG_CACHE = QImage()
+    return _ICON_IMG_CACHE
+
+
+def get_app_pixmap(size: int = 16, dpr: float = 1.0, radius_ratio: float = 0.22):
+    """按物理像素与抗锯齿圆角遮罩渲染清晰图标，消除原图 1-bit 硬切圆角锯齿与小尺寸发虚。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QPainter, QPainterPath, QPixmap
+
+    dpr_q = round(max(1.0, min(3.0, float(dpr))), 2)
+    rad_q = round(max(0.0, min(0.5, float(radius_ratio))), 3)
+    key = (int(size), dpr_q, rad_q)
+    hit = _ICON_PIX_CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    px = max(1, int(round(size * dpr_q)))
+    img = get_app_image()
+    if img.isNull():
+        pm = QPixmap(px, px)
+        pm.fill(Qt.transparent)
+        pm.setDevicePixelRatio(dpr_q)
+        return pm
+
+    # 稍内缩 2% 后做抗锯齿圆角裁剪，彻底包住并柔化原图外围 1-bit 锯齿边
+    scaled = QPixmap.fromImage(img).scaled(px, px, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    canvas = QPixmap(px, px)
+    canvas.fill(Qt.transparent)
+    p = QPainter(canvas)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    clip = QPainterPath()
+    rad = px * rad_q
+    clip.addRoundedRect(0.0, 0.0, float(px), float(px), rad, rad)
+    p.setClipPath(clip)
+    p.drawPixmap(0, 0, scaled)
+    p.end()
+    canvas.setDevicePixelRatio(dpr_q)
+    if len(_ICON_PIX_CACHE) > 48:
+        _ICON_PIX_CACHE.clear()
+    _ICON_PIX_CACHE[key] = canvas
+    return canvas
+
+
+def get_app_icon():
+    """返回含 16/20/24/32/48/64/128/256 多档抗锯齿清晰位图的窗口/任务栏 QIcon。"""
+    global _APP_QICON_CACHE
+    if _APP_QICON_CACHE is not None:
+        return _APP_QICON_CACHE
+    from PySide6.QtGui import QIcon
+    icon = QIcon()
+    for sz in (16, 20, 24, 32, 48, 64, 128, 256):
+        pm = get_app_pixmap(size=sz, dpr=1.0, radius_ratio=0.22)
+        if not pm.isNull():
+            icon.addPixmap(pm)
+    _APP_QICON_CACHE = icon
+    return icon

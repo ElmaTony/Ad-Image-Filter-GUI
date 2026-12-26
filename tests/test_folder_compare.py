@@ -602,6 +602,70 @@ class FolderCompareDialogUITests(unittest.TestCase):
             dlg.close()
             dlg.deleteLater()
 
+    def test_v117_single_max_button_keep_zoom_center_theme_refresh_and_fast_sample(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtCore import QEvent
+        from compare_ui import FolderCompareDialog
+        import folder_compare as fc
+
+        # 1) 轻提取模式（_light_only）序列化往返与升级补全完整缓存
+        d_a = self.root / "v117_A"
+        d_b = self.root / "v117_B"
+        d_a.mkdir()
+        d_b.mkdir()
+        p_a = d_a / "scene_01.png"
+        p_b = d_b / "scene_01.jpg"
+        p_extra = d_a / "scene_02.png"
+        _make_rich_scene(900, 680, 701).save(p_a)
+        _make_rich_scene(900, 680, 701).save(p_b, quality=72)
+        _make_rich_scene(900, 680, 702).save(p_extra)
+
+        rec_light, _, raw_light = fc._extract_image_record_ex(p_a, 0, d_a, self.app.cfg, fc.CompareOptions(quality_mode="fast_sample"), light_only=True)
+        self.assertTrue(rec_light._light_only)
+        self.assertIsNotNone(raw_light)
+        rec_back = fc.ImageRecord(path=str(p_a), folder_idx=0, rel_path="scene_01.png", name="scene_01.png", file_size=p_a.stat().st_size)
+        ok_l, _ = fc._deserialize_record_features(raw_light, rec_back, self.app.cfg, fc.CompareOptions(quality_mode="fast_sample"), allow_light=True)
+        self.assertTrue(ok_l)
+        self.assertTrue(rec_back._light_only)
+        # full 模式下遇到 light_only 缓存应拒绝命中，强制重算完整画质
+        rec_full = fc.ImageRecord(path=str(p_a), folder_idx=0, rel_path="scene_01.png", name="scene_01.png", file_size=p_a.stat().st_size)
+        ok_f, _ = fc._deserialize_record_features(raw_light, rec_full, self.app.cfg, fc.CompareOptions(quality_mode="full"), allow_light=False)
+        self.assertFalse(ok_f)
+        fc._hydrate_light_record_quality(rec_back)
+        self.assertFalse(rec_back._light_only)
+        self.assertGreater(rec_back.hf_residual, 0.0)
+
+        # 2) 对比弹窗：无重复最大化按钮、刷新主题不自锁、保持缩放切图不归零且 Esc 优先复位缩放
+        dlg = FolderCompareDialog(self.app, initial_dirs=[str(d_a), str(d_b)])
+        try:
+            dlg.show()
+            max_btns = [w for w in dlg._header_frame.findChildren(type(dlg.maxButton)) if w.objectName() == "dialogMax"]
+            self.assertEqual(len(max_btns), 1)
+            dlg.start_compare()
+            self.assertTrue(self._pump_until(lambda: dlg._report is not None, timeout=20))
+            # 主题刷新不应被 _in_theme_refresh 自锁跳过
+            dlg._in_theme_refresh = False
+            dlg.refresh_custom_theme()
+            self.assertFalse(dlg._in_theme_refresh)
+            # PK 页保持缩放切未缓存图保留归一化视口中心，且 Esc 先复原缩放不关窗
+            dlg.tabs.set_index(1)
+            self.assertTrue(self._pump_until(lambda: dlg.pk_canvas.pane_left._pix is not None, timeout=10))
+            dlg.pk_canvas.cb_keep_zoom.setChecked(True)
+            dlg.pk_canvas.set_zoom(4.0)
+            dlg.pk_canvas.center_norm = (0.32, 0.68)
+            dlg.pk_canvas.load_pair(str(p_extra), str(p_b))
+            self.assertAlmostEqual(dlg.pk_canvas.zoom, 4.0, places=2)
+            self.assertLess(dlg.pk_canvas.center_norm[0], 0.42)
+            self.assertGreater(dlg.pk_canvas.center_norm[1], 0.58)
+            # 放大态按 Esc 复位至 1.0x 而弹窗仍保持打开
+            dlg._on_escape()
+            self.assertAlmostEqual(dlg.pk_canvas.zoom, 1.0, places=2)
+            self.assertTrue(dlg.isVisible())
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

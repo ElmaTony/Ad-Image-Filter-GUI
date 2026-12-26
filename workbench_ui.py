@@ -161,6 +161,7 @@ class ReviewCategories(QWidget):
             return
         dark = isDarkTheme()
         role = self.ROLES[idx] if idx > 0 else 'gray'
+        was_hidden = not self._indicator.isVisible()
         self._indicator.set_style_state(dark, role)
         self._indicator.show()
         self._indicator.lower()
@@ -171,7 +172,7 @@ class ReviewCategories(QWidget):
             except RuntimeError:
                 pass
             self._slide = None
-        if animate and self.isVisible() and self._indicator.geometry().width() > 0:
+        if animate and not was_hidden and self.isVisible() and self._indicator.geometry().width() > 0:
             anim = QPropertyAnimation(self._indicator, b'geometry', self)
             anim.setDuration(220)
             anim.setEasingCurve(T.EASE_OUT)
@@ -384,7 +385,9 @@ def adapt_workbench(app):
     """缩放使用逻辑尺寸；窄窗保留扫描主动作，低频入口转入文字菜单。"""
     if not hasattr(app, 'disposal_controls'):
         return
-    compact = app.width() < 1260
+    # 扫描态「暂停/取消」高亮生效时稍微放宽折叠阈值，防 1280px 窄屏挤压右侧工具按钮
+    scanning_extra = 80 if (hasattr(app, 'btn_cancel') and app.btn_cancel.isEnabled()) else 0
+    compact = app.width() < (1260 + scanning_extra)
     for name in ('btn_history', 'btn_compare', 'btn_restore', 'btn_palette', 'btn_theme', 'btn_about'):
         btn = getattr(app, name, None)
         if btn is not None:
@@ -547,10 +550,17 @@ def build_workbench(app):
     app._search_timer.setSingleShot(True)
     app._search_timer.setInterval(250)
     app._search_timer.timeout.connect(app.refresh)
+    def _refresh_search_now(focus_grid: bool = False):
+        if hasattr(app, '_search_timer'):
+            app._search_timer.stop()
+        app.refresh()
+        if focus_grid and hasattr(app, 'grid'):
+            app.grid.setFocus(Qt.OtherFocusReason)
+
     app.f_search.textChanged.connect(lambda _: app._search_timer.start())
-    app.f_search.returnPressed.connect(lambda: (app.refresh(), app.grid.setFocus(Qt.OtherFocusReason)))
-    app.f_search.searchSignal.connect(lambda _='': (app.refresh(), app.grid.setFocus(Qt.OtherFocusReason)))
-    app.f_search.clearSignal.connect(app.refresh)
+    app.f_search.returnPressed.connect(lambda: _refresh_search_now(True))
+    app.f_search.searchSignal.connect(lambda _='': _refresh_search_now(True))
+    app.f_search.clearSignal.connect(lambda: _refresh_search_now(False))
     filters.addWidget(app.f_search, 1)
     app.f_reason = ComboBox(fbar)
     app.f_reason.addItem('全部原因')

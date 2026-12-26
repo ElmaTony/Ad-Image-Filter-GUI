@@ -212,6 +212,12 @@ def load_config() -> dict:
             loaded_user = True
         except Exception as e:
             print(f"配置读取失败，使用默认配置：{e}")
+            try:
+                backup = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.corrupt.{int(time.time())}")
+                if not backup.exists():
+                    shutil.copy2(CONFIG_PATH, backup)
+            except OSError:
+                pass
     if loaded_user:
         # —— 旧配置迁移：历史版本默认把 max_dim 写成 2200，比现默认 1600 慢一倍多；
         #    仅迁移历史默认值 2200，保留用户显式设定的其他合法数值。
@@ -426,6 +432,7 @@ class Cache:
                 self.conn.execute("ALTER TABLE results_v2 RENAME TO results")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_results_ts ON results(ts)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_compare_features_ts ON compare_features(ts)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_compare_features_ver ON compare_features(version)")
             self.conn.commit()
             self._prune_unlocked()
         except Exception:
@@ -849,6 +856,7 @@ def _patch_ocr_det_preprocess(ocr, det_limit_side_len: int = 1200):
     if getattr(text_det, "limit_type", None) != "max":
         return False
     try:
+        import cv2
         import numpy as np
         from rapidocr_onnxruntime.ch_ppocr_det.utils import DetPreProcess
     except Exception:
@@ -873,25 +881,36 @@ def _patch_ocr_det_preprocess(ocr, det_limit_side_len: int = 1200):
             scale_f = float(1.0 / (255.0 * float(std_f32[0])))
             mean_val = float(mean_f32[0]) * 255.0
             mean_tuple = (mean_val, mean_val, mean_val)
+            lut_1d = ((vals - mean_f32[0]) / std_f32[0]).astype(np.float32)
             try:
-                import cv2 as _cv2
-
-                def _fast_preprocess(img, _dp=dp_inst, _cv=_cv2, _sf=scale_f, _mt=mean_tuple):
+                def _fast_preprocess(img, _dp=dp_inst, _cv=cv2, _sf=scale_f, _mt=mean_tuple, _lut=lut_1d):
                     resized = _dp.resize(img)
                     if resized is None:
                         return None
+                    if resized.ndim == 2:
+                        plane = _lut[resized]
+                        out = np.empty((1, 3, plane.shape[0], plane.shape[1]), dtype=np.float32)
+                        out[0, 0] = plane
+                        out[0, 1] = plane
+                        out[0, 2] = plane
+                        return out
                     swap = bool(getattr(_OCR_LOCAL, "input_is_rgb", False))
                     return _cv.dnn.blobFromImage(
                         resized, scalefactor=_sf, mean=_mt, swapRB=swap, crop=False
                     )
                 supports_rgb = True
             except Exception:
-                lut_1d = ((vals - mean_f32[0]) / std_f32[0]).astype(np.float32)
-
                 def _fast_preprocess(img, _dp=dp_inst, _lut=lut_1d):
                     resized = _dp.resize(img)
                     if resized is None:
                         return None
+                    if resized.ndim == 2:
+                        plane = _lut[resized]
+                        out = np.empty((1, 3, plane.shape[0], plane.shape[1]), dtype=np.float32)
+                        out[0, 0] = plane
+                        out[0, 1] = plane
+                        out[0, 2] = plane
+                        return out
                     if getattr(_OCR_LOCAL, "input_is_rgb", False):
                         resized = resized[:, :, ::-1]
                     return np.ascontiguousarray(_lut[resized].transpose((2, 0, 1))[np.newaxis, :])
@@ -899,24 +918,31 @@ def _patch_ocr_det_preprocess(ocr, det_limit_side_len: int = 1200):
         else:
             luts = [((vals - mean_f32[c]) / std_f32[c]).astype(np.float32) for c in range(3)]
 
-            def _fast_preprocess(img, _dp=dp_inst, _luts=luts):
+            def _fast_preprocess(img, _dp=dp_inst, _luts=luts, _cv=cv2):
                 resized = _dp.resize(img)
                 if resized is None:
                     return None
+                if resized.ndim == 2:
+                    out = np.empty((1, 3, resized.shape[0], resized.shape[1]), dtype=np.float32)
+                    np.take(_luts[0], resized, out=out[0, 0])
+                    np.take(_luts[1], resized, out=out[0, 1])
+                    np.take(_luts[2], resized, out=out[0, 2])
+                    return out
                 swap = bool(getattr(_OCR_LOCAL, "input_is_rgb", False))
+                c0, c1, c2 = _cv.split(resized)
                 out = np.empty((1, 3, resized.shape[0], resized.shape[1]), dtype=np.float32)
                 if swap:
-                    out[0, 0] = _luts[0][resized[:, :, 2]]
-                    out[0, 1] = _luts[1][resized[:, :, 1]]
-                    out[0, 2] = _luts[2][resized[:, :, 0]]
+                    np.take(_luts[0], c2, out=out[0, 0])
+                    np.take(_luts[1], c1, out=out[0, 1])
+                    np.take(_luts[2], c0, out=out[0, 2])
                 else:
-                    out[0, 0] = _luts[0][resized[:, :, 0]]
-                    out[0, 1] = _luts[1][resized[:, :, 1]]
-                    out[0, 2] = _luts[2][resized[:, :, 2]]
+                    np.take(_luts[0], c0, out=out[0, 0])
+                    np.take(_luts[1], c1, out=out[0, 1])
+                    np.take(_luts[2], c2, out=out[0, 2])
                 return out
             supports_rgb = True
 
-        # 冒烟校验一次（含 RGB 与 BGR 逐像素等价验证），失败时保持原始 get_preprocess
+        # 冒烟校验一次（含 RGB、BGR 与单通道灰度逐像素等价验证），失败时保持原始 get_preprocess
         probe_bgr = np.arange(64 * 64 * 3, dtype=np.uint8).reshape(64, 64, 3)
         probe = _fast_preprocess(probe_bgr)
         if probe is None or probe.dtype != np.float32 or probe.ndim != 4 or probe.shape[1] != 3:
@@ -929,7 +955,18 @@ def _patch_ocr_det_preprocess(ocr, det_limit_side_len: int = 1200):
                 _OCR_LOCAL.input_is_rgb = False
             if probe_rgb is None or not np.allclose(probe, probe_rgb, atol=1e-6):
                 supports_rgb = False
+        # 验证 2D 灰度图直通（免除无字亮通图的整图 GRAY2BGR 扩展）
+        supports_gray = False
+        try:
+            probe_g = np.arange(64 * 64, dtype=np.uint8).reshape(64, 64)
+            ref_g3 = _fast_preprocess(cv2.cvtColor(probe_g, cv2.COLOR_GRAY2BGR))
+            got_g2 = _fast_preprocess(probe_g)
+            if ref_g3 is not None and got_g2 is not None and np.allclose(ref_g3, got_g2, atol=1e-6):
+                supports_gray = True
+        except Exception:
+            supports_gray = False
         text_det.get_preprocess = lambda _max_wh, _fn=_fast_preprocess: _fn
+        text_det._supports_gray_2d = supports_gray
         return supports_rgb
     except Exception:
         return False
@@ -968,7 +1005,9 @@ def _patch_ocr_pipeline(ocr, det_rgb_direct: bool):
                     img, M, (img_crop_width, img_crop_height),
                     borderMode=cv2.BORDER_REPLICATE, flags=cv2.INTER_CUBIC,
                 )
-                if is_rgb and dst_img.ndim == 3 and dst_img.shape[2] == 3:
+                if dst_img.ndim == 2:
+                    dst_img = cv2.cvtColor(dst_img, cv2.COLOR_GRAY2BGR)
+                elif is_rgb and dst_img.ndim == 3 and dst_img.shape[2] == 3:
                     dst_img = cv2.cvtColor(dst_img, cv2.COLOR_RGB2BGR)
                 if dst_img.shape[0] * 1.0 / max(1, dst_img.shape[1]) >= 1.5:
                     dst_img = np.rot90(dst_img)
@@ -977,6 +1016,16 @@ def _patch_ocr_pipeline(ocr, det_rgb_direct: bool):
 
         ocr.get_crop_img_list = _fast_get_crop_img_list
         rgb_direct_ok = bool(det_rgb_direct)
+        if getattr(getattr(ocr, "text_det", None), "_supports_gray_2d", False) and hasattr(ocr, "load_img"):
+            orig_load_img = ocr.load_img
+            def _fast_load_img(img_content, _orig=orig_load_img):
+                if (getattr(_OCR_LOCAL, "input_is_gray", False)
+                        and isinstance(img_content, np.ndarray)
+                        and img_content.ndim == 2 and img_content.dtype == np.uint8):
+                    return img_content
+                return _orig(img_content)
+            ocr.load_img = _fast_load_img
+            ocr._gray_direct = True
 
     # 2) 加速 TextClassifier（去 deepcopy + 预分配 batch + LUT）
     text_cls = getattr(ocr, "text_cls", None)
@@ -1161,7 +1210,13 @@ def _create_ocr():
                 so.enable_cpu_mem_arena = True
                 so.enable_mem_pattern = True
                 try:
+                    import onnxruntime as _ort
+                    so.graph_optimization_level = _ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                except Exception:
+                    pass
+                try:
                     so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                    so.add_session_config_entry("session.set_denormal_as_zero", "1")
                 except Exception:
                     pass
                 return so
@@ -1199,10 +1254,16 @@ def _ocr_ndarray(img) -> list[str]:
 
     engine = get_ocr()
     rgb_direct = bool(getattr(engine, "_rgb_direct", False))
+    gray_direct = bool(getattr(engine, "_gray_direct", False))
     use_rgb_flag = False
+    use_gray_flag = False
     if isinstance(img, np.ndarray):
         if img.ndim == 2:
-            arr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+            if gray_direct and img.dtype == np.uint8:
+                arr = img if img.flags["C_CONTIGUOUS"] else np.ascontiguousarray(img)
+                use_gray_flag = True
+            else:
+                arr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
         elif rgb_direct and img.ndim == 3 and img.shape[2] == 3:
             arr = img if img.flags["C_CONTIGUOUS"] else np.ascontiguousarray(img)
             use_rgb_flag = True
@@ -1218,7 +1279,12 @@ def _ocr_ndarray(img) -> list[str]:
             else:
                 arr = cv2.cvtColor(raw, cv2.COLOR_RGB2BGR)
         elif mode == "L":
-            arr = cv2.cvtColor(np.asarray(img), cv2.COLOR_GRAY2BGR)
+            raw = np.asarray(img)
+            if gray_direct and raw.ndim == 2 and raw.dtype == np.uint8:
+                arr = raw if raw.flags["C_CONTIGUOUS"] else np.ascontiguousarray(raw)
+                use_gray_flag = True
+            else:
+                arr = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR)
         else:
             raw = np.asarray(img.convert("RGB"))
             if rgb_direct:
@@ -1227,13 +1293,16 @@ def _ocr_ndarray(img) -> list[str]:
             else:
                 arr = cv2.cvtColor(raw, cv2.COLOR_RGB2BGR)
     prev_flag = getattr(_OCR_LOCAL, "input_is_rgb", False)
+    prev_gray = getattr(_OCR_LOCAL, "input_is_gray", False)
     _OCR_LOCAL.input_is_rgb = use_rgb_flag
+    _OCR_LOCAL.input_is_gray = use_gray_flag
     try:
         result, _elapse = engine(arr)
     except Exception as e:
         raise RuntimeError(f'OCR 推理失败：{e}') from e
     finally:
         _OCR_LOCAL.input_is_rgb = prev_flag
+        _OCR_LOCAL.input_is_gray = prev_gray
     if not result:
         return []
     return [str(item[1]) for item in result]
@@ -1246,7 +1315,7 @@ def _bright_dilated_array(mask):
     # 对 bool 掩码（True=黑字前景, False=白底背景）执行 erode 与原 dilate(where(mask, 0, 255), 3x3) 逐像素等价
     eroded = cv2.erode(mask.view(np.uint8) if mask.dtype == np.bool_ else mask.astype(np.uint8, copy=False),
                        np.ones((3, 3), dtype=np.uint8))
-    return np.where(eroded != 0, np.uint8(0), np.uint8(255))
+    return cv2.threshold(eroded, 0, 255, cv2.THRESH_BINARY_INV)[1]
 
 
 def _bright_from_mask(mask) -> Image.Image:
@@ -1289,7 +1358,7 @@ def _bright_prepare_ocr_roi(mask, ksize: int = 41, pad: int = 32):
         sub = eroded[y0:y1, x0:x1]
     else:
         sub = eroded
-    return np.ascontiguousarray(np.where(sub != 0, np.uint8(0), np.uint8(255)))
+    return cv2.threshold(sub, 0, 255, cv2.THRESH_BINARY_INV)[1]
 
 
 def _crop_bright_roi(dilated, pad: int = 32):
@@ -1363,9 +1432,21 @@ def is_blank_image(img) -> bool:
     return all(low == high for low, high in rgb.getextrema())
 
 
+def _wrap_rgb_array(arr) -> Image.Image:
+    """将独占 C 连续 RGB uint8 ndarray 零拷贝封装为 PIL.Image，避免整图二次 memcpy。"""
+    import numpy as np
+    if not arr.flags["C_CONTIGUOUS"]:
+        arr = np.ascontiguousarray(arr)
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    res = Image.frombuffer("RGB", (w, h), arr, "raw", "RGB", 0, 1)
+    res.readonly = 0
+    res._rgb_arr = arr
+    return res
+
+
 def _pil_to_rgb(im: Image.Image) -> Image.Image:
     """无损安全转 8-bit RGB：
-    1) 普通不透明 RGB/L/CMYK/YCbCr 保持原生快速路径，零额外开销；
+    1) 普通不透明 RGB/L/CMYK/YCbCr 保持原生快速路径，零额外整图二次拷贝；
     2) 16-bit / 浮点灰度图（I;16 / I / F）按动态范围线性映射到 0..255，避免 Pillow 直接截断成全白；
     3) 含透明通道的贴纸/水印/二维码（RGBA / LA / PA / P+transparency）按前景明度合成到对比衬底，
        避免黑字透明底或白字透明底在丢弃 Alpha 后变成纯黑/纯白导致漏检与黑块预览。"""
@@ -1373,9 +1454,7 @@ def _pil_to_rgb(im: Image.Image) -> Image.Image:
     if mode == "RGB":
         import numpy as np
         arr = np.array(im, copy=True)
-        res = Image.fromarray(arr)
-        res._rgb_arr = arr
-        return res
+        return _wrap_rgb_array(arr)
     if mode.startswith("I;16") or mode in ("I", "F"):
         import numpy as np
         arr = np.asarray(im, dtype=np.float32)
@@ -1406,13 +1485,9 @@ def _pil_to_rgb(im: Image.Image) -> Image.Image:
             bg_rgb = np.array((48, 48, 52) if use_dark_bg else (255, 255, 255), dtype=np.uint16)
             a16 = alpha.astype(np.uint16)[:, :, None]
             out = ((arr[:, :, :3].astype(np.uint16) * a16 + bg_rgb * (np.uint16(255) - a16) + np.uint16(127)) // np.uint16(255)).astype(np.uint8)
-            res = Image.fromarray(out)
-            res._rgb_arr = out
-            return res
+            return _wrap_rgb_array(out)
         out = np.ascontiguousarray(arr[:, :, :3])
-        res = Image.fromarray(out)
-        res._rgb_arr = out
-        return res
+        return _wrap_rgb_array(out)
     return im.convert("RGB")
 
 
@@ -1460,9 +1535,7 @@ def _resize_rgb_bounded(img: Image.Image, max_dim: int) -> Image.Image:
         if src_arr is None or src_arr.shape[:2] != (h, w):
             src_arr = np.asarray(img)
         resized = cv2.resize(src_arr, (nw, nh), interpolation=cv2.INTER_AREA)
-        res = Image.fromarray(resized)
-        res._rgb_arr = resized
-        return res
+        return _wrap_rgb_array(resized)
     except Exception:
         return ImageOps.contain(img, (max_dim, max_dim))
 
@@ -1945,24 +2018,27 @@ def _get_low_sat_min_v_lut():
 
 def _bright_stroke_mask(rgb_arr, thr: int, vmax=None, vmin=None):
     """与 Pillow convert('HSV') 后 `(V >= thr) & (S <= 70)` 在全部 256^3 RGB 颜色上位级 100% 等价，
-    跳过无用的色相计算；当高亮像素占比不足 0.05% 时直接短路返回 (None, vmax, vmin)。"""
+    单次 cv2.split 解交织 + SIMD 比较，跳过无用色相计算与非连续通道拷贝；高亮占比不足 0.05% 时直接短路。"""
     import cv2
 
     min_pixels = rgb_arr.shape[0] * rgb_arr.shape[1] * 0.0005
+    channels = None
     if vmax is None:
-        c0, c1, c2 = rgb_arr[:, :, 0], rgb_arr[:, :, 1], rgb_arr[:, :, 2]
-        vmax = cv2.max(cv2.max(c0, c1), c2)
-    bright = vmax >= thr
-    if float(cv2.countNonZero(bright.view("uint8"))) < min_pixels:
+        channels = cv2.split(rgb_arr)
+        vmax = cv2.max(cv2.max(channels[0], channels[1]), channels[2])
+    bright_u8 = cv2.compare(vmax, int(thr), cv2.CMP_GE)
+    if float(cv2.countNonZero(bright_u8)) < min_pixels:
         return None, vmax, vmin
     if vmin is None:
-        c0, c1, c2 = rgb_arr[:, :, 0], rgb_arr[:, :, 1], rgb_arr[:, :, 2]
-        vmin = cv2.min(cv2.min(c0, c1), c2)
+        if channels is None:
+            channels = cv2.split(rgb_arr)
+        vmin = cv2.min(cv2.min(channels[0], channels[1]), channels[2])
     thresh_min = cv2.LUT(vmax, _get_low_sat_min_v_lut())
-    mask = bright & (vmin >= thresh_min)
-    if float(cv2.countNonZero(mask.view("uint8"))) < min_pixels:
+    low_sat_u8 = cv2.compare(vmin, thresh_min, cv2.CMP_GE)
+    mask_u8 = cv2.bitwise_and(bright_u8, low_sat_u8)
+    if float(cv2.countNonZero(mask_u8)) < min_pixels:
         return None, vmax, vmin
-    return mask, vmax, vmin
+    return mask_u8.astype(bool, copy=False), vmax, vmin
 
 
 def _extract_frame_inputs_with_mid(im: Image.Image, orient: int, max_dim: int, strip_ratio: float,
@@ -2456,6 +2532,10 @@ def analyze_file(path: Path, cfg: dict, cache: Cache, enable: dict,
                             best_verdict, best_score, best_qr_suspect = verdict, score, f_qr_sus
                             best_reasons = extra_reasons
                             break
+                        if verdict == "error" and best_verdict != "ad":
+                            best_verdict, best_score, best_qr_suspect = "error", 0.0, False
+                            best_reasons = extra_reasons
+                            continue
                         if (verdict != "clean" or f_qr_sus) and best_verdict == "clean" and not best_qr_suspect:
                             best_verdict, best_score, best_qr_suspect = verdict, score, f_qr_sus
                             best_reasons = extra_reasons

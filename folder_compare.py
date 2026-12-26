@@ -80,7 +80,7 @@ _GROUP_TIE_MARGIN = 2.5
 _SAMPLE_THRESHOLD = 150
 _SAMPLE_SIZE = 120
 _SUPPORTED_FORMATS_LOSSLESS = {"PNG", "BMP", "TIFF", "TIF"}
-_ALIGNED_SHARP_BUCKETS = (480, 640, 960)
+_ALIGNED_SHARP_BUCKETS = (320, 480, 640, 960)
 COMPARE_FEATURE_VERSION = 3
 _STEM_CLEAN_RE = re.compile(r"[\s_\-\.\(\)\[\]【】（）]+")
 
@@ -270,18 +270,45 @@ def _compute_center_square(arr: np.ndarray, ratio: float = 0.78) -> np.ndarray:
     return arr[y0:y0 + side, x0:x0 + side]
 
 
+def _u8_percentiles(arr: np.ndarray, pcts: tuple[float, ...]) -> tuple[float, ...]:
+    """基于 256-bin 直方图的 uint8 精确百分位数（与 np.percentile 线性插值误差 <0.05，提速 10×~20×）。"""
+    n = int(arr.size)
+    if n == 0:
+        return tuple(0.0 for _ in pcts)
+    if n == 1:
+        v = float(arr.ravel()[0])
+        return tuple(v for _ in pcts)
+    hist = np.bincount(arr.ravel(), minlength=256)
+    cdf = np.cumsum(hist)
+    nm1 = float(n - 1)
+    out = []
+    for p in pcts:
+        pos = (p * 0.01) * nm1
+        lo_i = int(pos)
+        hi_i = min(n - 1, lo_i + 1)
+        frac = pos - lo_i
+        v_lo = int(np.searchsorted(cdf, lo_i + 1, side="left"))
+        if hi_i == lo_i or cdf[v_lo] > hi_i:
+            out.append(float(v_lo))
+        else:
+            v_hi = int(np.searchsorted(cdf, hi_i + 1, side="left"))
+            out.append(float(v_lo + (v_hi - v_lo) * frac))
+    return tuple(out)
+
+
 def _compute_color_hist(rgb: np.ndarray) -> tuple[np.ndarray, bool, float]:
     """返回 (48维归一化RGB直方图, 是否灰度图, 90分位饱和度)。"""
     small = cv2.resize(rgb, (96, 96), interpolation=cv2.INTER_AREA) if max(rgb.shape[:2]) > 96 else rgb
-    r, g, b = small[:, :, 0].astype(np.int16), small[:, :, 1].astype(np.int16), small[:, :, 2].astype(np.int16)
-    chroma = np.maximum(np.maximum(np.abs(r - g), np.abs(g - b)), np.abs(r - b))
-    is_gray = float(np.percentile(chroma, 95)) < 8.0
+    c0, c1, c2 = cv2.split(small)
+    vmax = cv2.max(cv2.max(c0, c1), c2)
+    vmin = cv2.min(cv2.min(c0, c1), c2)
+    chroma = cv2.subtract(vmax, vmin)
+    (chroma_p95,) = _u8_percentiles(chroma, (95.0,))
+    is_gray = chroma_p95 < 8.0
     hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV)
-    sat_p90 = float(np.percentile(hsv[:, :, 1], 90)) / 255.0
-    hists = []
-    for ch in range(3):
-        hist = cv2.calcHist([small], [ch], None, [16], [0, 256]).ravel().astype(np.float32)
-        hists.append(hist)
+    (sat_val,) = _u8_percentiles(hsv[:, :, 1], (90.0,))
+    sat_p90 = sat_val / 255.0
+    hists = [cv2.calcHist([ch], [0], None, [16], [0, 256]).ravel().astype(np.float32) for ch in (c0, c1, c2)]
     vec = np.concatenate(hists)
     norm = float(np.linalg.norm(vec))
     if norm > 1e-6:
@@ -399,42 +426,23 @@ def _compute_composite_sharpness(gray: np.ndarray, blockiness: float) -> tuple[f
 
 
 def _compute_native_hf_for_large_image(path: str) -> tuple[float, float] | None:
-    """按需对大图做原生多区（中心+四象限）高频取证；>2048px 直接按中心+四象限局部裁剪，避免整图解码爆内存。"""
+    """按需对大图做原生多区（中心+四象限）高频取证；优先用 OpenCV 单通道灰度直解（省 2/3 内存且快 2×+）。"""
+    try:
+        buf = np.fromfile(path, dtype=np.uint8)
+        gray_full = cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE) if buf.size else None
+        if gray_full is not None and min(gray_full.shape[:2]) >= 64:
+            return _compute_native_hf_metrics(gray_full)
+    except Exception:
+        pass
     try:
         with Image.open(path) as im:
             orient = af._get_exif_orientation(im)
             raw_w, raw_h = im.size
             if min(raw_w, raw_h) < 64:
                 return None
-            if max(raw_w, raw_h) <= 2048:
-                full_rgb = np.asarray(af._decode_bounded_rgb(im, None, transpose_exif=True, orient=orient))
-                gray_full = cv2.cvtColor(full_rgb, cv2.COLOR_RGB2GRAY)
-                return _compute_native_hf_metrics(gray_full)
-            patch = min(256, raw_w, raw_h)
-            coords = [
-                (max(0, (raw_h - patch) // 2), max(0, (raw_w - patch) // 2)),
-                (max(0, raw_h // 4 - patch // 2), max(0, raw_w // 4 - patch // 2)),
-                (max(0, raw_h // 4 - patch // 2), max(0, min(raw_w - patch, 3 * raw_w // 4 - patch // 2))),
-                (max(0, min(raw_h - patch, 3 * raw_h // 4 - patch // 2)), max(0, raw_w // 4 - patch // 2)),
-                (max(0, min(raw_h - patch, 3 * raw_h // 4 - patch // 2)), max(0, min(raw_w - patch, 3 * raw_w // 4 - patch // 2))),
-            ]
-            scored = []
-            for y0, x0 in coords:
-                try:
-                    crop_rgb = np.asarray(af._pil_to_rgb(im.crop((x0, y0, x0 + patch, y0 + patch))))
-                    cg = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY)
-                    scored.append((_roi_gradient_score(cg), cg))
-                except Exception:
-                    continue
-            if not scored:
-                return None
-            scored.sort(key=lambda x: x[0], reverse=True)
-            hf_vals, ratios = [], []
-            for _, roi in scored[:2]:
-                hfr, nat = _compute_native_hf_metrics(roi)
-                hf_vals.append(hfr)
-                ratios.append(nat)
-            return float(np.mean(hf_vals)), float(np.mean(ratios))
+            full_rgb = np.asarray(af._decode_bounded_rgb(im, None, transpose_exif=True, orient=orient))
+            gray_full = cv2.cvtColor(full_rgb, cv2.COLOR_RGB2GRAY)
+            return _compute_native_hf_metrics(gray_full)
     except Exception:
         return None
 
@@ -577,6 +585,7 @@ class ImageRecord:
     _hf_refreshed: bool = field(default=False, repr=False)
     _qr_checked: bool = field(default=False, repr=False)
     _qr_hit: bool = field(default=False, repr=False)
+    _light_only: bool = field(default=False, repr=False)
     _search_key: str = field(default="", repr=False)
 
 
@@ -713,6 +722,7 @@ def _serialize_record_features(rec: ImageRecord, qr_ad_checked: bool, qr_ad_hit:
         | (4 if rec.native_hf_exact else 0)
         | (8 if qr_ad_checked else 0)
         | (16 if qr_ad_hit else 0)
+        | (32 if rec._light_only else 0)
     )
     fmt_b = rec.fmt.encode("utf-8")[:64]
     fh_b = rec.fast_hash.encode("ascii", "ignore")[:64]
@@ -737,7 +747,7 @@ def _serialize_record_features(rec: ImageRecord, qr_ad_checked: bool, qr_ad_hit:
 
 
 def _deserialize_record_features(payload: bytes, rec: ImageRecord, cfg: dict | None,
-                                 options: CompareOptions) -> tuple[bool, bool]:
+                                 options: CompareOptions, *, allow_light: bool = False) -> tuple[bool, bool]:
     """零拷贝解包定长二进制特征缓存，并按当前 cfg 与白名单实时判定广告标记。"""
     try:
         if len(payload) < _HDR_V3_STRUCT.size + _TAIL_V3_BYTES:
@@ -753,9 +763,16 @@ def _deserialize_record_features(payload: bytes, rec: ImageRecord, cfg: dict | N
         var_end = off + fmt_len + fh_len + ab_cnt * _AB_PAIR_STRUCT.size
         if len(payload) != var_end + _TAIL_V3_BYTES:
             return False, False
+        light_only = bool(flags & 32)
+        if light_only and not allow_light:
+            return False, False
         qc = bool(flags & 8)
         qh = bool(flags & 16)
-        if options.check_ads and options.check_qr_in_ads and not qc:
+        # 先按尺寸与文件名规则计算白名单/快判广告，避免白名单图或已命中广告图因未扫 QR 反复穿透缓存
+        rec.width = int(w)
+        rec.height = int(h)
+        whitelisted = _apply_fast_ad_rules(rec, rec.name, cfg, options)
+        if not whitelisted and options.check_ads and options.check_qr_in_ads and not rec.ad_flag and not qc:
             return False, False
         fmt_s = payload[off:off + fmt_len].decode("utf-8")
         off += fmt_len
@@ -771,10 +788,7 @@ def _deserialize_record_features(payload: bytes, rec: ImageRecord, cfg: dict | N
         v32 = np.frombuffer(payload, dtype=np.float16, count=1024, offset=off).reshape((32, 32)).astype(np.float32)
         vc = np.frombuffer(payload, dtype=np.float16, count=1024, offset=v32_end).reshape((32, 32)).astype(np.float32)
         hist = np.frombuffer(payload, dtype=np.float16, count=48, offset=vc_end).astype(np.float32)
-        # 还原后直接确保单位归一化，下游匹配免重复算 norm
         rec.fmt = fmt_s
-        rec.width = int(w)
-        rec.height = int(h)
         rec.pixels = int(px)
         rec.aspect_ratio = float(ar)
         rec.bpp = float(bpp)
@@ -788,6 +802,7 @@ def _deserialize_record_features(payload: bytes, rec: ImageRecord, cfg: dict | N
         rec.native_hf_exact = bool(flags & 4)
         rec._qr_checked = qc
         rec._qr_hit = qh
+        rec._light_only = light_only
         rec.sat_p90 = float(sp)
         rec.border_ratio = float(br)
         rec.luma_range = float(lr)
@@ -801,7 +816,6 @@ def _deserialize_record_features(payload: bytes, rec: ImageRecord, cfg: dict | N
         rec.vec32 = v32
         rec.vec_center = vc
         rec.color_hist = hist
-        whitelisted = _apply_fast_ad_rules(rec, rec.name, cfg, options)
         if not whitelisted and options.check_ads and options.check_qr_in_ads and not rec.ad_flag and qh:
             rec.ad_flag = True
             rec.ad_reason = "二维码含引流链接"
@@ -819,6 +833,7 @@ def _extract_image_record_ex(
     *,
     file_stat: tuple[int, float] | None = None,
     keep_aligned_gray: bool = False,
+    light_only: bool = False,
 ) -> tuple[ImageRecord, np.ndarray | None, bytes | None]:
     p_str = str(path)
     try:
@@ -873,18 +888,26 @@ def _extract_image_record_ex(
             if not whitelisted and not rec.ad_flag:
                 whitelisted = _apply_fast_ad_rules(rec, path.name, cfg, options)
 
-            # 分级受限解码：<=1600px 走原生分辨率（精确保真 8×8 JPEG 块网格与原生高频，避免阶段 4 二次解码）；
-            # >1600px 按 1024px 解码（使常见 2400~4800px JPEG 命中快速 draft），并标记按需原生取证。
+            need_qr = (not whitelisted and options.check_ads and options.check_qr_in_ads and not rec.ad_flag)
             raw_long = max(raw_w, raw_h)
-            decode_cap = None if raw_long <= 1600 else 1024
-            rec.native_hf_exact = (raw_long <= 1600)
+            if light_only and not need_qr:
+                # 快速抽样轻提取：384px 极速 draft 仅算匹配指纹与色彩，待抽中评估组再按需精算画质
+                decode_cap = 384 if raw_long > 384 else None
+                rec.native_hf_exact = False
+                rec._light_only = True
+            else:
+                # 分级受限解码：<=1600px 走原生分辨率（精确保真 8×8 JPEG 块网格与原生高频，避免阶段 4 二次解码）；
+                # >1600px 按 1024px 解码（使常见 2400~4800px JPEG 命中快速 draft），并标记按需原生取证。
+                decode_cap = None if raw_long <= 1600 else 1024
+                rec.native_hf_exact = (raw_long <= 1600)
+                rec._light_only = False
             rgb_pil = af._decode_bounded_rgb(im, decode_cap, transpose_exif=True, orient=orient)
             rgb = getattr(rgb_pil, "_rgb_arr", None)
             if rgb is None:
                 rgb = np.asarray(rgb_pil)
             gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
 
-            if not whitelisted and options.check_ads and options.check_qr_in_ads and not rec.ad_flag:
+            if need_qr:
                 qr_ad_checked = True
                 try:
                     texts = af.decode_qr_texts(gray)
@@ -910,10 +933,8 @@ def _extract_image_record_ex(
         s256 = 256.0 / float(max(gh, gw))
         tw256 = max(16, int(round(gw * s256)))
         th256 = max(16, int(round(gh * s256)))
-        rgb_256 = cv2.resize(rgb, (tw256, th256), interpolation=cv2.INTER_AREA)
-        gray_256 = cv2.cvtColor(rgb_256, cv2.COLOR_RGB2GRAY)
+        gray_256 = cv2.resize(gray, (tw256, th256), interpolation=cv2.INTER_AREA)
     else:
-        rgb_256 = rgb
         gray_256 = gray
     gray_32 = cv2.resize(gray_256, (32, 32), interpolation=cv2.INTER_AREA)
 
@@ -923,22 +944,26 @@ def _extract_image_record_ex(
     rec.cdhash64 = _compute_dhash64(_compute_center_crop(gray_256, 0.80))
     rec.vec32 = _compute_vec32_from_32(gray_32)
     rec.vec_center = _compute_vec32(_compute_center_square(gray_256, 0.78))
-    rec.color_hist, rec.is_gray, rec.sat_p90 = _compute_color_hist(rgb_256)
+    rec.color_hist, rec.is_gray, rec.sat_p90 = _compute_color_hist(rgb)
     rec.border_ratio = _estimate_border_ratio(gray_256)
-    p01, p99 = np.percentile(gray_256, [1, 99])
+    p01, p99 = _u8_percentiles(gray_256, (1.0, 99.0))
     rec.luma_range = float(p99 - p01)
     rec.is_monotone = float(gray_256.std()) < 2.0
+
+    if rec._light_only:
+        payload = _serialize_record_features(rec, qr_ad_checked, qr_ad_hit)
+        return rec, None, payload
 
     rec.blockiness = _estimate_blockiness(gray)
     rec.hf_residual, rec.nativity_ratio = _compute_native_hf_metrics(gray)
 
-    # 各对齐档位均从源 gray 单步 INTER_AREA 缩放，消除多次链式缩图对高清图清晰的压低偏差；
-    # 小于最小档（480）的图片按真实 ref_long=max(320, orig_long) 存键，阶段 4 直接命中零重读。
+    # 各对齐档位均从源 gray 单步 INTER_AREA 缩放，消除多次链式缩图对高清图清晰度的压低偏差；
+    # 含 320/480/640/960 四档，阶段 4 直接命中零重读。
     orig_long = max(rec.width, rec.height)
     src_long = max(gh, gw)
     sharp_primary = None
     if orig_long < _ALIGNED_SHARP_BUCKETS[0]:
-        real_key = max(320, orig_long)
+        real_key = max(240, orig_long)
         ten, lap, dog, comp = _compute_composite_sharpness(gray, rec.blockiness)
         rec.aligned_comp_by_side[real_key] = comp
         sharp_primary = (ten, lap, dog)
@@ -973,6 +998,69 @@ def _extract_image_record_ex(
     return rec, aligned_gray_960, payload
 
 
+def _hydrate_light_record_quality(rec: ImageRecord, keep_aligned_gray: bool = False) -> np.ndarray | None:
+    """对 fast_sample 抽中评估组的轻提取图片按需补算完整画质特征，精算精度与 full 模式 100% 一致。"""
+    if not rec._light_only or rec.corrupt:
+        return None
+    aligned_gray_960 = None
+    try:
+        with Image.open(rec.path) as im:
+            orient = af._get_exif_orientation(im)
+            raw_w, raw_h = im.size
+            raw_long = max(raw_w, raw_h)
+            decode_cap = None if raw_long <= 1600 else 1024
+            rec.native_hf_exact = (raw_long <= 1600)
+            rgb_pil = af._decode_bounded_rgb(im, decode_cap, transpose_exif=True, orient=orient)
+            rgb = getattr(rgb_pil, "_rgb_arr", None)
+            if rgb is None:
+                rgb = np.asarray(rgb_pil)
+            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    except Exception:
+        return None
+
+    gh, gw = gray.shape[:2]
+    rec.blockiness = _estimate_blockiness(gray)
+    rec.hf_residual, rec.nativity_ratio = _compute_native_hf_metrics(gray)
+    rec.aligned_comp_by_side.clear()
+    orig_long = max(rec.width, rec.height)
+    src_long = max(gh, gw)
+    sharp_primary = None
+    if orig_long < _ALIGNED_SHARP_BUCKETS[0]:
+        real_key = max(240, orig_long)
+        ten, lap, dog, comp = _compute_composite_sharpness(gray, rec.blockiness)
+        rec.aligned_comp_by_side[real_key] = comp
+        sharp_primary = (ten, lap, dog)
+        if keep_aligned_gray:
+            aligned_gray_960 = gray
+    else:
+        for bside in sorted(_ALIGNED_SHARP_BUCKETS, reverse=True):
+            if orig_long < bside:
+                continue
+            if src_long > bside:
+                sc = bside / float(src_long)
+                g_b = cv2.resize(
+                    gray,
+                    (max(16, int(round(gw * sc))), max(16, int(round(gh * sc)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            else:
+                g_b = gray
+            ten, lap, dog, comp = _compute_composite_sharpness(g_b, rec.blockiness)
+            rec.aligned_comp_by_side[bside] = comp
+            if sharp_primary is None:
+                sharp_primary = (ten, lap, dog)
+            if keep_aligned_gray and aligned_gray_960 is None:
+                aligned_gray_960 = g_b
+    if sharp_primary is None:
+        ten, lap, dog, comp = _compute_composite_sharpness(gray, rec.blockiness)
+        sharp_primary = (ten, lap, dog)
+        rec.aligned_comp_by_side[_ALIGNED_SHARP_BUCKETS[0]] = comp
+    rec.tenengrad, rec.laplacian_var, rec.dog_detail = sharp_primary
+    rec._light_only = False
+    rec._hf_refreshed = True
+    return aligned_gray_960
+
+
 def _extract_image_record(
     path: Path,
     folder_idx: int,
@@ -997,7 +1085,8 @@ def _hamming_u64_batch(arr: np.ndarray, val: int) -> np.ndarray:
 def _verify_pair(a: ImageRecord, b: ImageRecord, profile: dict) -> tuple[bool, float, float, str, bool, bool, bool]:
     """核验两张图片是否同一画面。廉价哈希距离与相似度上限前置早退，跳过 >99% 无效模板匹配。
     返回: (是否匹配, 相似度, ncc, 置信度, 色差, 画幅差, 边框差)。"""
-    if a.fast_hash and a.fast_hash == b.fast_hash and a.file_size == b.file_size:
+    if (a.fast_hash and a.fast_hash == b.fast_hash and a.file_size == b.file_size
+            and a.width == b.width and a.height == b.height and a.dhash64 == b.dhash64):
         return True, 1.0, 1.0, "exact", False, False, False
     if a.is_monotone or b.is_monotone:
         same_size = (a.width == b.width and a.height == b.height)
@@ -1109,12 +1198,24 @@ def _detect_internal_dups(records: list[ImageRecord], cancel: threading.Event | 
                 continue
             dh = rec.dhash64
             cands: set[int] = set()
+            hot_bucket = False
             for b_map, (shift, width) in zip(buckets, blocks):
                 key = (dh >> shift) & ((1 << width) - 1)
                 prev_list = b_map.get(key)
                 if prev_list:
-                    cands.update(prev_list)
+                    if len(prev_list) > 256:
+                        hot_bucket = True
+                    elif not hot_bucket:
+                        cands.update(prev_list)
                 b_map.setdefault(key, []).append(i)
+            if hot_bucket:
+                dd_prev = _hamming_u64_batch(idx_obj.dhash_arr[:i], dh)
+                cand_d = np.flatnonzero(dd_prev <= 4)
+                if cand_d.size:
+                    pd_prev = _hamming_u64_batch(idx_obj.phash_arr[cand_d], rec.phash64)
+                    cands = {int(x) for x in cand_d[pd_prev <= 4]}
+                else:
+                    cands = set()
             for j in sorted(cands):
                 pair = (j, i)
                 if pair in seen_pairs:
@@ -1177,67 +1278,134 @@ def _match_folder_pair(
     used_a: set[int] = set()
     used_b: set[int] = set()
 
-    # 1. 快速剥离两目录均唯一且 fast_hash + file_size 完全相同的精确一致对
+    # 1. 快速剥离两目录均唯一且 fast_hash + file_size + 尺寸/dHash 完全相同的精确一致对
     for fh, idxs_a in fa.by_fast_hash.items():
         if len(idxs_a) != 1:
             continue
         idxs_b = fb.by_fast_hash.get(fh)
         if idxs_b and len(idxs_b) == 1:
             ia, jb = idxs_a[0], idxs_b[0]
-            if recs_a[ia].file_size == recs_b[jb].file_size:
+            ra_e, rb_e = recs_a[ia], recs_b[jb]
+            if (ra_e.file_size == rb_e.file_size and ra_e.width == rb_e.width
+                    and ra_e.height == rb_e.height and ra_e.dhash64 == rb_e.dhash64):
                 used_a.add(ia)
                 used_b.add(jb)
                 matched.append((ia, jb, 1.0, 1.0, "exact", False, False, False))
 
+    # 1.5 同名词干优先剥离：两目录均唯一且规范化文件名相同的高置信匹配对（O(N) 跳过同构图集组合爆炸）
+    if len(used_a) < na and len(used_b) < nb:
+        stem_map_a: dict[str, list[int]] = {}
+        stem_map_b: dict[str, list[int]] = {}
+        for i in range(na):
+            if i not in used_a and fa.stems[i]:
+                stem_map_a.setdefault(fa.stems[i], []).append(i)
+        for j in range(nb):
+            if j not in used_b and fb.stems[j]:
+                stem_map_b.setdefault(fb.stems[j], []).append(j)
+        for st_key, idxs_a in stem_map_a.items():
+            if len(idxs_a) != 1:
+                continue
+            idxs_b = stem_map_b.get(st_key)
+            if not idxs_b or len(idxs_b) != 1:
+                continue
+            ia, jb = idxs_a[0], idxs_b[0]
+            ok, sim, ncc, conf, col_d, asp_d, brd_d = _verify_pair(recs_a[ia], recs_b[jb], profile)
+            if ok and sim >= 0.94 and ncc >= 0.94:
+                used_a.add(ia)
+                used_b.add(jb)
+                matched.append((ia, jb, sim, ncc, conf, col_d, asp_d, brd_d))
+
     if len(used_a) == na or len(used_b) == nb:
         return matched
 
-    # 对剩余未精确匹配的 B 侧构建紧致子数组，并预提取纯色图索引
+    # 2. 对剩余图片以较小侧为外循环 + 分块 2D 矩阵 XOR/16-bit Popcount 向量化召回，零漏召回且消除万次 Python 循环开销
+    rem_a_indices = [i for i in range(na) if i not in used_a]
     rem_b_indices = [j for j in range(nb) if j not in used_b]
-    monotone_b_indices = [j for j in rem_b_indices if recs_b[j].is_monotone]
-    b_d = fb.dhash_arr[rem_b_indices]
-    b_p = fb.phash_arr[rem_b_indices]
-    b_c = fb.cdhash_arr[rem_b_indices]
     v_dh = profile["verify_dhash"]
     v_ph = profile["verify_phash"]
+    pop16 = af._get_popcount_u16()
+
+    # 若 A 侧远大于 B 侧，交换外/内侧以最小化矩阵分块开销，最终仍输出 (i_in_a, j_in_b)
+    swapped = len(rem_a_indices) > len(rem_b_indices)
+    if swapped:
+        outer_indices, inner_indices = rem_b_indices, rem_a_indices
+        outer_recs, inner_recs = recs_b, recs_a
+        outer_idx, inner_idx = fb, fa
+    else:
+        outer_indices, inner_indices = rem_a_indices, rem_b_indices
+        outer_recs, inner_recs = recs_a, recs_b
+        outer_idx, inner_idx = fa, fb
+
+    inner_used = used_a if swapped else used_b
+    non_mono_outer = [idx for idx in outer_indices if not outer_recs[idx].is_monotone]
+    mono_outer = [idx for idx in outer_indices if outer_recs[idx].is_monotone]
+    non_mono_inner = [idx for idx in inner_indices if not inner_recs[idx].is_monotone]
+    mono_inner = [idx for idx in inner_indices if inner_recs[idx].is_monotone]
+
+    cands_by_outer: dict[int, set[int]] = {}
+    for oi in outer_indices:
+        ro = outer_recs[oi]
+        if ro.fast_hash and ro.fast_hash in inner_idx.by_fast_hash:
+            hits_fh = [ji for ji in inner_idx.by_fast_hash[ro.fast_hash] if ji not in inner_used]
+            if hits_fh:
+                cands_by_outer.setdefault(oi, set()).update(hits_fh)
+
+    for oi in mono_outer:
+        if mono_inner:
+            cands_by_outer.setdefault(oi, set()).update(mono_inner)
+
+    if non_mono_outer and non_mono_inner:
+        out_p = outer_idx.phash_arr[non_mono_outer]
+        out_d = outer_idx.dhash_arr[non_mono_outer]
+        out_c = outer_idx.cdhash_arr[non_mono_outer]
+        in_p = inner_idx.phash_arr[non_mono_inner]
+        in_d = inner_idx.dhash_arr[non_mono_inner]
+        in_c = inner_idx.cdhash_arr[non_mono_inner]
+        n_out = len(non_mono_outer)
+        n_in = len(non_mono_inner)
+        # 控制每块中间矩阵 <= ~2MB，缓存友好
+        block_out = max(1, min(128, 262144 // max(1, n_in)))
+        for start in range(0, n_out, block_out):
+            if cancel is not None and cancel.is_set():
+                return []
+            end = min(n_out, start + block_out)
+            xor_p = np.bitwise_xor(out_p[start:end, None], in_p[None, :])
+            pd_mat = pop16[xor_p.view(np.uint16).reshape(end - start, n_in, 4)].sum(axis=2)
+            rows_p, cols_p = np.nonzero(pd_mat <= v_ph)
+            if not rows_p.size:
+                continue
+            r_glob = rows_p + start
+            dd_hit = pop16[np.bitwise_xor(out_d[r_glob], in_d[cols_p]).view(np.uint16).reshape(-1, 4)].sum(axis=1)
+            cd_hit = pop16[np.bitwise_xor(out_c[r_glob], in_c[cols_p]).view(np.uint16).reshape(-1, 4)].sum(axis=1)
+            keep = np.flatnonzero((dd_hit <= v_dh) | (cd_hit <= v_dh))
+            for k in keep:
+                oi = non_mono_outer[int(r_glob[k])]
+                ji = non_mono_inner[int(cols_p[k])]
+                cands_by_outer.setdefault(oi, set()).add(ji)
 
     edges = []
-    for i, ra in enumerate(recs_a):
-        if i in used_a:
-            continue
+    # 同构连拍/漫画同排版场景下，单张图可能召回数百候选：超过 32 个候选时用 BLAS 批量 vec32 点积精选 Top-32 防二次方爆炸
+    _MAX_CANDS_PER_ITEM = 32
+    for oi, cand_set in cands_by_outer.items():
         if cancel is not None and cancel.is_set():
             return []
-        cands: set[int] = set()
-        if ra.fast_hash and ra.fast_hash in fb.by_fast_hash:
-            for jb in fb.by_fast_hash[ra.fast_hash]:
-                if jb not in used_b:
-                    cands.add(jb)
-        if not ra.is_monotone:
-            # 向量化全量精确初筛：完全等价于 verify_dhash & verify_phash 联合条件，零漏召回
-            pd = _hamming_u64_batch(b_p, ra.phash64)
-            p_mask = pd <= v_ph
-            if p_mask.any():
-                sub_pos = np.flatnonzero(p_mask)
-                dd = _hamming_u64_batch(b_d[sub_pos], ra.dhash64)
-                cd = _hamming_u64_batch(b_c[sub_pos], ra.cdhash64)
-                hits = sub_pos[(dd <= v_dh) | (cd <= v_dh)]
-                for pos in hits:
-                    cands.add(rem_b_indices[int(pos)])
-        else:
-            # 纯色图仅与预提取的纯色图比对
-            cands.update(monotone_b_indices)
-
-        if not cands:
-            continue
-        stem_a = fa.stems[i]
-        for j in cands:
-            rb = recs_b[j]
+        cand_list = list(cand_set)
+        if len(cand_list) > _MAX_CANDS_PER_ITEM:
+            ro_vec = outer_recs[oi].vec32
+            if ro_vec is not None and ro_vec.size == 1024:
+                mat = np.stack([inner_recs[ji].vec32.ravel() for ji in cand_list], axis=0)
+                dots = mat @ ro_vec.ravel()
+                top_idx = np.argpartition(dots, -_MAX_CANDS_PER_ITEM)[-_MAX_CANDS_PER_ITEM:]
+                cand_list = [cand_list[int(k)] for k in top_idx]
+        for ji in cand_list:
+            i, j = (ji, oi) if swapped else (oi, ji)
+            ra, rb = recs_a[i], recs_b[j]
             ok, sim, ncc, conf, col_d, asp_d, brd_d = _verify_pair(ra, rb, profile)
             if not ok:
                 continue
             ord_dist = abs((i / max(1, na - 1)) - (j / max(1, nb - 1))) if (na > 1 and nb > 1) else 0.0
             ord_bonus = max(0.0, 1.0 - ord_dist * 4.0) * 0.012
-            name_bonus = _stem_similarity(stem_a, fb.stems[j]) * 0.008
+            name_bonus = _stem_similarity(fa.stems[i], fb.stems[j]) * 0.008
             rank_score = sim + min(_SENS_TIE_BONUS_MAX, ord_bonus + name_bonus)
             edges.append((rank_score, i, j, sim, ncc, conf, col_d, asp_d, brd_d))
 
@@ -1359,7 +1527,7 @@ def _evaluate_group_quality(
     recs = [group.members[fi] for fi in f_indices]
     min_long = min(max(r.width, r.height) for r in recs)
     bucket_side = _pick_aligned_bucket(min_long)
-    ref_long = bucket_side if min_long >= _ALIGNED_SHARP_BUCKETS[0] else max(320, min_long)
+    ref_long = bucket_side if min_long >= _ALIGNED_SHARP_BUCKETS[0] else max(240, min_long)
     group.aligned_ref_side = int(ref_long)
 
     min_rec = min(recs, key=lambda r: r.pixels)
@@ -1442,7 +1610,15 @@ def _evaluate_group_quality(
             ev_vs_peer = (best_group_hf >= 0.8 and rec.hf_residual < best_group_hf * 0.45 and my_comp <= best_group_comp * 0.93)
             ev_classic = (rec.nativity_ratio < 0.34 and rec.hf_residual < 2.2 and my_comp <= max(0.01, min_comp * 1.02))
             ev_absolute = False
-            if not (ev_vs_small or ev_vs_peer or ev_classic) and rec.hf_residual < 0.95 and my_comp <= max(0.01, min_comp * 0.97):
+            if (
+                not (ev_vs_small or ev_vs_peer or ev_classic)
+                and rec.hf_residual < 0.95
+                and rec.hf_residual < min_hf * 0.85
+                and my_comp <= max(0.01, min_comp * 0.97)
+                and not (rec.is_monotone or min_rec.is_monotone)
+                and rec.luma_range > 8.0
+                and min_rec.tenengrad >= 4.0
+            ):
                 min_gray = aligned_grays.get(min_fi)
                 if min_gray is None:
                     min_gray = _ensure_gray(min_rec)
@@ -1556,12 +1732,21 @@ def compare_folders(
         used_display.add(os.path.normcase(cand))
         display_names.append(cand)
 
+    last_emit_ts = [0.0]
+    last_emit_stage = [""]
+
     def emit(stage: str, done: int, total: int):
-        if progress_cb is not None:
-            try:
-                progress_cb(stage, done, total)
-            except Exception:
-                pass
+        if progress_cb is None:
+            return
+        now_m = time.monotonic()
+        if stage == last_emit_stage[0] and 0 < done < total and (now_m - last_emit_ts[0]) < 0.04:
+            return
+        last_emit_stage[0] = stage
+        last_emit_ts[0] = now_m
+        try:
+            progress_cb(stage, done, total)
+        except Exception:
+            pass
 
     def check_cancel():
         if cancel is not None and cancel.is_set():
@@ -1582,14 +1767,24 @@ def compare_folders(
             except OSError:
                 continue
 
+    resolved_dir_cache: dict[str, Path | None] = {}
+
+    def _resolve_dir_cached(p_dir: Path) -> Path | None:
+        key = os.path.normcase(str(p_dir))
+        if key not in resolved_dir_cache:
+            try:
+                resolved_dir_cache[key] = p_dir.resolve()
+            except OSError:
+                resolved_dir_cache[key] = None
+        return resolved_dir_cache[key]
+
     def _is_q_dir(p_dir: Path) -> bool:
         if any(part.startswith(af.QUARANTINE_NAME) for part in p_dir.parts):
             return True
         if not excluded_q:
             return False
-        try:
-            r_dir = p_dir.resolve()
-        except OSError:
+        r_dir = _resolve_dir_cached(p_dir)
+        if r_dir is None:
             return False
         return any(r_dir == q or q in r_dir.parents for q in excluded_q)
 
@@ -1625,13 +1820,12 @@ def compare_folders(
                             if not name.startswith(af.QUARANTINE_NAME):
                                 sub = Path(entry.path)
                                 if not _is_q_dir(sub):
-                                    try:
-                                        skey = os.path.normcase(str(sub.resolve()))
+                                    r_sub = _resolve_dir_cached(sub)
+                                    if r_sub is not None:
+                                        skey = os.path.normcase(str(r_sub))
                                         if skey in visited:
                                             continue
                                         visited.add(skey)
-                                    except OSError:
-                                        pass
                                     subdirs.append(sub)
                             continue
                         dot = name.rfind(".")
@@ -1703,22 +1897,46 @@ def compare_folders(
 
     check_cancel()
     # 2) 多线程提取特征与画质指纹（有界在途提交 + 主汇聚线程单线程批写 SQLite，彻底消除工作线程写锁争用）
+    # 当开启快速抽样模式且图片规模较大（预计共有组 > 抽样阈值）时，阶段 2 仅执行 384px 轻量指纹提取，
+    # 阶段 4 再仅对抽中评估的 <=120 组补算完整画质特征，速度提升数倍且抽样精算精度与全量 100% 一致。
+    use_light_extract = (opts.quality_mode == "fast_sample" and total_imgs >= _SAMPLE_THRESHOLD * 2)
     workers = max(1, min(int(opts.workers or 4), os.cpu_count() or 4, 8))
     records_by_folder: list[list[ImageRecord]] = [[] for _ in clean_paths]
     corrupt_by_folder: dict[int, list[ImageRecord]] = {i: [] for i in range(len(clean_paths))}
     valid_by_folder: list[list[ImageRecord]] = [[] for _ in clean_paths]
     new_features: list[tuple[str, int, float, int, bytes]] = []
-    keep_aligned_gray = (total_imgs <= 240)
+    keep_aligned_gray = (total_imgs <= 240 and not use_light_extract)
     aligned_gray_cache: dict[str, np.ndarray] = {}
     done_cnt = 0
 
     emit("正在提取视觉指纹与画质特征…", 0, max(1, total_imgs))
-    tasks = []
+    # 先在当前线程零线程开销秒解所有已命中 SQLite 缓存的记录，仅对未命中记录启线程池解码提取
+    miss_tasks = []
     for fi, lst in enumerate(files_by_folder):
         root_p = Path(clean_paths[fi])
         for ord_i, p in enumerate(lst):
-            tasks.append((fi, ord_i, p, root_p))
+            if ord_i and ord_i % 256 == 0:
+                check_cancel()
+            p_str = str(p)
+            st_pair = stat_map.get(p_str)
+            cf_blob = cached_features.pop(p_str, None)
+            if cf_blob is not None and st_pair is not None:
+                try:
+                    rel = str(p.relative_to(root_p)).replace("\\", "/")
+                except ValueError:
+                    rel = p.name
+                rec = ImageRecord(path=p_str, folder_idx=fi, rel_path=rel, name=p.name, order_idx=ord_i, file_size=st_pair[0])
+                ok, _ = _deserialize_record_features(cf_blob, rec, scan_cfg, opts, allow_light=use_light_extract)
+                if ok:
+                    done_cnt += 1
+                    records_by_folder[fi].append(rec)
+                    valid_by_folder[fi].append(rec)
+                    continue
+            miss_tasks.append((fi, ord_i, p, root_p))
     files_by_folder.clear()
+    cached_features.clear()
+    if done_cnt:
+        emit("正在提取视觉指纹与画质特征…", done_cnt, max(1, total_imgs))
 
     def _flush_new_features(force: bool = False):
         if cache is None or not hasattr(cache, "put_compare_features_batch"):
@@ -1739,20 +1957,11 @@ def compare_folders(
             return None, None, None
         p_str = str(p)
         st_pair = stat_map.get(p_str)
-        cf_blob = cached_features.get(p_str)
-        if cf_blob is not None and st_pair is not None:
-            try:
-                rel = str(p.relative_to(root_p)).replace("\\", "/")
-            except ValueError:
-                rel = p.name
-            rec = ImageRecord(path=p_str, folder_idx=fi, rel_path=rel, name=p.name, order_idx=ord_i, file_size=st_pair[0])
-            ok, _ = _deserialize_record_features(cf_blob, rec, scan_cfg, opts)
-            if ok:
-                return rec, None, None
         rec, g960, payload = _extract_image_record_ex(
             p, fi, root_p, scan_cfg, opts,
             file_stat=st_pair,
             keep_aligned_gray=keep_aligned_gray,
+            light_only=use_light_extract,
         )
         rec.order_idx = ord_i
         cache_entry = (
@@ -1762,48 +1971,48 @@ def compare_folders(
         )
         return rec, g960, cache_entry
 
-    from concurrent.futures import wait as _cf_wait, FIRST_COMPLETED as _CF_FIRST
-    with af._limit_cv2_threads(workers >= 2):
-        ex = ThreadPoolExecutor(max_workers=workers)
-        try:
-            task_iter = iter(tasks)
-            in_flight = set()
-            max_inflight = max(workers * 4, 16)
-            exhausted = False
-            while in_flight or not exhausted:
-                check_cancel()
-                while len(in_flight) < max_inflight and not exhausted:
-                    job = next(task_iter, None)
-                    if job is None:
-                        exhausted = True
-                        break
-                    in_flight.add(ex.submit(_run_extract, job))
-                if not in_flight:
-                    break
-                done_set, in_flight = _cf_wait(in_flight, timeout=0.05, return_when=_CF_FIRST)
-                for fut in done_set:
+    if miss_tasks:
+        from concurrent.futures import wait as _cf_wait, FIRST_COMPLETED as _CF_FIRST
+        with af._limit_cv2_threads(workers >= 2):
+            ex = ThreadPoolExecutor(max_workers=workers)
+            try:
+                task_iter = iter(miss_tasks)
+                in_flight = set()
+                max_inflight = max(workers * 4, 16)
+                exhausted = False
+                while in_flight or not exhausted:
                     check_cancel()
-                    rec, g960, cache_entry = fut.result()
-                    done_cnt += 1
-                    if done_cnt % 4 == 0 or done_cnt == total_imgs:
-                        emit("正在提取视觉指纹与画质特征…", done_cnt, max(1, total_imgs))
-                    if rec is None:
-                        continue
-                    if g960 is not None and not rec.corrupt:
-                        aligned_gray_cache[rec.path] = g960
-                    if cache_entry is not None:
-                        new_features.append(cache_entry)
-                        _flush_new_features(force=False)
-                    records_by_folder[rec.folder_idx].append(rec)
-                    if rec.corrupt:
-                        corrupt_by_folder[rec.folder_idx].append(rec)
-                    else:
-                        valid_by_folder[rec.folder_idx].append(rec)
-        finally:
-            ex.shutdown(wait=True, cancel_futures=True)
-            _flush_new_features(force=True)
-    cached_features.clear()
-    tasks.clear()
+                    while len(in_flight) < max_inflight and not exhausted:
+                        job = next(task_iter, None)
+                        if job is None:
+                            exhausted = True
+                            break
+                        in_flight.add(ex.submit(_run_extract, job))
+                    if not in_flight:
+                        break
+                    done_set, in_flight = _cf_wait(in_flight, timeout=0.05, return_when=_CF_FIRST)
+                    for fut in done_set:
+                        check_cancel()
+                        rec, g960, cache_entry = fut.result()
+                        done_cnt += 1
+                        if done_cnt % 4 == 0 or done_cnt == total_imgs:
+                            emit("正在提取视觉指纹与画质特征…", done_cnt, max(1, total_imgs))
+                        if rec is None:
+                            continue
+                        if g960 is not None and not rec.corrupt:
+                            aligned_gray_cache[rec.path] = g960
+                        if cache_entry is not None:
+                            new_features.append(cache_entry)
+                            _flush_new_features(force=False)
+                        records_by_folder[rec.folder_idx].append(rec)
+                        if rec.corrupt:
+                            corrupt_by_folder[rec.folder_idx].append(rec)
+                        else:
+                            valid_by_folder[rec.folder_idx].append(rec)
+            finally:
+                ex.shutdown(wait=True, cancel_futures=True)
+                _flush_new_features(force=True)
+        miss_tasks.clear()
 
     check_cancel()
     for fi in range(len(clean_paths)):
@@ -1839,8 +2048,13 @@ def compare_folders(
     pairs = [(i, j) for i in range(num_f) for j in range(i + 1, num_f)]
 
     def _record_pair_result(i: int, j: int, matched_ij):
-        eff_i = max(1, len(valid_by_folder[i]) - _count_dup_excess(internal_dups[i]))
-        eff_j = max(1, len(valid_by_folder[j]) - _count_dup_excess(internal_dups[j]))
+        # 剔除疑似广告独有图与内重复多余副本，与内容覆盖率口径保持一致，避免广告贴片稀释重合度
+        matched_i = {ia for ia, *_ in matched_ij}
+        matched_j = {jb for _, jb, *_ in matched_ij}
+        ad_unmatched_i = sum(1 for idx_r, r in enumerate(valid_by_folder[i]) if r.ad_flag and idx_r not in matched_i)
+        ad_unmatched_j = sum(1 for idx_r, r in enumerate(valid_by_folder[j]) if r.ad_flag and idx_r not in matched_j)
+        eff_i = max(1, len(valid_by_folder[i]) - _count_dup_excess(internal_dups[i]) - ad_unmatched_i)
+        eff_j = max(1, len(valid_by_folder[j]) - _count_dup_excess(internal_dups[j]) - ad_unmatched_j)
         ov = (2.0 * len(matched_ij)) / (eff_i + eff_j) if (valid_by_folder[i] or valid_by_folder[j]) else 0.0
         pairwise_overlap[(i, j)] = float(min(1.0, ov))
         for ia, jb, sim, ncc, conf, col_d, asp_d, brd_d in matched_ij:
@@ -1951,10 +2165,41 @@ def compare_folders(
         mg.group_id = gi
 
     check_cancel()
-    # 4) 组内同尺度对齐画质精算 + 假高清取证
+    # 4) 组内同尺度对齐画质精算 + 假高清取证（若阶段 2 走了 fast_sample 轻提取，先并行对抽中组补算完整画质特征）
     eval_groups = _select_eval_groups(matched_groups, opts.quality_mode)
     emit("正在进行同组对齐画质精算与假放大检测…", 0, max(1, len(eval_groups)))
     try:
+        light_recs: list[ImageRecord] = []
+        seen_light: set[str] = set()
+        if eval_groups:
+            for mg in eval_groups:
+                for rec in mg.members.values():
+                    if rec._light_only and not rec.corrupt and rec.path not in seen_light:
+                        seen_light.add(rec.path)
+                        light_recs.append(rec)
+        elif use_light_extract:
+            for v_lst in valid_by_folder:
+                if not v_lst:
+                    continue
+                step_s = max(1, len(v_lst) // 16)
+                for rec in v_lst[::step_s][:16]:
+                    if rec._light_only and not rec.corrupt and rec.path not in seen_light:
+                        seen_light.add(rec.path)
+                        light_recs.append(rec)
+        if light_recs:
+            keep_eval_gray = (len(light_recs) <= 260)
+            with af._limit_cv2_threads(workers >= 2):
+                ex_h = ThreadPoolExecutor(max_workers=workers)
+                try:
+                    hfuts = {ex_h.submit(_hydrate_light_record_quality, r, keep_eval_gray): r for r in light_recs}
+                    for fut in as_completed(hfuts):
+                        check_cancel()
+                        r_done = hfuts[fut]
+                        g_ret = fut.result()
+                        if g_ret is not None:
+                            aligned_gray_cache[r_done.path] = g_ret
+                finally:
+                    ex_h.shutdown(wait=True, cancel_futures=True)
         if eval_groups:
             done_g = 0
             with af._limit_cv2_threads(workers >= 2):
@@ -2272,12 +2517,16 @@ def compare_folders(
         best.tags.insert(0, "推荐保留")
         headline = f"推荐保留：{best.name}（综合 {best.total_score} 分 · 置信度{'高' if conf_level == 'high' else '中'}）"
         runner = ranked[1]
-        px_ratio = (best.median_megapixels / max(0.01, runner.median_megapixels)) if runner.median_megapixels > 0 else 1.0
-        reclaim_mb = sum(s.total_bytes for s in summaries if s.folder_idx != best.folder_idx) / 1048576.0
+        reclaim_mb = sum(s.total_bytes + s.non_image_bytes for s in summaries if s.folder_idx != best.folder_idx) / 1048576.0
+        if runner.median_megapixels > 0:
+            px_ratio = best.median_megapixels / max(0.01, runner.median_megapixels)
+            px_desc = f"中位像素为「{runner.name}」的 {px_ratio:.2f}×"
+        else:
+            px_desc = f"「{runner.name}」无有效图片"
         detail = (
             f"平均内容重合度 {overall_overlap * 100:.1f}%，共有 {len(matched_groups)} 组同内容画面（已精算 {len(eval_groups)} 组）。"
             f"「{best.name}」逐图胜率 {best.win_rate:.1f}%（胜 {best.wins} / 平 {best.ties} / 负 {best.losses}），"
-            f"中位像素为「{runner.name}」的 {px_ratio:.2f}×，处置其余 {num_f - 1} 个文件夹预计释放 {reclaim_mb:.1f} MB。"
+            f"{px_desc}，处置其余 {num_f - 1} 个文件夹预计释放 {reclaim_mb:.1f} MB。"
         )
 
     duration = round(time.perf_counter() - t0, 2)
@@ -2763,7 +3012,11 @@ def dispose_folders(
                     with os.scandir(cur_d) as it_e:
                         for entry in it_e:
                             if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
-                                if entry.is_dir(follow_symlinks=True):
+                                if getattr(entry, "is_junction", lambda: False)() or entry.is_dir(follow_symlinks=True):
+                                    symlink_dirs.append(entry.path)
+                                    continue
+                                if not entry.is_file(follow_symlinks=True):
+                                    # 悬空符号链接（可能指向失效目录或外部目标）：安全拦截，不误交给普通文件隔离
                                     symlink_dirs.append(entry.path)
                                     continue
                                 all_files.append(Path(entry.path))

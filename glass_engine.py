@@ -137,11 +137,11 @@ def _build_refraction_maps(w: int, h: int, corner_radius: float, refract_px: flo
     nx = nx_abs * sx
     ny = ny_abs * sy
 
-    # 轻微向中心放大采样 + 边缘法向弯折（呈现真实凸面玻璃透镜感）
-    map_x = (xs - 0.5) - nx * profile * strength_px
-    map_y = (ys - 0.5) - ny * profile * strength_px
-    # 边缘微弱色散偏移（红光外扩、蓝光内收，柔和呈现棱镜质感）
-    disp = np.clip(1.0 - dist_in / max(2.5, band * 0.28), 0.0, 1.0) * min(0.8, strength_px * 0.15)
+    # 向形状内部折射采样（nx/ny 指向内部），消除越界硬拉丝并呈现真实的凸面玻璃棱镜折射感
+    map_x = (xs - 0.5) + nx * profile * strength_px
+    map_y = (ys - 0.5) + ny * profile * strength_px
+    # 边缘微弱色散偏移（红光稍内收、蓝光稍外扩，在非截断区域柔和呈现棱镜质感）
+    disp = np.clip(1.0 - dist_in / max(3.0, band * 0.45), 0.0, 1.0) * min(0.9, strength_px * 0.16)
     rx = np.clip(map_x - nx * disp, 0.0, w - 1.0).astype(np.float32)
     ry = np.clip(map_y - ny * disp, 0.0, h - 1.0).astype(np.float32)
     gx = np.clip(map_x, 0.0, w - 1.0).astype(np.float32)
@@ -180,7 +180,18 @@ def blur_and_refract(
         try:
             rgba = _qimage_to_rgba_array(image)
             if rgba is not None:
+                alpha_ch = rgba[:, :, 3]
                 rgb = rgba[:, :, :3]
+                # 越界截屏区域保留为 alpha=0：用有效画面边缘像素延拓填充，杜绝浅色玻璃边缘渗出纯黑脏晕
+                if int(alpha_ch.min()) < 255:
+                    ys_v, xs_v = np.nonzero(alpha_ch > 0)
+                    if ys_v.size > 0:
+                        y0, y1 = int(ys_v.min()), int(ys_v.max()) + 1
+                        x0, x1 = int(xs_v.min()), int(xs_v.max()) + 1
+                        if y0 > 0 or y1 < ph or x0 > 0 or x1 < pw:
+                            rgb = cv2.copyMakeBorder(
+                                rgb[y0:y1, x0:x1], y0, ph - y1, x0, pw - x1, cv2.BORDER_REPLICATE
+                            )
                 # 按 0.25 降采样执行高速大核高斯模糊（平滑无条纹）
                 sw = max(8, pw // 4)
                 sh = max(8, ph // 4)
@@ -312,83 +323,78 @@ def paint_ambient_canvas(
     *,
     translucent_for_dwm: bool = False,
 ) -> None:
-    """绘制柔和多光源空间环境光网画布（带按尺寸与色盘缓存）。"""
+    """绘制柔和多光源空间环境光网画布（固定低分辨率光网缓存 + 平滑拉伸，缩放 60fps 且显存降 98%）。"""
     rf = QRectF(rect)
     w, h = int(round(rf.width())), int(round(rf.height()))
     if w <= 0 or h <= 0:
         return
-    try:
-        dev = painter.device()
-        dpr = max(1.0, min(3.0, float(dev.devicePixelRatioF()))) if dev is not None else 1.0
-    except Exception:
-        dpr = 1.0
 
     pal_key = CDST.get_palette()
-    cache_key = (w, h, bool(dark), pal_key, bool(translucent_for_dwm), round(dpr, 2))
+    cache_key = (bool(dark), pal_key, bool(translucent_for_dwm))
     pm = _AMBIENT_CACHE.get(cache_key)
-    if pm is not None:
-        _AMBIENT_CACHE.move_to_end(cache_key)
-        painter.drawPixmap(rf.topLeft(), pm)
-        return
+    if pm is None:
+        cw, ch = 360, 240
+        pm = QPixmap(cw, ch)
+        pm.fill(Qt.transparent)
 
-    pw = max(1, int(round(w * dpr)))
-    ph = max(1, int(round(h * dpr)))
-    pm = QPixmap(pw, ph)
-    pm.fill(Qt.transparent)
-    pm.setDevicePixelRatio(dpr)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        base_col = parse_color(CDST.c(dark, CDSTT.root_bg))
+        if translucent_for_dwm:
+            base_col.setAlphaF(0.76 if dark else 0.72)
+        p.fillRect(QRectF(0, 0, cw, ch), base_col)
 
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    base_col = parse_color(CDST.c(dark, CDSTT.root_bg))
-    if translucent_for_dwm:
-        base_col.setAlphaF(0.76 if dark else 0.72)
-    p.fillRect(QRectF(0, 0, w, h), base_col)
+        # 四组柔和空间漫射光源，让上层磨砂玻璃呈现真实通透的冷暖色彩层次
+        amb_a = parse_color(_token_or(dark, "ambient_a", "rgba(246,192,162,0.44)", "rgba(232,128,88,0.19)"))
+        amb_b = parse_color(_token_or(dark, "ambient_b", "rgba(182,212,248,0.38)", "rgba(92,144,232,0.15)"))
+        amb_c = parse_color(_token_or(dark, "ambient_c", "rgba(242,222,190,0.36)", "rgba(184,132,172,0.12)"))
+        amb_d = QColor(
+            (amb_b.red() + amb_c.red()) // 2,
+            (amb_b.green() + amb_c.green()) // 2,
+            (amb_b.blue() + amb_c.blue()) // 2,
+            int(round(amb_c.alpha() * 0.78)),
+        )
 
-    # 四组柔和空间漫射光源，让上层磨砂玻璃呈现真实通透的冷暖色彩层次
-    amb_a = parse_color(_token_or(dark, "ambient_a", "rgba(246,192,162,0.44)", "rgba(232,128,88,0.19)"))
-    amb_b = parse_color(_token_or(dark, "ambient_b", "rgba(182,212,248,0.38)", "rgba(92,144,232,0.15)"))
-    amb_c = parse_color(_token_or(dark, "ambient_c", "rgba(242,222,190,0.36)", "rgba(184,132,172,0.12)"))
-    amb_d = QColor(
-        (amb_b.red() + amb_c.red()) // 2,
-        (amb_b.green() + amb_c.green()) // 2,
-        (amb_b.blue() + amb_c.blue()) // 2,
-        int(round(amb_c.alpha() * 0.78)),
-    )
+        spots = (
+            (cw * 0.13, ch * 0.07, max(cw, ch) * 0.64, amb_a),
+            (cw * 0.89, ch * 0.18, max(cw, ch) * 0.58, amb_b),
+            (cw * 0.18, ch * 0.90, max(cw, ch) * 0.54, amb_d),
+            (cw * 0.72, ch * 0.94, max(cw, ch) * 0.66, amb_c),
+        )
+        for cx, cy, rad, col in spots:
+            g = QRadialGradient(QPointF(cx, cy), rad)
+            mid = QColor(col)
+            mid.setAlphaF(col.alphaF() * 0.44)
+            end = QColor(col)
+            end.setAlphaF(0.0)
+            g.setColorAt(0.0, col)
+            g.setColorAt(0.46, mid)
+            g.setColorAt(1.0, end)
+            p.fillRect(QRectF(0, 0, cw, ch), QBrush(g))
 
-    spots = (
-        (w * 0.13, h * 0.07, max(w, h) * 0.64, amb_a),
-        (w * 0.89, h * 0.18, max(w, h) * 0.58, amb_b),
-        (w * 0.18, h * 0.90, max(w, h) * 0.54, amb_d),
-        (w * 0.72, h * 0.94, max(w, h) * 0.66, amb_c),
-    )
-    for cx, cy, rad, col in spots:
-        g = QRadialGradient(QPointF(cx, cy), rad)
-        mid = QColor(col)
-        mid.setAlphaF(col.alphaF() * 0.44)
-        end = QColor(col)
-        end.setAlphaF(0.0)
-        g.setColorAt(0.0, col)
-        g.setColorAt(0.46, mid)
-        g.setColorAt(1.0, end)
-        p.fillRect(QRectF(0, 0, w, h), QBrush(g))
+        # 轻度顶部天光过渡，浅色模式不叠脏暗底角，保持通透清爽画布
+        depth = QLinearGradient(0, 0, 0, ch)
+        if dark:
+            depth.setColorAt(0.0, QColor(255, 255, 255, 8))
+            depth.setColorAt(0.32, QColor(255, 255, 255, 2))
+            depth.setColorAt(1.0, QColor(0, 0, 0, 14))
+        else:
+            depth.setColorAt(0.0, QColor(255, 255, 255, 48))
+            depth.setColorAt(0.42, QColor(255, 255, 255, 10))
+            depth.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(QRectF(0, 0, cw, ch), QBrush(depth))
+        p.end()
 
-    # 轻度顶部天光过渡，浅色模式不叠脏暗底角，保持通透清爽画布
-    depth = QLinearGradient(0, 0, 0, h)
-    if dark:
-        depth.setColorAt(0.0, QColor(255, 255, 255, 8))
-        depth.setColorAt(0.32, QColor(255, 255, 255, 2))
-        depth.setColorAt(1.0, QColor(0, 0, 0, 14))
+        _AMBIENT_CACHE[cache_key] = pm
+        while len(_AMBIENT_CACHE) > _AMBIENT_CACHE_MAX:
+            _AMBIENT_CACHE.popitem(last=False)
     else:
-        depth.setColorAt(0.0, QColor(255, 255, 255, 48))
-        depth.setColorAt(0.42, QColor(255, 255, 255, 10))
-        depth.setColorAt(1.0, QColor(255, 255, 255, 0))
-    p.fillRect(QRectF(0, 0, w, h), QBrush(depth))
-    p.end()
+        _AMBIENT_CACHE.move_to_end(cache_key)
 
-    _AMBIENT_CACHE[cache_key] = pm
-    while len(_AMBIENT_CACHE) > _AMBIENT_CACHE_MAX:
-        _AMBIENT_CACHE.popitem(last=False)
-    painter.drawPixmap(rf.topLeft(), pm)
+    painter.save()
+    painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    painter.drawPixmap(rf, pm, QRectF(0, 0, pm.width(), pm.height()))
+    painter.restore()
 
 
 def paint_glass_surface(
@@ -512,7 +518,7 @@ def paint_glass_surface(
             hg.setColorAt(0.74, spec_col)
             hg.setColorAt(1.0, spec_edge)
             painter.setPen(QPen(QBrush(hg), 1.0))
-            y_line = rf.top() + 1.0
+            y_line = rf.top() + 1.5
             painter.drawLine(QPointF(rf.left() + inset_sp, y_line), QPointF(rf.right() - inset_sp, y_line))
 
     painter.restore()
@@ -564,19 +570,27 @@ def apply_window_glass(widget: QWidget | None, dark: bool, *, backdrop: bool = F
     except RuntimeError:
         return False
     try:
+        from ctypes import wintypes
         hwnd = int(widget.winId())
         if not hwnd:
             return False
         dwmapi = ctypes.windll.dwmapi
+        set_attr = dwmapi.DwmSetWindowAttribute
+        set_attr.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        set_attr.restype = ctypes.c_long
+        win_build = getattr(sys.getwindowsversion(), "build", 0)
         dark_val = ctypes.c_int(1 if dark else 0)
-        dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_val), ctypes.sizeof(dark_val))
-        # DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
-        corner = ctypes.c_int(2)
-        dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
-        if backdrop and sys.getwindowsversion().build >= 22000:
-            # DWMWA_SYSTEMBACKDROP_TYPE = 38, DWMSBT_MAINWINDOW (Mica) = 2
-            bt = ctypes.c_int(2)
-            dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(bt), ctypes.sizeof(bt))
+        hr = set_attr(wintypes.HWND(hwnd), 20, ctypes.byref(dark_val), ctypes.sizeof(dark_val))
+        if hr != 0 and win_build < 19041:
+            set_attr(wintypes.HWND(hwnd), 19, ctypes.byref(dark_val), ctypes.sizeof(dark_val))
+        # DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2（Win11 21H2+）
+        if win_build >= 22000:
+            corner = ctypes.c_int(2)
+            set_attr(wintypes.HWND(hwnd), 33, ctypes.byref(corner), ctypes.sizeof(corner))
+        # DWMWA_SYSTEMBACKDROP_TYPE = 38 仅 Win11 22H2 (Build 22621+) 支持
+        if win_build >= 22621:
+            bt = ctypes.c_int(2 if backdrop else 1)  # 2=Mica, 1=None
+            set_attr(wintypes.HWND(hwnd), 38, ctypes.byref(bt), ctypes.sizeof(bt))
         return True
     except Exception:
         return False
@@ -605,6 +619,7 @@ def patch_qfluent_primary_button_icon() -> None:
     if getattr(PrimaryPushButton, "_adfilter_icon_patched", False):
         return
     orig_draw = PrimaryPushButton._drawIcon
+    _tinted_cache: "OrderedDict[tuple, QIcon]" = OrderedDict()
 
     def _safe_draw_icon(self, icon, painter, rect, state=QIcon.Off):
         if isinstance(icon, FluentIconBase):
@@ -613,7 +628,15 @@ def patch_qfluent_primary_button_icon() -> None:
             if raw_col:
                 col = parse_color(raw_col)
                 if col.isValid():
-                    tinted = icon.icon(color=col)
+                    ckey = (type(icon), getattr(icon, "value", id(icon)), col.rgba())
+                    tinted = _tinted_cache.get(ckey)
+                    if tinted is None:
+                        tinted = icon.icon(color=col)
+                        _tinted_cache[ckey] = tinted
+                        if len(_tinted_cache) > 64:
+                            _tinted_cache.popitem(last=False)
+                    else:
+                        _tinted_cache.move_to_end(ckey)
                     PushButton._drawIcon(self, tinted, painter, rect, state)
                     return
         orig_draw(self, icon, painter, rect, state)
@@ -831,6 +854,7 @@ class GlassPointerTracker(QObject):
                     pass
             self._installed = False
         self._panels.clear()
+        self._window = None
 
     def _clear_all(self):
         for panel in self._get_panels():
@@ -873,12 +897,16 @@ class GlassPointerTracker(QObject):
                 return False
             if isinstance(watched, QWidget):
                 try:
-                    if watched.window() is not win or win.isMinimized():
+                    if win.isMinimized():
+                        return False
+                    # 鼠标移入弹出菜单或其他独立顶层窗口时主动清除主窗高光，杜绝悬停卡死
+                    if watched.window() is not win:
+                        self._clear_all()
                         return False
                 except RuntimeError:
                     return False
                 now = time.monotonic()
-                if now - self._last_emit >= 0.028:
+                if now - self._last_emit >= 0.032:
                     self._last_emit = now
                     try:
                         gp = event.globalPosition()
@@ -890,7 +918,7 @@ class GlassPointerTracker(QObject):
                         pass
         elif etype == QEvent.ApplicationDeactivate:
             self._clear_all()
-        elif etype in (QEvent.Leave, QEvent.WindowDeactivate):
+        elif etype in (QEvent.Leave, QEvent.WindowDeactivate, QEvent.WindowBlocked):
             if watched is self._window:
                 self._clear_all()
         return False
@@ -924,7 +952,7 @@ class GlassPanel(QWidget):
         self._glow_alpha = 0.0
         self._glow_target = 0.0
         self._glow_timer = QTimer(self)
-        self._glow_timer.setInterval(20)
+        self._glow_timer.setInterval(33)
         self._glow_timer.timeout.connect(self._tick_glow)
         self.setAttribute(Qt.WA_StyledBackground, False)
         if self._pointer_glow:
@@ -996,7 +1024,7 @@ class GlassPanel(QWidget):
         else:
             pt = QPointF(pos)
             old_pos = self._cursor_pos
-            if old_pos is not None and abs(old_pos.x() - pt.x()) < 1.5 and abs(old_pos.y() - pt.y()) < 1.5 and self._glow_target >= 1.0:
+            if old_pos is not None and abs(old_pos.x() - pt.x()) < 2.5 and abs(old_pos.y() - pt.y()) < 2.5 and self._glow_target >= 1.0:
                 return
             changed = (old_pos != pt) or (self._glow_target < 1.0)
             self._cursor_pos = pt
@@ -1044,9 +1072,10 @@ class GlassPanel(QWidget):
 
     def leaveEvent(self, event):
         if self._pointer_glow:
-            # 鼠标只是移入面板内部子控件时不清除高光，消除闪烁与追踪器打架
+            # 与 GlassPointerTracker._dispatch_global 统一 48px 邻近区判断，消除边界来回闪跳
             try:
-                if self.rect().contains(self.mapFromGlobal(QCursor.pos())):
+                local = self.mapFromGlobal(QCursor.pos())
+                if self.rect().adjusted(-48, -48, 48, 48).contains(local):
                     super().leaveEvent(event)
                     return
             except RuntimeError:

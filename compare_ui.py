@@ -21,6 +21,7 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QCursor,
     QDesktopServices,
     QFont,
     QFontMetrics,
@@ -96,7 +97,7 @@ def _fmt_size(num_bytes: int) -> str:
     return f"{num_bytes / 1073741824:.2f} GB"
 
 
-def _reveal_path(path_str: str):
+def _reveal_path(path_str: str, *, toast_cb=None) -> bool:
     p = Path(path_str)
     if p.exists():
         if os.name == "nt" and p.is_file():
@@ -104,11 +105,15 @@ def _reveal_path(path_str: str):
             if not any(ch in norm_p for ch in ('"', "\n", "\r")):
                 try:
                     subprocess.Popen(f'explorer.exe /select,"{norm_p}"')
-                    return
+                    return True
                 except Exception:
                     pass
         target = p if p.is_dir() else p.parent
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        return True
+    if callable(toast_cb):
+        toast_cb("文件或目录已不存在，可能已被移动或删除", "warn")
+    return False
 
 
 class _CompareViewTabs(QWidget):
@@ -194,6 +199,11 @@ class _SingleSyncPane(QWidget):
         self._pix: QPixmap | None = None
         self._fit_cache_key: tuple | None = None
         self._fit_cache_pix: QPixmap | None = None
+        self._fit_defer_timer = QTimer(self)
+        self._fit_defer_timer.setSingleShot(True)
+        self._fit_defer_timer.setInterval(120)
+        self._fit_defer_timer.timeout.connect(self._build_deferred_fit_pixmap)
+        self._fit_pending_size: tuple[float, float] | None = None
         self._error = ""
         self._loading = False
         self._title = ""
@@ -235,6 +245,8 @@ class _SingleSyncPane(QWidget):
             self._pix = None
             self._fit_cache_key = None
             self._fit_cache_pix = None
+            self._fit_pending_size = None
+            self._fit_defer_timer.stop()
             self._error = ""
         self.update()
 
@@ -243,6 +255,8 @@ class _SingleSyncPane(QWidget):
         self._pix = pix
         self._fit_cache_key = None
         self._fit_cache_pix = None
+        self._fit_pending_size = None
+        self._fit_defer_timer.stop()
         self._error = error
         self.update()
 
@@ -258,23 +272,55 @@ class _SingleSyncPane(QWidget):
             self.update()
         super().leaveEvent(event)
 
-    def _get_fit_pixmap(self, target_w: float, target_h: float) -> QPixmap | None:
+    def _fit_source_pixmap(self) -> QPixmap | None:
         if self._pix is None or self._pix.isNull():
             return None
+        # 1.0x 复位态优先用 1800px 预览图，避免窗口缩放时对 4K 原图反复软件重采样
+        p_str = self._canvas._left_path if self._side == "left" else self._canvas._right_path
+        preview = self._canvas._pix_cache.get(p_str) if p_str else None
+        if preview is not None and not preview.isNull() and preview.width() < self._pix.width():
+            return preview
+        return self._pix
+
+    def _build_deferred_fit_pixmap(self):
+        if self._fit_pending_size is None:
+            return
+        src = self._fit_source_pixmap()
+        if src is None or src.isNull():
+            return
+        tw, th = self._fit_pending_size
         dpr = max(1.0, min(3.0, float(self.devicePixelRatioF())))
-        pw = max(1, int(round(target_w * dpr)))
-        ph = max(1, int(round(target_h * dpr)))
-        if pw >= self._pix.width() and ph >= self._pix.height():
-            return self._pix
-        key = (int(self._pix.cacheKey()), pw, ph)
+        pw = max(1, int(round(tw * dpr)))
+        ph = max(1, int(round(th * dpr)))
+        if pw >= src.width() and ph >= src.height():
+            return
+        key = (int(src.cacheKey()), pw, ph)
         if self._fit_cache_key == key and self._fit_cache_pix is not None:
-            return self._fit_cache_pix
-        scaled = self._pix.scaled(pw, ph, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            return
+        scaled = src.scaled(pw, ph, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         if dpr > 1.0:
             scaled.setDevicePixelRatio(dpr)
         self._fit_cache_key = key
         self._fit_cache_pix = scaled
-        return scaled
+        self.update()
+
+    def _get_fit_pixmap(self, target_w: float, target_h: float) -> QPixmap | None:
+        src = self._fit_source_pixmap()
+        if src is None or src.isNull():
+            return None
+        dpr = max(1.0, min(3.0, float(self.devicePixelRatioF())))
+        pw = max(1, int(round(target_w * dpr)))
+        ph = max(1, int(round(target_h * dpr)))
+        if pw >= src.width() and ph >= src.height():
+            return src
+        key = (int(src.cacheKey()), pw, ph)
+        if self._fit_cache_key == key and self._fit_cache_pix is not None:
+            return self._fit_cache_pix
+        # 缩放窗口/拖分隔条期间不在 paintEvent 同步做 SmoothTransformation，防抖 120ms 后再生成 DPR 清晰贴图
+        self._fit_pending_size = (target_w, target_h)
+        if not self._fit_defer_timer.isActive():
+            self._fit_defer_timer.start()
+        return src
 
     def paintEvent(self, _event):
         dark = isDarkTheme()
@@ -386,8 +432,9 @@ class _SingleSyncPane(QWidget):
             p.drawText(QRectF(rf.left() + 10, rf.bottom() - 42, avail_mw, 18),
                        Qt.AlignLeft | Qt.AlignVCenter, fm_m.elidedText(meta_lines[0], Qt.ElideRight, avail_mw))
             p.setPen(GE.parse_color(CDST.c(dark, CDSTT.text_3)))
+            elide_mode = Qt.ElideMiddle if ("\\" in meta_lines[1] or "/" in meta_lines[1]) else Qt.ElideRight
             p.drawText(QRectF(rf.left() + 10, rf.bottom() - 23, avail_mw, 18),
-                       Qt.AlignLeft | Qt.AlignVCenter, fm_m.elidedText(meta_lines[1], Qt.ElideRight, avail_mw))
+                       Qt.AlignLeft | Qt.AlignVCenter, fm_m.elidedText(meta_lines[1], elide_mode, avail_mw))
         elif meta_lines:
             p.setPen(GE.parse_color(CDST.c(dark, CDSTT.text_2)))
             p.drawText(QRectF(rf.left() + 10, rf.bottom() - 36, avail_mw, 26),
@@ -420,7 +467,8 @@ class _SingleSyncPane(QWidget):
         img_rect, dw, dh = self._img_draw_metrics()
         if dw <= 1.0 or dh <= 1.0 or not img_rect.contains(pos):
             return None
-        cx_n, cy_n = self._canvas.center_norm
+        # 与 paintEvent 保持一致：先按本侧实际绘制尺寸钳位，避免异画幅图片放大缩放跳动
+        cx_n, cy_n = self._clamp_center(self._canvas.center_norm[0], self._canvas.center_norm[1])
         draw_x = img_rect.center().x() - dw * cx_n
         draw_y = img_rect.center().y() - dh * cy_n
         px, py = pos.x(), pos.y()
@@ -445,7 +493,8 @@ class _SingleSyncPane(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton and self._pix is not None and self._canvas.zoom > 1.02:
             self._drag_start = event.position()
-            self._pan0 = self._canvas.center_norm
+            # 按本侧已生效的中心点起步，避免异画幅拖动前段出现空走粘滞
+            self._pan0 = self._clamp_center(self._canvas.center_norm[0], self._canvas.center_norm[1])
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
             return
@@ -504,7 +553,10 @@ class SyncCompareCanvas(QWidget):
 
     _CACHE_MAX = 32
     _CACHE_MAX_BYTES = 96 * 1024 * 1024
+    _FULL_CACHE_MAX = 4
+    _FULL_CACHE_MAX_BYTES = 80 * 1024 * 1024
     _PREVIEW_MAX_DIM = 1800
+    _FULL_MAX_DIM = 4096
     _STAT_TTL = 2.0
 
     def __init__(self, parent=None):
@@ -520,6 +572,9 @@ class SyncCompareCanvas(QWidget):
         # path -> (size, mtime, pix_bytes, orig_max_dim, last_stat_ts)
         self._pix_meta: dict[str, tuple[int, float, int, int, float]] = {}
         self._pix_bytes_total = 0
+        self._full_cache: "OrderedDict[str, QPixmap]" = OrderedDict()
+        self._full_meta: dict[str, tuple[int, float, int, float]] = {}
+        self._full_bytes_total = 0
         self._full_loaded: set[str] = set()
         self._full_requested: set[str] = set()
         self._decoding: set[tuple[str, bool]] = set()
@@ -536,40 +591,50 @@ class SyncCompareCanvas(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
 
-        bar = QHBoxLayout()
-        bar.setSpacing(5)
-        bar.addWidget(CaptionLabel("左", self))
+        bar_top = QHBoxLayout()
+        bar_top.setSpacing(6)
+        bar_top.addWidget(CaptionLabel("左", self))
         self.cb_left = ComboBox(self)
-        self.cb_left.setMinimumWidth(110)
+        self.cb_left.setFixedHeight(28)
+        self.cb_left.setMinimumWidth(96)
         self.cb_left.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        bar.addWidget(self.cb_left, 1)
+        bar_top.addWidget(self.cb_left, 1)
         self.btn_swap = PushButton("互换", self)
-        self.btn_swap.setFixedSize(46, 28)
+        self.btn_swap.setFixedHeight(28)
+        self.btn_swap.setMinimumWidth(52)
         self.btn_swap.setToolTip("左右互换对比图片")
         self.btn_swap.setFocusPolicy(Qt.NoFocus)
         self.btn_swap.clicked.connect(self._swap_sides)
-        bar.addWidget(self.btn_swap)
-        bar.addWidget(CaptionLabel("右", self))
+        bar_top.addWidget(self.btn_swap)
+        bar_top.addWidget(CaptionLabel("右", self))
         self.cb_right = ComboBox(self)
-        self.cb_right.setMinimumWidth(110)
+        self.cb_right.setFixedHeight(28)
+        self.cb_right.setMinimumWidth(96)
         self.cb_right.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        bar.addWidget(self.cb_right, 1)
+        bar_top.addWidget(self.cb_right, 1)
+        lay.addLayout(bar_top)
+
+        bar_zoom = QHBoxLayout()
+        bar_zoom.setSpacing(6)
         self.cb_keep_zoom = CheckBox("保持缩放", self)
+        self.cb_keep_zoom.setFixedHeight(26)
+        self.cb_keep_zoom.setMinimumWidth(90)
         self.cb_keep_zoom.setToolTip("切换下一组对比图时保持当前倍率与观察位置")
         self.cb_keep_zoom.stateChanged.connect(lambda _=0: setattr(self, "keep_zoom_on_switch", self.cb_keep_zoom.isChecked()))
-        bar.addWidget(self.cb_keep_zoom)
+        bar_zoom.addWidget(self.cb_keep_zoom)
+        bar_zoom.addStretch(1)
         self.lbl_zoom = CaptionLabel("适配", self)
-        self.lbl_zoom.setMinimumWidth(38)
+        self.lbl_zoom.setMinimumWidth(42)
         self.lbl_zoom.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        bar.addWidget(self.lbl_zoom)
+        bar_zoom.addWidget(self.lbl_zoom)
         for txt, z in (("适配", 1.0), ("2x", 2.0), ("4x", 4.0)):
             b = PushButton(txt, self)
             b.setFixedHeight(26)
-            b.setMinimumWidth(36 if txt != "适配" else 44)
+            b.setMinimumWidth(40 if txt != "适配" else 52)
             b.setFocusPolicy(Qt.NoFocus)
             b.clicked.connect(lambda _=False, val=z: self.set_zoom(val))
-            bar.addWidget(b)
-        lay.addLayout(bar)
+            bar_zoom.addWidget(b)
+        lay.addLayout(bar_zoom)
 
         panes = QHBoxLayout()
         panes.setSpacing(8)
@@ -637,12 +702,16 @@ class SyncCompareCanvas(QWidget):
                 self._decoding.add(key_dec)
             try:
                 sig = self._file_sig(p_str)
-                cap = None if full_res else self._PREVIEW_MAX_DIM
+                cap = self._FULL_MAX_DIM if full_res else self._PREVIEW_MAX_DIM
                 im, orig_sz = af.load_display_image(Path(p_str), cap)
                 orig_long = max(int(orig_sz[0]), int(orig_sz[1])) if orig_sz else max(im.width, im.height)
-                # 在后台工作线程完成 RGB888 -> RGB32 转换与内存独立化，主线程 QPixmap.fromImage 零冗余拷贝
-                buf = im.tobytes()
-                qimg = QImage(buf, im.width, im.height, im.width * 3, QImage.Format_RGB888).convertToFormat(QImage.Format_RGB32)
+                # 复用内部 C 连续 RGB 数组免除整图 im.tobytes() 拷贝，在后台完成 RGB888 -> RGB32
+                rgb_arr = getattr(im, "_rgb_arr", None)
+                if rgb_arr is not None and rgb_arr.flags["C_CONTIGUOUS"] and rgb_arr.shape[:2] == (im.height, im.width):
+                    qimg = QImage(rgb_arr.data, im.width, im.height, int(rgb_arr.strides[0]), QImage.Format_RGB888).convertToFormat(QImage.Format_RGB32)
+                else:
+                    buf = im.tobytes()
+                    qimg = QImage(buf, im.width, im.height, im.width * 3, QImage.Format_RGB888).convertToFormat(QImage.Format_RGB32)
                 if not self._stopped:
                     self._result_q.put((gen, side, p_str, qimg, orig_long, "", is_prefetch, full_res, sig))
             except Exception as exc:
@@ -656,6 +725,9 @@ class SyncCompareCanvas(QWidget):
         self._pix_cache.clear()
         self._pix_meta.clear()
         self._pix_bytes_total = 0
+        self._full_cache.clear()
+        self._full_meta.clear()
+        self._full_bytes_total = 0
         self._full_loaded.clear()
         self._full_requested.clear()
 
@@ -704,6 +776,44 @@ class SyncCompareCanvas(QWidget):
             cy = y_cands[0] if abs(y_cands[0] - 0.5) >= abs(y_cands[1] - 0.5) else y_cands[1]
         return cx, cy
 
+    def _put_full_cache(self, path: str, pix: QPixmap, sig: tuple[int, float] | None):
+        if path in self._full_cache:
+            self._full_cache.pop(path, None)
+            old_m = self._full_meta.pop(path, None)
+            if old_m is not None:
+                self._full_bytes_total = max(0, self._full_bytes_total - old_m[2])
+        nbytes = max(1, pix.width() * pix.height() * 4)
+        self._full_cache[path] = pix
+        self._full_cache.move_to_end(path)
+        sz, mt = sig if sig is not None else (-1, -1.0)
+        self._full_meta[path] = (sz, mt, nbytes, time.monotonic())
+        self._full_bytes_total += nbytes
+        while len(self._full_cache) > self._FULL_CACHE_MAX or (
+            len(self._full_cache) > 1 and self._full_bytes_total > self._FULL_CACHE_MAX_BYTES
+        ):
+            oldest_key, _ = self._full_cache.popitem(last=False)
+            om = self._full_meta.pop(oldest_key, None)
+            if om is not None:
+                self._full_bytes_total = max(0, self._full_bytes_total - om[2])
+
+    def _get_valid_full_cached(self, path: str) -> QPixmap | None:
+        pix = self._full_cache.get(path)
+        if pix is None or pix.isNull():
+            return None
+        meta = self._full_meta.get(path)
+        if meta is not None and meta[0] >= 0:
+            now = time.monotonic()
+            if now - meta[3] >= self._STAT_TTL:
+                cur_sig = self._file_sig(path)
+                if cur_sig is None or cur_sig[0] != meta[0] or cur_sig[1] != meta[1]:
+                    self._full_cache.pop(path, None)
+                    self._full_meta.pop(path, None)
+                    self._full_bytes_total = max(0, self._full_bytes_total - meta[2])
+                    return None
+                self._full_meta[path] = (meta[0], meta[1], meta[2], now)
+        self._full_cache.move_to_end(path)
+        return pix
+
     def _maybe_upgrade_full_res(self):
         """高倍放大（>=1.8x）时按需后台加载 >1800px 原图真实像素，便于核验 4K 原画与 2K 压缩图锐度差异。"""
         if self._stopped or self.zoom < 1.8:
@@ -711,14 +821,22 @@ class SyncCompareCanvas(QWidget):
         enqueued = False
         with self._cond:
             gen = self._req_gen
-            for side, p_str in (("left", self._left_path), ("right", self._right_path)):
+            for side, p_str, pane in (("left", self._left_path, self.pane_left), ("right", self._right_path, self.pane_right)):
                 if not p_str or p_str in self._full_loaded or p_str in self._full_requested:
+                    continue
+                cached_full = self._get_valid_full_cached(p_str)
+                if cached_full is not None:
+                    self._full_loaded.add(p_str)
+                    pane.set_pixmap(cached_full)
                     continue
                 meta = self._pix_meta.get(p_str)
                 if meta is None or meta[3] <= self._PREVIEW_MAX_DIM:
                     continue
                 key = (p_str, True)
                 if key in self._decoding or key in self._queued_hi:
+                    # 已有后台在解码该原图，标记等待并唤醒轮询即可，避免切图/互换竞态永久丢弃结果
+                    self._full_requested.add(p_str)
+                    enqueued = True
                     continue
                 self._full_requested.add(p_str)
                 self._queued_hi.add(key)
@@ -730,8 +848,16 @@ class SyncCompareCanvas(QWidget):
 
     def set_zoom(self, value: float, *, center: tuple[float, float] | None = None):
         self.zoom = max(1.0, min(6.0, float(value)))
+        has_any_pix = (
+            (self.pane_left._pix is not None and not self.pane_left._pix.isNull())
+            or (self.pane_right._pix is not None and not self.pane_right._pix.isNull())
+        )
         if self.zoom <= 1.01:
             self.center_norm = (0.5, 0.5)
+        elif not has_any_pix:
+            # 切图加载中双侧暂无图像时保留用户既定观察位置，待图像到达后在 _drain_loaded 再按实测尺寸钳位
+            if center is not None:
+                self.center_norm = (max(0.0, min(1.0, float(center[0]))), max(0.0, min(1.0, float(center[1]))))
         elif center is not None:
             self.center_norm = self._clamp_unified(center[0], center[1], self.zoom)
         else:
@@ -833,10 +959,17 @@ class SyncCompareCanvas(QWidget):
         queued_paths: set[str] = set()
         enqueued = False
         both_empty = (not left_path) and (not right_path)
+        want_full_direct = bool(self.keep_zoom_on_switch and self.zoom >= 1.8)
         for side, p_str, pane in (("left", left_path, self.pane_left), ("right", right_path, self.pane_right)):
             if not p_str:
                 pane.set_pixmap(None, "暂无可对比的共有图片" if both_empty else "该文件夹缺失此画面")
                 continue
+            if want_full_direct:
+                cached_full = self._get_valid_full_cached(p_str)
+                if cached_full is not None:
+                    self._full_loaded.add(p_str)
+                    pane.set_pixmap(cached_full)
+                    continue
             cached = self._get_valid_cached(p_str)
             if cached is not None:
                 pane.set_pixmap(cached)
@@ -845,22 +978,26 @@ class SyncCompareCanvas(QWidget):
             if p_str in queued_paths:
                 continue
             queued_paths.add(p_str)
+            use_full = want_full_direct
+            key_hi = (p_str, use_full)
             with self._cond:
-                if (p_str, False) in self._decoding:
-                    # 后台线程正在解码此路径（可能来自预加载），无需重复投递，唤醒轮询等待结果即可
+                if key_hi in self._decoding:
+                    # 后台线程正在解码此路径（可能来自预加载或前一代次），无需重复投递，唤醒轮询等待结果即可
+                    if use_full:
+                        self._full_requested.add(p_str)
                     enqueued = True
                     continue
-                if p_str in self._queued_lo:
+                if not use_full and p_str in self._queued_lo:
                     self._lo_q = deque(item for item in self._lo_q if item[2] != p_str)
                     self._queued_lo.discard(p_str)
-                self._queued_hi.add((p_str, False))
-                self._hi_q.append((gen, side, p_str, False, False))
+                if use_full:
+                    self._full_requested.add(p_str)
+                self._queued_hi.add(key_hi)
+                self._hi_q.append((gen, side, p_str, False, use_full))
                 enqueued = True
                 self._cond.notify()
         if self.keep_zoom_on_switch:
             self.set_zoom(self.zoom, center=self.center_norm)
-        elif self.zoom >= 1.8:
-            self._maybe_upgrade_full_res()
         if enqueued:
             self._ensure_polling()
 
@@ -880,12 +1017,24 @@ class SyncCompareCanvas(QWidget):
             if pix is not None and not full_res:
                 self._put_cache(p_str, pix, sig, orig_long=orig_long)
             if full_res:
-                if gen == self._req_gen and pix is not None:
-                    self._full_loaded.add(p_str)
-                    if p_str == self._left_path:
-                        self.pane_left.set_pixmap(pix)
-                    if p_str == self._right_path:
-                        self.pane_right.set_pixmap(pix)
+                self._full_requested.discard(p_str)
+                if pix is not None:
+                    self._put_full_cache(p_str, pix, sig)
+                    # 不论来自当前代次还是切图/互换前已启动的同路径解码，只要仍是当前窗格且处于高倍态即刻升级
+                    if (p_str == self._left_path or p_str == self._right_path) and (gen == self._req_gen or self.zoom >= 1.8):
+                        self._full_loaded.add(p_str)
+                        if p_str == self._left_path:
+                            self.pane_left.set_pixmap(pix)
+                            reclamp_needed = True
+                        if p_str == self._right_path:
+                            self.pane_right.set_pixmap(pix)
+                            reclamp_needed = True
+                else:
+                    # 保持缩放直解原图失败时，及时解除加载态并反馈错误
+                    if p_str == self._left_path and self.pane_left._loading:
+                        self.pane_left.set_pixmap(None, err or "无法加载高清原图")
+                    if p_str == self._right_path and self.pane_right._loading:
+                        self.pane_right.set_pixmap(None, err or "无法加载高清原图")
                 continue
             # 无论来自当前代次、上一代次并发复用还是预加载，只要仍是当前窗格正在等待的路径，立即回填并解除加载态
             matched_cur = False
@@ -949,9 +1098,11 @@ class FolderCompareDialog(WorkbenchDialog):
         self._run_gen = 0
         self._disposing = False
         self._copying = False
+        self._exporting = False
         self._cleaned_up = False
         self._warnings_expanded = False
-        self._copied_unique_map: dict[str, str] = {}  # src_path -> target_folder_name
+        # src_path -> list[(target_folder_idx, target_folder_name)]，支持精确校验目标是否仍在保留集合中
+        self._copied_unique_map: dict[str, list[tuple[int, str]]] = {}
         self._chip_remove_btns: list[QPushButton] = []
         self._pk_filtered: list[fc.MatchedGroup] = []
         self._unique_rows: list[tuple[str, object]] = []
@@ -981,7 +1132,7 @@ class FolderCompareDialog(WorkbenchDialog):
         self._chips_scroll = QScrollArea(cfg_card)
         self._chips_scroll.setWidgetResizable(True)
         self._chips_scroll.setFrameShape(QScrollArea.NoFrame)
-        self._chips_scroll.setFixedHeight(38)
+        self._chips_scroll.setFixedHeight(42)
         self._chips_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._chips_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._chips_scroll.setWidget(self._chips_host)
@@ -1095,12 +1246,18 @@ class FolderCompareDialog(WorkbenchDialog):
         self.lbl_summary_detail.setWordWrap(True)
         self.lbl_summary_detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         sl.addWidget(self.lbl_summary_detail)
-        self.warn_container = QWidget(self.summary_card)
+        self.warn_scroll = QScrollArea(self.summary_card)
+        self.warn_scroll.setWidgetResizable(True)
+        self.warn_scroll.setFrameShape(QScrollArea.NoFrame)
+        self.warn_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.warn_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.warn_container = QWidget(self.warn_scroll)
         self.warn_lay = QVBoxLayout(self.warn_container)
         self.warn_lay.setContentsMargins(0, 2, 0, 0)
         self.warn_lay.setSpacing(4)
-        self.warn_container.hide()
-        sl.addWidget(self.warn_container)
+        self.warn_scroll.setWidget(self.warn_container)
+        self.warn_scroll.hide()
+        sl.addWidget(self.warn_scroll)
         self.viewLayout.addWidget(self.summary_card)
 
         # ---- 3. 三标签内容区 ----
@@ -1159,22 +1316,8 @@ class FolderCompareDialog(WorkbenchDialog):
 
         style_dialog(self)
         # style_dialog 后将决策栏固定插入内容区与 footer 之间，避免随表格滚动或被裁切
+        # （resizable=True 已由 style_dialog 统一创建原生 dialogMax 按钮，不再重复创建）
         self.vBoxLayout.insertWidget(self.vBoxLayout.indexOf(self.footer), self.decision_bar)
-
-        # 页头补加最大化/还原按钮（与主工作台标题栏 ☐ / ❐ 一致，清晰锐利不缺字）
-        header = self.findChild(QFrame, "dialogHeader")
-        if header is not None and header.layout() is not None:
-            self.maxButton = QPushButton("☐", header)
-            self.maxButton.setObjectName("dialogClose")
-            self.maxButton.setToolTip("最大化 / 还原")
-            self.maxButton.setCursor(Qt.PointingHandCursor)
-            self.maxButton.setFixedSize(32, 32)
-            self.maxButton.setFocusPolicy(Qt.NoFocus)
-            self.maxButton.setAutoDefault(False)
-            self.maxButton.setDefault(False)
-            self.maxButton.setStyleSheet("font-size: 14px;")
-            self.maxButton.clicked.connect(self._toggle_maximize)
-            header.layout().insertWidget(header.layout().count() - 1, self.maxButton, 0, Qt.AlignTop)
 
         if initial_dirs:
             self.add_folders(initial_dirs, silent=True)
@@ -1195,14 +1338,14 @@ class FolderCompareDialog(WorkbenchDialog):
             self._opts_dirty = True
             self.lbl_opts_dirty.show()
 
-    def _toggle_maximize(self):
-        if self.isMaximized():
-            self.showNormal()
-            self.maxButton.setText("☐")
-        else:
-            self.showMaximized()
-            self.maxButton.setText("❐")
-        self.update()
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange and hasattr(self, "decision_bar"):
+            self.decision_bar.setProperty("maximized", "true" if self.isMaximized() else "false")
+            st = self.decision_bar.style()
+            if st is not None:
+                st.unpolish(self.decision_bar)
+                st.polish(self.decision_bar)
 
     def _build_overview_page(self) -> QWidget:
         page = QWidget(self)
@@ -1225,8 +1368,8 @@ class FolderCompareDialog(WorkbenchDialog):
         t.horizontalHeader().setStretchLastSection(False)
         t.horizontalHeader().setMinimumSectionSize(44)
         for col, w in (
-            (0, 52), (1, 92), (2, 160), (3, 68), (4, 76), (5, 96),
-            (6, 96), (7, 68), (8, 68), (9, 122), (10, 56), (11, 160),
+            (0, 52), (1, 94), (2, 160), (3, 76), (4, 86), (5, 92),
+            (6, 100), (7, 76), (8, 76), (9, 126), (10, 64), (11, 148),
         ):
             t.horizontalHeader().setSectionResizeMode(col, QHeaderView.Interactive)
             t.setColumnWidth(col, w)
@@ -1241,13 +1384,14 @@ class FolderCompareDialog(WorkbenchDialog):
         # 选中文件夹的四维分项详情卡片
         detail_card = _GlassCardFrame(page, radius=11.0)
         dl = QVBoxLayout(detail_card)
-        dl.setContentsMargins(14, 10, 14, 10)
-        dl.setSpacing(6)
+        dl.setContentsMargins(14, 10, 14, 12)
+        dl.setSpacing(7)
         top_r = QHBoxLayout()
         self.lbl_ov_title = QLabel("在上方表格选中任意文件夹查看四维评分明细与分位数", detail_card)
         self.lbl_ov_title.setStyleSheet("font-size:13px;font-weight:600;")
-        self.lbl_ov_title.setWordWrap(True)
-        self.lbl_ov_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_ov_title.setWordWrap(False)
+        self.lbl_ov_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._ov_title_full = self.lbl_ov_title.text()
         top_r.addWidget(self.lbl_ov_title, 1)
         self.btn_ov_open = PushButton(FIF.FOLDER, "打开目录", detail_card)
         self.btn_ov_open.setFixedHeight(28)
@@ -1281,9 +1425,11 @@ class FolderCompareDialog(WorkbenchDialog):
             self._dim_bars[key] = (lbl, bar)
         dl.addLayout(bars_row)
 
-        self.lbl_ov_meta = CaptionLabel("", detail_card)
+        self.lbl_ov_meta = QLabel("", detail_card)
+        self.lbl_ov_meta.setObjectName("mutedText")
         self.lbl_ov_meta.setWordWrap(True)
-        self.lbl_ov_meta.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_ov_meta.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
+        self.lbl_ov_meta.setStyleSheet("font-size:11px;line-height:1.4;")
         dl.addWidget(self.lbl_ov_meta)
         lay.addWidget(detail_card)
         return page
@@ -1297,7 +1443,7 @@ class FolderCompareDialog(WorkbenchDialog):
         splitter.setChildrenCollapsible(False)
 
         left = QWidget(splitter)
-        left.setMinimumWidth(312)
+        left.setMinimumWidth(276)
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 6, 0)
         ll.setSpacing(6)
@@ -1316,12 +1462,12 @@ class FolderCompareDialog(WorkbenchDialog):
         self.pk_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.pk_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.pk_table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.pk_table.setMinimumWidth(310)
-        self.pk_table.horizontalHeader().setMinimumSectionSize(48)
+        self.pk_table.setMinimumWidth(270)
+        self.pk_table.horizontalHeader().setMinimumSectionSize(44)
         self.pk_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.pk_table.setColumnWidth(0, 56)
-        self.pk_table.setColumnWidth(1, 82)
-        self.pk_table.setColumnWidth(3, 64)
+        self.pk_table.setColumnWidth(1, 80)
+        self.pk_table.setColumnWidth(3, 66)
         self.pk_table.itemSelectionChanged.connect(self._on_pk_selected)
         self.pk_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.pk_table.customContextMenuRequested.connect(self._on_pk_context_menu)
@@ -1369,8 +1515,8 @@ class FolderCompareDialog(WorkbenchDialog):
         self._uniq_search_timer.setInterval(180)
         self._uniq_search_timer.timeout.connect(self._populate_unique_table)
         self.uniq_search.textChanged.connect(lambda _="": self._uniq_search_timer.start())
-        self.uniq_search.returnPressed.connect(self._populate_unique_table)
-        self.uniq_search.clearSignal.connect(self._populate_unique_table)
+        self.uniq_search.returnPressed.connect(self._on_uniq_search_instant)
+        self.uniq_search.clearSignal.connect(self._on_uniq_search_instant)
         bar.addWidget(self.uniq_search, 1)
 
         self.cb_preserve_sub = CheckBox("保留子目录", page)
@@ -1417,32 +1563,41 @@ class FolderCompareDialog(WorkbenchDialog):
 
     # ---------- 目录管理 ----------
     def _is_busy(self) -> bool:
-        return bool(self._running or self._disposing or self._copying)
+        return bool(self._running or self._disposing or self._copying or self._exporting)
+
+    def _on_uniq_search_instant(self, *_args):
+        self._uniq_search_timer.stop()
+        self._populate_unique_table()
 
     def dragEnterEvent(self, event):
-        if not self._is_busy() and af.collect_dirs(event.mimeData()):
+        if not self._is_busy() and event.mimeData() is not None and event.mimeData().hasUrls():
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if not self._is_busy() and af.collect_dirs(event.mimeData()):
+        if not self._is_busy() and event.mimeData() is not None and event.mimeData().hasUrls():
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dropEvent(self, event):
+        if self._is_busy():
+            event.ignore()
+            return
         dirs = af.collect_dirs(event.mimeData())
-        if dirs and not self._is_busy():
+        if dirs:
             self.add_folders(dirs)
             event.acceptProposedAction()
         else:
+            self.show_toast("请拖入文件夹（不支持直接拖入单个图片文件）", "warn")
             event.ignore()
 
     def add_folders(self, dirs: list[str], *, silent: bool = False):
         if self._is_busy():
             return
         added = 0
+        dup_cnt = 0
         nested_skips: list[str] = []
         for d in dirs:
             if not d:
@@ -1454,7 +1609,9 @@ class FolderCompareDialog(WorkbenchDialog):
             conflict = fc.find_nested_folder_conflict(self._folders, norm)
             if conflict is not None:
                 ex_dir, kind = conflict
-                if kind != "same":
+                if kind == "same":
+                    dup_cnt += 1
+                else:
                     nested_skips.append(f"{Path(norm).name} 与 {Path(ex_dir).name}")
                 continue
             self._folders.append(norm)
@@ -1476,6 +1633,8 @@ class FolderCompareDialog(WorkbenchDialog):
                 self.show_toast("对比目录已变更，请重新点击「开始对比」", "warn")
             elif added:
                 self.show_toast(f"已添加 {added} 个对比文件夹（共 {len(self._folders)} 个）", "ok")
+            elif dup_cnt:
+                self.show_toast("所选文件夹已在对比列表中", "warn")
 
     def _add_dir_dialog(self):
         d = QFileDialog.getExistingDirectory(self, "选择要对比的图片文件夹")
@@ -1541,7 +1700,11 @@ class FolderCompareDialog(WorkbenchDialog):
                 cl.setSpacing(5)
                 dot = QLabel(tag, chip)
                 dot.setStyleSheet(f"color:#fff;background:{col};border-radius:4px;padding:0 5px;font-size:10px;font-weight:700;border:none;")
-                name_btn = QPushButton(Path(p_str).name or p_str, chip)
+                raw_name = Path(p_str).name or p_str
+                fm_chip = QFontMetrics(self.font())
+                disp_name = fm_chip.elidedText(raw_name, Qt.ElideMiddle, 170)
+                name_btn = QPushButton(disp_name, chip)
+                name_btn.setMaximumWidth(182)
                 name_btn.setCursor(Qt.PointingHandCursor)
                 name_btn.setFocusPolicy(Qt.NoFocus)
                 name_btn.setToolTip(f"{p_str}\n点击在资源管理器中打开")
@@ -1549,7 +1712,7 @@ class FolderCompareDialog(WorkbenchDialog):
                     f"QPushButton {{ color:{CDST.c(dark, CDSTT.text)};background:transparent;border:none;font-size:12px;padding:0; }}"
                     f"QPushButton:hover {{ color:{CDST.c(dark, CDSTT.clay)}; }}"
                 )
-                name_btn.clicked.connect(lambda _=False, target=p_str: _reveal_path(target))
+                name_btn.clicked.connect(lambda _=False, target=p_str: _reveal_path(target, toast_cb=self.show_toast))
                 btn_x = QPushButton("×", chip)
                 btn_x.setFixedSize(18, 18)
                 btn_x.setCursor(Qt.PointingHandCursor)
@@ -1569,6 +1732,9 @@ class FolderCompareDialog(WorkbenchDialog):
 
     def _clear_report_views(self):
         self._opts_dirty = False
+        self._dup_preview_pair = None
+        self._keep_checks.clear()
+        self._copied_unique_map.clear()
         if hasattr(self, "lbl_opts_dirty"):
             self.lbl_opts_dirty.hide()
         self.lbl_headline.setText("添加至少 2 个文件夹后点击「开始对比」")
@@ -1589,7 +1755,9 @@ class FolderCompareDialog(WorkbenchDialog):
         self.btn_export_rep.setEnabled(False)
         self.btn_execute.setEnabled(False)
         self.lbl_decision.setText("尚未生成对比报告")
-        self.lbl_ov_title.setText("在上方表格选中任意文件夹查看四维评分明细与分位数")
+        self._ov_title_full = "在上方表格选中任意文件夹查看四维评分明细与分位数"
+        self.lbl_ov_title.setText(self._ov_title_full)
+        self.lbl_ov_title.setToolTip("")
         self.lbl_ov_meta.setText("")
         self.btn_ov_open.setEnabled(False)
         if hasattr(self, "pk_canvas"):
@@ -1609,7 +1777,10 @@ class FolderCompareDialog(WorkbenchDialog):
             if w is not None:
                 w.setParent(None)
                 w.deleteLater()
-        self.warn_container.hide()
+        if hasattr(self, "warn_scroll"):
+            self.warn_scroll.hide()
+        else:
+            self.warn_container.hide()
 
     def _ensure_poll_timer(self):
         if not self._cleaned_up and not self._poll_timer.isActive():
@@ -1694,6 +1865,11 @@ class FolderCompareDialog(WorkbenchDialog):
                 bx.setEnabled(not busy)
             except RuntimeError:
                 pass
+        for cb in list(self._keep_checks.values()):
+            try:
+                cb.setEnabled(not busy)
+            except RuntimeError:
+                pass
         if not busy:
             self.cb_qr_ads.setEnabled(self.cb_ads.isChecked())
             self.btn_export_rep.setEnabled(self._report is not None)
@@ -1755,6 +1931,8 @@ class FolderCompareDialog(WorkbenchDialog):
                 self._set_busy_ui(False)
                 pending_dialogs.append(("对比失败", payload))
             elif kind == "exported":
+                self._exporting = False
+                self._set_busy_ui(self._is_busy())
                 ok_flag, msg_txt = payload
                 if ok_flag:
                     self.show_toast(msg_txt, "ok")
@@ -1762,11 +1940,29 @@ class FolderCompareDialog(WorkbenchDialog):
                     pending_dialogs.append(("导出报告失败", msg_txt))
             elif kind == "copied_unique":
                 self._copying = False
-                copied, errs, target_name, copied_paths = payload
+                copied, errs, target_fi, target_name, copied_paths = payload
+                copied_set = set(copied_paths)
                 for sp in copied_paths:
-                    self._copied_unique_map[sp] = target_name
-                self._set_busy_ui(False)
-                self._populate_unique_table()
+                    slots = self._copied_unique_map.setdefault(sp, [])
+                    if not any(fi_s == target_fi for fi_s, _ in slots):
+                        slots.append((target_fi, target_name))
+                self._set_busy_ui(self._is_busy())
+                # 局部刷新已复制行的状态与颜色，避免万级表格整表销毁重建
+                if copied_set and self.cb_uniq_kind.currentIndex() == 0:
+                    dark_now = isDarkTheme()
+                    ok_brush = GE.parse_color(CDST.c(dark_now, CDSTT.ok))
+                    t_u = self.unique_table
+                    for row_i, (_, pl_obj) in enumerate(self._unique_rows):
+                        if row_i >= t_u.rowCount():
+                            break
+                        if not isinstance(pl_obj, tuple) and pl_obj.path in copied_set:
+                            it_st = t_u.item(row_i, 4)
+                            if it_st is not None:
+                                names_s = "、".join(nm for _, nm in (self._copied_unique_map.get(pl_obj.path) or ()))
+                                txt_st = f"已补全至「{names_s}」"
+                                it_st.setText(txt_st)
+                                it_st.setToolTip(txt_st)
+                                it_st.setForeground(ok_brush)
                 msg = f"已补全复制 {copied} 张图片到「{target_name}」" + (f"，{len(errs)} 张失败" if errs else "")
                 self.show_toast(msg, "ok" if not errs else "warn")
                 if errs:
@@ -1791,7 +1987,6 @@ class FolderCompareDialog(WorkbenchDialog):
                             af.save_config(self.app.cfg)
                         except Exception:
                             pass
-                self._set_busy_ui(False)
                 if ok_dirs:
                     ok_norms = [af._norm_root(p) for p in ok_dirs]
                     ok_keys = {os.path.normcase(p) for p in ok_norms}
@@ -1843,10 +2038,11 @@ class FolderCompareDialog(WorkbenchDialog):
                             self.app.refresh()
                         if hasattr(self.app, "_reload_reason_filter"):
                             self.app._reload_reason_filter()
-                    self._rebuild_chips()
                     if self._report is not None:
-                        self._clear_report_views()
                         self._report = None
+                        self._clear_report_views()
+                    self._rebuild_chips()
+                self._set_busy_ui(self._is_busy())
                 msg = f"已处置 {done_n} 个文件夹" + (f"，{len(errors)} 个失败" if errors else "")
                 self.show_toast(msg, "ok" if not errors else "warn")
                 if errors:
@@ -1857,7 +2053,7 @@ class FolderCompareDialog(WorkbenchDialog):
             pct = int(round(done * 100 / max(1, total)))
             self.prog_bar.setValue(max(0, min(100, pct)))
             self.lbl_prog.setText(f"{stage}（{done}/{total}）")
-        if not self._running and not self._disposing and not self._copying and self._event_q.empty():
+        if not self._running and not self._disposing and not self._copying and not self._exporting and self._event_q.empty():
             self._poll_timer.stop()
         if pending_dialogs and not self._cleaned_up:
             QTimer.singleShot(0, lambda dlgs=pending_dialogs: self._show_deferred_dialogs(dlgs))
@@ -1896,6 +2092,12 @@ class FolderCompareDialog(WorkbenchDialog):
             btn_tog.clicked.connect(self._toggle_warnings_expand)
             self.warn_lay.addWidget(btn_tog, 0, Qt.AlignLeft)
         self.warn_container.show()
+        if hasattr(self, "warn_scroll"):
+            self.warn_container.adjustSize()
+            want_h = self.warn_container.sizeHint().height() + 4
+            cap_h = 132 if self._warnings_expanded else 92
+            self.warn_scroll.setMaximumHeight(max(36, min(want_h, cap_h)))
+            self.warn_scroll.show()
 
     def _toggle_warnings_expand(self):
         self._warnings_expanded = not self._warnings_expanded
@@ -1962,10 +2164,10 @@ class FolderCompareDialog(WorkbenchDialog):
                 it_st.setForeground(GE.parse_color(CDST.c(dark, CDSTT.info)))
             else:
                 r = payload
-                copied_to = self._copied_unique_map.get(r.path)
+                copied_slots = self._copied_unique_map.get(r.path) or []
                 if r.corrupt:
                     col = CDST.c(dark, CDSTT.danger)
-                elif copied_to:
+                elif copied_slots:
                     col = CDST.c(dark, CDSTT.ok)
                 elif r.ad_flag:
                     col = CDST.c(dark, CDSTT.warn)
@@ -2077,6 +2279,7 @@ class FolderCompareDialog(WorkbenchDialog):
             self.pk_canvas.cb_left.setCurrentIndex(left_idx)
             self.pk_canvas.cb_right.setCurrentIndex(right_idx)
             self._pk_pair_indices = (left_idx, right_idx)
+            self._sync_pk_combo_tooltips()
         finally:
             self._syncing_pair_combo = False
         self._populate_pk_list()
@@ -2116,9 +2319,11 @@ class FolderCompareDialog(WorkbenchDialog):
         if s is None:
             return
         menu = GE.create_glass_menu(self, isDarkTheme(), menu_cls=QMenu)
-        menu.addAction("在资源管理器中打开目录", lambda: _reveal_path(s.path))
+        menu.addAction("在资源管理器中打开目录", lambda: _reveal_path(s.path, toast_cb=self.show_toast))
         menu.addSeparator()
         menu.addAction(f"仅保留「{s.name}」", lambda: self._set_keep_selection({fi}))
+        if self._report.recommended_indices:
+            menu.addAction("恢复推荐保留方案", lambda: self._set_keep_selection(set(self._report.recommended_indices)))
         menu.addAction("全部勾选保留", lambda: self._set_keep_selection(set(self._keep_checks.keys())))
         menu.exec(self.overview_table.viewport().mapToGlobal(pos))
 
@@ -2142,7 +2347,9 @@ class FolderCompareDialog(WorkbenchDialog):
         s = next((x for x in self._report.folders if x.folder_idx == fi), None)
         if s is None:
             return
-        self.lbl_ov_title.setText(f"[{_folder_tag(s.folder_idx)}] {s.name}  ·  总分 {s.total_score:.1f}  ·  {s.path}")
+        self._ov_title_full = f"[{_folder_tag(s.folder_idx)}] {s.name}  ·  总分 {s.total_score:.1f}  ·  {s.path}"
+        self._elide_ov_title()
+        self.lbl_ov_title.setToolTip(self._ov_title_full)
         self.btn_ov_open.setEnabled(Path(s.path).exists())
         dim_map = {
             "res": ("有效分辨率", s.score_resolution, 30),
@@ -2161,6 +2368,14 @@ class FolderCompareDialog(WorkbenchDialog):
             f"JPEG 块效应中位：{s.blockiness_median:.3f}   ·   内重复 {s.internal_dup_pairs} 对   ·   假放大 {s.upscale_count} 张"
         )
 
+    def _elide_ov_title(self):
+        full = getattr(self, "_ov_title_full", "")
+        if not full or not hasattr(self, "lbl_ov_title"):
+            return
+        avail = max(120, self.lbl_ov_title.width() - 4)
+        fm = QFontMetrics(self.lbl_ov_title.font())
+        self.lbl_ov_title.setText(fm.elidedText(full, Qt.ElideMiddle, avail))
+
     def _open_overview_folder(self, row: int, _col: int):
         if self._report is None or row < 0:
             return
@@ -2170,7 +2385,16 @@ class FolderCompareDialog(WorkbenchDialog):
         fi = it.data(Qt.UserRole)
         s = next((x for x in self._report.folders if x.folder_idx == fi), None)
         if s is not None:
-            _reveal_path(s.path)
+            _reveal_path(s.path, toast_cb=self.show_toast)
+
+    def _sync_pk_combo_tooltips(self):
+        if self._report is None or not hasattr(self, "pk_canvas"):
+            return
+        fmap = {s.folder_idx: s for s in self._report.folders}
+        for cb in (self.pk_canvas.cb_left, self.pk_canvas.cb_right):
+            fi = cb.currentData()
+            s = fmap.get(fi)
+            cb.setToolTip(f"[{_folder_tag(s.folder_idx)}] {s.name}\n{s.path}" if s is not None else cb.currentText())
 
     # ---------- PK 视图 ----------
     def _on_pk_combo_changed(self):
@@ -2210,6 +2434,7 @@ class FolderCompareDialog(WorkbenchDialog):
                 finally:
                     self._syncing_pair_combo = False
         self._pk_pair_indices = (l_idx, r_idx)
+        self._sync_pk_combo_tooltips()
         self._on_pk_selected()
 
     def _on_pk_context_menu(self, pos):
@@ -2223,9 +2448,11 @@ class FolderCompareDialog(WorkbenchDialog):
         rp = self.pk_canvas._right_path
         menu = GE.create_glass_menu(self, isDarkTheme(), menu_cls=QMenu)
         if lp:
-            menu.addAction("定位左图文件", lambda: _reveal_path(lp))
+            al = menu.addAction("定位左图文件", lambda: _reveal_path(lp, toast_cb=self.show_toast))
+            al.setEnabled(Path(lp).exists())
         if rp:
-            menu.addAction("定位右图文件", lambda: _reveal_path(rp))
+            ar = menu.addAction("定位右图文件", lambda: _reveal_path(rp, toast_cb=self.show_toast))
+            ar.setEnabled(Path(rp).exists())
         menu.addSeparator()
         menu.addAction("复位适配 (1.0x)", lambda: self.pk_canvas.set_zoom(1.0))
         menu.addAction("放大至 2x", lambda: self.pk_canvas.set_zoom(2.0))
@@ -2274,6 +2501,9 @@ class FolderCompareDialog(WorkbenchDialog):
                 it0.setTextAlignment(Qt.AlignCenter)
                 it1.setTextAlignment(Qt.AlignCenter)
                 it3.setTextAlignment(Qt.AlignCenter)
+                tip_pk = f"第 #{mg.group_id} 组 · 相似度 {mg.avg_sim * 100:.1f}% · {win_disp}" + (f" · 分差 {mg.margin:.1f}" if mg.quality_evaluated else "")
+                for _it in (it0, it1, it2, it3):
+                    _it.setToolTip(tip_pk)
                 if flags:
                     it2.setForeground(GE.parse_color(CDST.c(dark, CDSTT.warn)))
                 elif mg.quality_evaluated and not mg.is_tie:
@@ -2289,6 +2519,7 @@ class FolderCompareDialog(WorkbenchDialog):
             t.selectRow(0)
             self._on_pk_selected()
         else:
+            self._dup_preview_pair = None
             self.pk_canvas.pane_left.set_info("暂无匹配图组", "", "", False, False)
             self.pk_canvas.pane_right.set_info("暂无匹配图组", "", "", False, False)
             self.pk_canvas.load_pair("", "")
@@ -2419,19 +2650,24 @@ class FolderCompareDialog(WorkbenchDialog):
                     it_st.setForeground(GE.parse_color(CDST.c(dark, CDSTT.info)))
                     it_path = QTableWidgetItem(f"{r1.name}  |  {r2.path}")
                     it_path.setToolTip(f"图 1：{r1.path}\n图 2：{r2.path}")
-                    t.setItem(row, 0, QTableWidgetItem(src_lbl))
-                    t.setItem(row, 1, QTableWidgetItem(f"{r1.name} ≈ {r2.name}"))
+                    it_src = QTableWidgetItem(src_lbl)
+                    it_src.setToolTip(src_lbl)
+                    it_name = QTableWidgetItem(f"{r1.name} ≈ {r2.name}")
+                    it_name.setToolTip(f"{r1.name}\n{r2.name}")
+                    t.setItem(row, 0, it_src)
+                    t.setItem(row, 1, it_name)
                     t.setItem(row, 2, QTableWidgetItem(f"{_fmt_size(r1.file_size)} / {_fmt_size(r2.file_size)}"))
                     t.setItem(row, 3, it_fmt)
                     t.setItem(row, 4, it_st)
                     t.setItem(row, 5, it_path)
                 else:
                     r = payload
-                    copied_to = self._copied_unique_map.get(r.path)
+                    copied_slots = self._copied_unique_map.get(r.path) or []
                     if r.corrupt:
                         status, st_role = f"损坏：{r.error}", "danger"
-                    elif copied_to:
-                        status, st_role = f"已补全至「{copied_to}」", "ok"
+                    elif copied_slots:
+                        names_s = "、".join(nm for _, nm in copied_slots)
+                        status, st_role = f"已补全至「{names_s}」", "ok"
                     elif r.ad_flag:
                         status, st_role = f"疑似广告：{r.ad_reason}", "warn"
                     else:
@@ -2439,14 +2675,21 @@ class FolderCompareDialog(WorkbenchDialog):
                     it_fmt = QTableWidgetItem(r.fmt or "—")
                     it_fmt.setTextAlignment(Qt.AlignCenter)
                     it_st = QTableWidgetItem(status)
+                    it_st.setToolTip(status)
                     if st_role != "gray":
                         it_st.setForeground(GE.parse_color(CDST.c(dark, getattr(CDSTT, st_role))))
-                    t.setItem(row, 0, QTableWidgetItem(src_lbl))
-                    t.setItem(row, 1, QTableWidgetItem(r.name))
+                    it_src = QTableWidgetItem(src_lbl)
+                    it_src.setToolTip(src_lbl)
+                    it_name = QTableWidgetItem(r.name)
+                    it_name.setToolTip(r.name)
+                    it_path = QTableWidgetItem(r.path)
+                    it_path.setToolTip(r.path)
+                    t.setItem(row, 0, it_src)
+                    t.setItem(row, 1, it_name)
                     t.setItem(row, 2, QTableWidgetItem("—" if r.corrupt else f"{r.width}×{r.height} / {_fmt_size(r.file_size)}"))
                     t.setItem(row, 3, it_fmt)
                     t.setItem(row, 4, it_st)
-                    t.setItem(row, 5, QTableWidgetItem(r.path))
+                    t.setItem(row, 5, it_path)
         finally:
             t.blockSignals(False)
             t.setUpdatesEnabled(True)
@@ -2492,7 +2735,7 @@ class FolderCompareDialog(WorkbenchDialog):
         self.pk_canvas.load_pair(r1.path, r2.path)
 
     def _swap_dup_preview_if_active(self) -> bool:
-        if self._dup_preview_pair is None:
+        if self._dup_preview_pair is None or self._report is None:
             return False
         r1, r2, sim = self._dup_preview_pair
         self._preview_dup_pair_in_pk(r2, r1, sim)
@@ -2504,7 +2747,7 @@ class FolderCompareDialog(WorkbenchDialog):
             if isinstance(payload, tuple):
                 self._preview_dup_pair_in_pk(payload[0], payload[1], payload[2])
             else:
-                _reveal_path(payload.path)
+                _reveal_path(payload.path, toast_cb=self.show_toast)
 
     def _on_unique_context_menu(self, pos):
         row = self.unique_table.rowAt(pos.y())
@@ -2518,29 +2761,31 @@ class FolderCompareDialog(WorkbenchDialog):
             r1, r2, sim = payload
             menu.addAction("在 PK 画布中并排对比此对重复图", lambda: self._preview_dup_pair_in_pk(r1, r2, sim))
             menu.addSeparator()
-            a1 = menu.addAction(f"打开图 1（{r1.name}）", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(r1.path)) if Path(r1.path).exists() else None)
+            a1 = menu.addAction(f"打开图 1（{r1.name}）", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(r1.path)) if Path(r1.path).exists() else self.show_toast("文件已不存在", "warn"))
             a1.setEnabled(Path(r1.path).exists())
-            menu.addAction("定位图 1", lambda: _reveal_path(r1.path))
-            a2 = menu.addAction(f"打开图 2（{r2.name}）", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(r2.path)) if Path(r2.path).exists() else None)
+            menu.addAction("定位图 1", lambda: _reveal_path(r1.path, toast_cb=self.show_toast))
+            a2 = menu.addAction(f"打开图 2（{r2.name}）", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(r2.path)) if Path(r2.path).exists() else self.show_toast("文件已不存在", "warn"))
             a2.setEnabled(Path(r2.path).exists())
-            menu.addAction("定位图 2", lambda: _reveal_path(r2.path))
+            menu.addAction("定位图 2", lambda: _reveal_path(r2.path, toast_cb=self.show_toast))
         else:
             target = payload.path
-            act_open = menu.addAction("打开原图", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(target)) if Path(target).exists() else None)
+            act_open = menu.addAction("打开原图", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(target)) if Path(target).exists() else self.show_toast("文件已不存在", "warn"))
             act_open.setEnabled(Path(target).exists())
-            menu.addAction("在资源管理器中定位", lambda: _reveal_path(target))
+            menu.addAction("在资源管理器中定位", lambda: _reveal_path(target, toast_cb=self.show_toast))
             if self.cb_uniq_kind.currentIndex() == 0:
                 menu.addSeparator()
-                act_cp = menu.addAction("补全复制到保留文件夹", self._copy_selected_unique)
-                act_cp.setEnabled(not self._running and not self._disposing and not self._copying)
+                gpos = self.unique_table.viewport().mapToGlobal(pos)
+                act_cp = menu.addAction("补全复制到保留文件夹", lambda _=False, gp=gpos: self._copy_selected_unique(anchor_pos=gp))
+                act_cp.setEnabled(not self._is_busy())
         menu.exec(self.unique_table.viewport().mapToGlobal(pos))
 
     def _do_copy_unique_to(self, picked: list, target_s):
-        if self._copying or self._running or self._disposing:
+        if self._is_busy():
             return
         to_copy = [
             r for r in picked
-            if r.folder_idx != target_s.folder_idx and self._copied_unique_map.get(r.path) != target_s.name
+            if r.folder_idx != target_s.folder_idx
+            and not any(fi_s == target_s.folder_idx for fi_s, _ in (self._copied_unique_map.get(r.path) or ()))
         ]
         if not to_copy:
             self.show_toast("所选图片已位于或已补全至目标保留文件夹", "warn")
@@ -2550,6 +2795,7 @@ class FolderCompareDialog(WorkbenchDialog):
         self._set_busy_ui(True)
         self._ensure_poll_timer()
         target_path = Path(target_s.path)
+        target_fi = int(target_s.folder_idx)
         target_name = target_s.name
 
         def _worker():
@@ -2561,11 +2807,11 @@ class FolderCompareDialog(WorkbenchDialog):
                 )
             except Exception as exc:
                 copied, errs = 0, [str(exc)]
-            self._event_q.put(("copied_unique", (copied, errs, target_name, ok_paths)))
+            self._event_q.put(("copied_unique", (copied, errs, target_fi, target_name, ok_paths)))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _copy_selected_unique(self):
+    def _copy_selected_unique(self, anchor_pos=None):
         if self._report is None or self.cb_uniq_kind.currentIndex() != 0:
             return
         rows = sorted({ix.row() for ix in self.unique_table.selectedIndexes()})
@@ -2592,7 +2838,8 @@ class FolderCompareDialog(WorkbenchDialog):
                 f"复制到 [#{s.rank}] {_folder_tag(s.folder_idx)} · {s.name}",
                 lambda _=False, target=s: self._do_copy_unique_to(picked, target),
             )
-        menu.exec(self.btn_copy_unique.mapToGlobal(self.btn_copy_unique.rect().bottomLeft()))
+        popup_pt = anchor_pos if anchor_pos is not None else self.btn_copy_unique.mapToGlobal(self.btn_copy_unique.rect().bottomLeft())
+        menu.exec(popup_pt)
 
     # ---------- 保留决策与导出 ----------
     def _update_decision_bar(self):
@@ -2602,12 +2849,12 @@ class FolderCompareDialog(WorkbenchDialog):
             return
         kept = [s for s in self._report.folders if self._keep_checks.get(s.folder_idx) and self._keep_checks[s.folder_idx].isChecked()]
         drop = [s for s in self._report.folders if s not in kept]
-        reclaim = sum(s.total_bytes for s in drop)
+        reclaim = sum(s.total_bytes + int(getattr(s, "non_image_bytes", 0) or 0) for s in drop)
         mode_idx = self.cb_dispose_mode.currentIndex()
         verb = ("隔离", "移入回收站", "永久删除")[mode_idx]
         self.lbl_decision.setText(f"保留 {len(kept)} 个文件夹  ·  待{verb} {len(drop)} 个文件夹（预计释放 {_fmt_size(reclaim)}）")
         self.btn_execute.setText(f"{verb} {len(drop)} 个目录" if drop else "执行保留决策")
-        can_exec = bool(kept) and bool(drop) and not self._running and not self._disposing
+        can_exec = bool(kept) and bool(drop) and not self._is_busy()
         self.btn_execute.setEnabled(can_exec)
         dark = isDarkTheme()
         is_del = (mode_idx == 2)
@@ -2657,6 +2904,8 @@ class FolderCompareDialog(WorkbenchDialog):
         # 大数据集走后台线程流式导出，小报告直接快速落盘
         total_rows = len(report_ref.matched_groups) + sum(len(v) for v in report_ref.unique_by_folder.values())
         if total_rows > 800:
+            self._exporting = True
+            self._set_busy_ui(True)
             self._ensure_poll_timer()
             def _bg_export():
                 try:
@@ -2706,11 +2955,15 @@ class FolderCompareDialog(WorkbenchDialog):
         warn_extra = ""
         if self._report.confidence_level == "low":
             warn_extra = "\n【高风险提醒】当前内容重合度过低，可能不是同一套图集！\n"
-        # 扣除已补全复制的非广告独有图，给出准确待确认计数
+        # 仅扣除已补全复制到“当前仍保留目录”的非广告独有图，防止取消勾选目标保留目录后漏报缺页
+        kept_ids = {s.folder_idx for s in kept}
         remaining_uniq = 0
         for s in drop:
             for r in self._report.unique_by_folder.get(s.folder_idx, ()):
-                if not r.ad_flag and r.path not in self._copied_unique_map:
+                if r.ad_flag:
+                    continue
+                slots = self._copied_unique_map.get(r.path) or ()
+                if not any(fi_s in kept_ids for fi_s, _ in slots):
                     remaining_uniq += 1
         if remaining_uniq > 0:
             warn_extra += f"\n提示：待处置目录中仍有 {remaining_uniq} 张未补全的非广告独有图。\n"
@@ -2763,27 +3016,27 @@ class FolderCompareDialog(WorkbenchDialog):
         t = getattr(self, "overview_table", None)
         if t is None:
             return
-        fixed_others = (52, 92, 68, 76, 96, 96, 68, 68, 122, 56, 160)
+        fixed_others = (48, 82, 60, 72, 86, 92, 60, 60, 112, 52, 136)
         avail = max(0, t.viewport().width() - 2)
         extra = avail - sum(fixed_others)
-        t.setColumnWidth(2, max(160, extra))
+        t.setColumnWidth(2, max(150, extra))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._fit_overview_columns()
+        self._elide_ov_title()
 
     def refresh_custom_theme(self):
         if not getattr(self, "_init_done", False):
             return
         dark = isDarkTheme()
         theme_key = (dark, CDST.get_palette())
-        # 若调用方直接调用 refresh_custom_theme() 而主题已变，自动同步刷新弹窗框架、表格与基础按钮主题
+        # 若调用方直接调用 refresh_custom_theme() 而主题已变，先同步刷新弹窗框架主题，再继续执行下方自定义刷新
         if not getattr(self, "_in_theme_refresh", False) and getattr(self, "_last_theme_key", None) != theme_key:
             self._in_theme_refresh = True
             self._last_theme_key = theme_key
             try:
                 refresh_dialog_theme(self)
-                return
             finally:
                 self._in_theme_refresh = False
         self._last_theme_key = theme_key
@@ -2794,8 +3047,10 @@ class FolderCompareDialog(WorkbenchDialog):
         track = CDST.c(dark, CDSTT.seg_track)
         bar_bg = CDST.c(dark, CDSTT.surface0 if not dark else CDSTT.glass_bar)
         if hasattr(self, "decision_bar"):
+            self.decision_bar.setProperty("maximized", "true" if self.isMaximized() else "false")
             self.decision_bar.setStyleSheet(
                 f"QFrame#compareDecisionBar {{ background:{bar_bg}; border-top:1px solid {bdr}; margin:0 1px; }}"
+                f"QFrame#compareDecisionBar[maximized=\"true\"] {{ margin:0; }}"
             )
         if hasattr(self, "tabs"):
             self.tabs.refresh_theme()
@@ -2832,6 +3087,14 @@ class FolderCompareDialog(WorkbenchDialog):
             f"QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background:none; width:0; }}"
         )
         self._chips_scroll.viewport().setStyleSheet("background:transparent;")
+        if hasattr(self, "warn_scroll"):
+            self.warn_scroll.setStyleSheet(
+                f"QScrollArea {{ background:transparent; border:none; }}"
+                f"QScrollBar:vertical {{ background:transparent; width:5px; margin:0; }}"
+                f"QScrollBar::handle:vertical {{ background:{sb_c}; border-radius:2px; min-height:24px; }}"
+                f"QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background:none; height:0; }}"
+            )
+            self.warn_scroll.viewport().setStyleSheet("background:transparent;")
         if self._report is not None:
             conf_role = {"high": "ok", "medium": "warn", "low": "danger"}.get(self._report.confidence_level, "gray")
             self.lbl_conf_badge.setStyleSheet(
@@ -2846,6 +3109,13 @@ class FolderCompareDialog(WorkbenchDialog):
             self._apply_pk_colors()
             self._apply_unique_colors()
 
+    def _on_escape(self):
+        if (hasattr(self, "tabs") and self.tabs.current_index() == 1
+                and hasattr(self, "pk_canvas") and self.pk_canvas.zoom > 1.01):
+            self.pk_canvas.set_zoom(1.0)
+            return
+        super()._on_escape()
+
     def keyPressEvent(self, event):
         from PySide6.QtWidgets import QLineEdit as _QLineEdit
         if (hasattr(self, "tabs") and self.tabs.current_index() == 1
@@ -2853,6 +3123,10 @@ class FolderCompareDialog(WorkbenchDialog):
                 and not isinstance(self.focusWidget(), (_QLineEdit, SearchLineEdit))
                 and self._report is not None):
             k = event.key()
+            if k == Qt.Key_Escape and self.pk_canvas.zoom > 1.01:
+                self.pk_canvas.set_zoom(1.0)
+                event.accept()
+                return
             if k in (Qt.Key_0, Qt.Key_1):
                 self.pk_canvas.set_zoom(1.0)
                 event.accept()
@@ -2893,22 +3167,22 @@ class FolderCompareDialog(WorkbenchDialog):
         self._report = None
 
     def done(self, result):
-        if self._disposing or self._copying:
-            self.show_toast("请等待当前文件操作完成", "warn")
+        if self._disposing or self._copying or self._exporting:
+            self.show_toast("请等待当前文件操作或报告导出完成", "warn")
             return
         self._cleanup_resources()
         super().done(result)
 
     def reject(self):
-        if self._disposing or self._copying:
-            self.show_toast("请等待当前文件操作完成", "warn")
+        if self._disposing or self._copying or self._exporting:
+            self.show_toast("请等待当前文件操作或报告导出完成", "warn")
             return
         self._cleanup_resources()
         super().reject()
 
     def closeEvent(self, event):
-        if self._disposing or self._copying:
-            self.show_toast("请等待当前文件操作完成", "warn")
+        if self._disposing or self._copying or self._exporting:
+            self.show_toast("请等待当前文件操作或报告导出完成", "warn")
             event.ignore()
             return
         self._cleanup_resources()

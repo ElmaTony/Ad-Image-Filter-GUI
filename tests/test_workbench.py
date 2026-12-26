@@ -3240,6 +3240,66 @@ class WorkbenchTests(unittest.TestCase):
             hd.close()
             hd.deleteLater()
 
+    def test_v117_band_drag_release_folderbar_rebuild_toast_slot_and_dialog_resize(self):
+        from PySide6.QtCore import QEvent, QPoint, QPointF
+        from PySide6.QtGui import QMouseEvent
+        from cds_widgets import CDSToast
+
+        # 1) 框选拖出图片墙外后在别处释放鼠标不会永久锁死 _band_dragging 或残留选框
+        vp = self.app.grid.viewport()
+        self.app.eventFilter(vp, QMouseEvent(QEvent.MouseButtonPress, QPointF(10, 10), QPointF(10, 10), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        self.app.eventFilter(vp, QMouseEvent(QEvent.MouseMove, QPointF(80, 80), QPointF(80, 80), Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+        self.assertTrue(self.app._band_dragging)
+        self.assertTrue(self.app._sel_band.isVisible())
+        # 模拟松手后无按键再移入视口
+        self.app.eventFilter(vp, QMouseEvent(QEvent.MouseMove, QPointF(90, 90), QPointF(90, 90), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+        self.assertFalse(self.app._band_dragging)
+        self.assertFalse(self.app._sel_band.isVisible())
+
+        # 2) FolderBar.rebuild() 强制重置布局签名，增删文件夹立即重算不溢出
+        self.app.folder_bar._last_prog_sig = ('stale',)
+        self.app.add_folders([str(self.root / f'v117_dir_{i}') for i in range(5)])
+        self.assertNotEqual(self.app.folder_bar._last_prog_sig, ('stale',))
+        self.assertTrue(self.app.folder_bar.btn_more.isVisible())
+
+        # 3) 多条 CDSToast 在淡出并新弹时槽位不互相重叠
+        CDSToast.close_for_host(self.app)
+        t1 = CDSToast.show(self.app, '第一条通知', 'ok')
+        t2 = CDSToast.show(self.app, '第二条通知', 'ok')
+        t1._fade_out()
+        t3 = CDSToast.show(self.app, '第三条通知', 'ok')
+        self.qt.processEvents()
+        self.assertFalse(t2.geometry().intersects(t3.geometry()))
+        self.assertFalse(t1.geometry().intersects(t3.geometry()))
+        CDSToast.close_for_host(self.app)
+
+        # 4) HistoryDialog 无选中行时不回退 currentRow()，避免误删
+        af.save_history([
+            {'id': 'v117_h1', 'time': '2026-12-26 10:00:00', 'roots': ['A'], 'total': 3, 'hits': 1, 'ad': 1, 'suspect': 0, 'error': 0, 'duration': 0.2},
+        ])
+        hd = gui.HistoryDialog(self.app)
+        try:
+            hd.table.clearSelection()
+            self.assertEqual(hd._selected_run_rows(), [])
+        finally:
+            hd.close()
+            hd.deleteLater()
+
+        # 5) 图标工厂生成多尺寸 QIcon 且 WorkbenchDialog 支持 6px 边缘热区判定
+        import icon_embed
+        app_ico = icon_embed.get_app_icon()
+        self.assertFalse(app_ico.isNull())
+        self.assertGreaterEqual(len(app_ico.availableSizes()), 6)
+        cfg_dlg = self.app.build_config()
+        try:
+            cfg_dlg.show()
+            self.qt.processEvents()
+            self.assertEqual(cfg_dlg._hit_resize_edges(QPoint(2, 2)), Qt.LeftEdge | Qt.TopEdge)
+            self.assertEqual(cfg_dlg._hit_resize_edges(QPoint(cfg_dlg.width() - 2, cfg_dlg.height() - 2)), Qt.RightEdge | Qt.BottomEdge)
+        finally:
+            cfg_dlg.close()
+            cfg_dlg.deleteLater()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

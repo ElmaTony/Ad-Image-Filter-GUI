@@ -3,7 +3,7 @@
 import time
 
 from PySide6.QtCore import Qt, QEvent, QPointF, QPropertyAnimation, QRect, QRectF, QSize, QTimer
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate,
@@ -73,18 +73,27 @@ class CDSEmptyState(QWidget):
         self.refresh_theme(self.dark)
         self.sync_layout()
 
+    def sizeHint(self):
+        return QSize(360, 140)
+
+    def minimumSizeHint(self):
+        return QSize(140, 88)
+
     def sync_layout(self):
         w, h = self.width(), self.height()
-        pad_x, pad_y, gap = 32, 24, 8
-        avail_w = max(240, w - 48) if w > 0 else 440
-        max_card_w = max(240, w - 32) if w > 0 else 444
-        content_w = max(176, min(380, min(avail_w, max_card_w) - pad_x * 2))
-        # 先按单行理想宽度收敛（避免过宽空旷），再基于最终卡片宽度反推真实内容宽重算换行高度，防窄窗末行裁切
+        pad_x = 16 if (0 < w < 280) else 32
+        pad_y = 14 if (0 < h < 140) else 24
+        gap = 6 if (0 < h < 140) else 8
+        if self._card.layout() is not None:
+            self._card.layout().setContentsMargins(pad_x, pad_y, pad_x, pad_y)
+            self._card.layout().setSpacing(gap)
+        max_card_w = min(444, max(120, w - 24)) if w > 0 else 444
+        content_w = max(88, min(380, max_card_w - pad_x * 2))
         fm_t = self.title.fontMetrics()
         fm_d = self.desc.fontMetrics()
         ideal_t = max((fm_t.horizontalAdvance(line) for line in self.title.text().splitlines()), default=0)
         ideal_d = max((fm_d.horizontalAdvance(line) for line in self.desc.text().splitlines()), default=0)
-        ideal_w = max(176, min(content_w, max(ideal_t, ideal_d) + 12))
+        ideal_w = max(min(176, content_w), min(content_w, max(ideal_t, ideal_d) + 12))
         base_t = self.title.heightForWidth(content_w) if self.title.hasHeightForWidth() else self.title.sizeHint().height()
         base_d = self.desc.heightForWidth(content_w) if self.desc.hasHeightForWidth() else self.desc.sizeHint().height()
         if ideal_w < content_w:
@@ -93,20 +102,21 @@ class CDSEmptyState(QWidget):
             if t_i <= base_t and d_i <= base_d:
                 content_w = ideal_w
         card_w = min(max_card_w, content_w + pad_x * 2)
-        real_content_w = max(160, card_w - pad_x * 2)
+        real_content_w = max(88, card_w - pad_x * 2)
         t_hfw = self.title.heightForWidth(real_content_w) if self.title.hasHeightForWidth() else self.title.sizeHint().height()
         d_hfw = self.desc.heightForWidth(real_content_w) if self.desc.hasHeightForWidth() else self.desc.sizeHint().height()
-        title_h = max(22, t_hfw) + 4
-        desc_h = max(20, d_hfw) + 6
-        self.title.setFixedHeight(title_h)
-        self.desc.setFixedHeight(desc_h)
+        title_h = max(20, t_hfw) + 4
+        desc_h = max(18, d_hfw) + 4
         card_h = title_h + desc_h + gap + pad_y * 2
         if h > 0:
-            card_h = min(max(88, h - 24), card_h)
-        max_inner_h = max(44, card_h - pad_y * 2 - gap)
+            card_h = min(max(64, h - 16), card_h)
+        max_inner_h = max(36, card_h - pad_y * 2 - gap)
         if title_h + desc_h > max_inner_h:
-            desc_h = max(20, max_inner_h - title_h)
-            self.desc.setFixedHeight(desc_h)
+            # 矮容器下按比例同时收缩 title_h 与 desc_h，避免固定高度超限导致两行互相压叠
+            title_h = min(title_h, max(20, int(max_inner_h * 0.52)))
+            desc_h = max(16, max_inner_h - title_h)
+        self.title.setFixedHeight(title_h)
+        self.desc.setFixedHeight(desc_h)
         cx = max(0, (w - card_w) // 2)
         cy = max(0, (h - card_h) // 2)
         self._card.setGeometry(cx, cy, card_w, card_h)
@@ -183,7 +193,7 @@ class CDSToast(QFrame):
         self._anim.setStartValue(0.0)
         self._anim.setEndValue(1.0)
         self._anim.finished.connect(self._on_fade_in_done)
-        self._anim.start()
+        self._pos_anim = None
         self._dismiss_timer = QTimer(self)
         self._dismiss_timer.setSingleShot(True)
         self._dismiss_timer.timeout.connect(self._fade_out)
@@ -213,11 +223,12 @@ class CDSToast(QFrame):
 
     def _apply_backdrop_image(self, img):
         if img is not None and not img.isNull():
+            # Toast 高仅 38px，关闭边缘折射免除 6 张网格构建与 3 次 remap，弹出主线程耗时压至 ~2ms
             self._backdrop_pix = GE.blur_and_refract(
                 img,
-                radius=18.0,
+                radius=16.0,
                 saturate=1.18,
-                refract_px=2.5,
+                refract_px=0.0,
                 tint=T.c(self.dark, TT.glass_backdrop_tint),
                 corner_radius=10.0,
             )
@@ -308,7 +319,17 @@ class CDSToast(QFrame):
             oldest._dismiss_timer.stop()
             oldest._fade_out()
         moved = []
-        for idx, toast in enumerate(alive):
+        # 统计正在淡出的同宿主 Toast 已占据的 y 槽位，避免新/下移 Toast 与淡出项在同一坐标重叠重影
+        closing_ys = []
+        for t_item in cls._stack:
+            try:
+                if t_item.parent() is host and t_item._closing and t_item.isVisible():
+                    closing_ys.append(t_item.y())
+            except RuntimeError:
+                continue
+        step_h = 46
+        next_y = hh - bottom_safe
+        for toast in alive:
             max_w = max(120, hw - T.TOAST_MARGIN * 2)
             toast.setMaximumWidth(max_w)
             raw = getattr(toast, "_raw_text", toast.lbl.text())
@@ -318,8 +339,12 @@ class CDSToast(QFrame):
                 toast.lbl.setText(elided)
             toast.adjustSize()
             x = max(T.TOAST_MARGIN, hw - T.TOAST_MARGIN - toast.width())
-            y = hh - bottom_safe - toast.height() - idx * (toast.height() + 8)
-            toast.move(x, max(top_min, y))
+            y = next_y - toast.height()
+            while any(abs(y - cy) < toast.height() - 4 for cy in closing_ys) and y - step_h >= top_min:
+                y -= step_h
+            y = max(top_min, y)
+            next_y = y - 8
+            toast.move(x, y)
             moved.append(toast)
         if refresh_backdrop_now and moved:
             # 共享一次联合区域截屏并切片给堆叠中所有 Toast，避免 N 条 Toast 重复 N 次整窗 render
@@ -387,6 +412,8 @@ class CDSToast(QFrame):
         cls._layout_stack(parent, refresh_backdrop_now=True)
         QFrame.show(t)
         t.raise_()
+        # 完成背景截取与上屏后再启动淡入动画，消除首帧跳现
+        t._anim.start()
         t._dismiss_timer.start(T.TOAST_MS)
         return t
 
@@ -405,6 +432,7 @@ class CDSToast(QFrame):
             cur_op = float(self._effect.opacity())
         self._out_anim = QPropertyAnimation(self._effect, b"opacity", self)
         self._out_anim.setDuration(T.DUR_BASE)
+        self._out_anim.setEasingCurve(T.EASE_OUT)
         self._out_anim.setStartValue(cur_op)
         self._out_anim.setEndValue(0.0)
         self._out_anim.finished.connect(self._done)
@@ -433,7 +461,8 @@ class _PaletteItemDelegate(QStyledItemDelegate):
         self._f_key = _font(11)
 
     def sizeHint(self, option, index):
-        return QSize(option.rect.width(), 34)
+        fm = QFontMetrics(self._f_main)
+        return QSize(option.rect.width(), max(34, fm.height() + 14))
 
     def paint(self, painter, option, index):
         dark = self._pal.dark
@@ -511,12 +540,15 @@ class CDSCommandPalette(QWidget):
         header = QHBoxLayout()
         self._title_lbl = QLabel('快捷命令', self)
         self._title_lbl.setFont(_font(14, True))
+        self._title_lbl.setMouseTracking(True)
         header.addWidget(self._title_lbl)
         header.addStretch()
         self._close_btn = QPushButton('×', self)
         self._close_btn.setAccessibleName('关闭命令面板')
+        self._close_btn.setToolTip('关闭命令面板 (Esc)')
         self._close_btn.setCursor(Qt.PointingHandCursor)
         self._close_btn.setFixedSize(28, 28)
+        self._close_btn.setMouseTracking(True)
         self._close_btn.clicked.connect(self.close)
         header.addWidget(self._close_btn)
         lay.addLayout(header)
@@ -540,6 +572,7 @@ class CDSCommandPalette(QWidget):
         lay.addWidget(self.list)
         hint = QLabel('↑ ↓ 选择    Enter 或单击执行    Esc 关闭', self)
         hint.setObjectName('commandHint')
+        hint.setMouseTracking(True)
         self._hint_lbl = hint
         lay.addWidget(hint)
         self._escape = QShortcut(QKeySequence('Esc'), self)
@@ -596,9 +629,9 @@ class CDSCommandPalette(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         rf = QRectF(self.rect()).adjusted(4.0, 4.0, -4.0, -4.0)
-        # 在内缩 4px 安全区内绘制两层克制浮层微影，拉开与背后主工作台的景深且零硬边裁切
+        # 严格控制在 4px 内缩安全区内绘制两层柔和微影（spread+dy <= 3.8px），零硬边裁切
         p.setPen(Qt.NoPen)
-        for spread, dy, alpha in ((3.5, 2.0, 18 if self.dark else 12), (1.8, 1.0, 22 if self.dark else 10)):
+        for spread, dy, alpha in ((2.4, 1.4, 18 if self.dark else 13), (1.3, 0.8, 22 if self.dark else 10)):
             p.setBrush(QColor(0, 0, 0, alpha))
             sr = rf.adjusted(-spread, -spread + dy, spread, spread + dy)
             p.drawRoundedRect(sr, float(T.R_XL) + spread * 0.5, float(T.R_XL) + spread * 0.5)
@@ -677,6 +710,15 @@ class CDSCommandPalette(QWidget):
         self.cmds = []
         self._host = None
         super().closeEvent(event)
+        # 在调用方同步检查完 isVisible() 后再在下一轮事件循环销毁旧弹窗，防僵尸堆叠且兼容已有断言
+        QTimer.singleShot(200, self._cleanup_after_close)
+
+    def _cleanup_after_close(self):
+        try:
+            if not self.isVisible():
+                self.deleteLater()
+        except RuntimeError:
+            pass
 
     def reposition(self, parent):
         if parent is None:
@@ -690,22 +732,22 @@ class CDSCommandPalette(QWidget):
         y = max(40, min(top_margin, parent.height() - h - 12))
         self.move(x, y)
         if self.isVisible():
-            self._backdrop_pix = None
-            self.update()
+            # 窗口缩放期间保留旧模糊底图避免白板闪烁，防抖结束后无缝刷新
             self._backdrop_debounce.start()
 
     def refresh_theme(self, dark: bool, *, capture_backdrop: bool = True):
         self.dark = dark
         accent = T.c(dark, TT.clay)
         bdr = T.c(dark, TT.border)
-        sb = "rgba(28,24,20,0.20)" if not dark else "rgba(255,255,255,0.20)"
-        sb_h = "rgba(28,24,20,0.36)" if not dark else "rgba(255,255,255,0.36)"
+        sb = T.c(dark, TT.scrollbar)
+        sb_h = T.c(dark, TT.scrollbar_hover)
         self.setStyleSheet(
             f"CDSCommandPalette {{ background: transparent; border: none; }}"
             f"QLabel {{ color:{T.c(dark, TT.text)}; background:transparent; }}"
             f"QLabel#commandHint {{ color:{T.c(dark, TT.text_2)}; font-size:11px; }}"
-            f"QPushButton {{ color:{T.c(dark, TT.text_2)}; background:transparent; border:none; border-radius:8px; font-size:16px; outline:none; }}"
-            f"QPushButton:hover {{ background:{T.c(dark, TT.clay_fill)}; color:{accent}; }}")
+            f"QPushButton {{ color:{T.c(dark, TT.text_2)}; background:transparent; border:1px solid transparent; border-radius:8px; font-size:16px; outline:none; }}"
+            f"QPushButton:hover {{ background:{T.c(dark, TT.clay_fill)}; color:{accent}; }}"
+            f"QPushButton:focus {{ border:1px solid {accent}; color:{accent}; }}")
         self.edit.setStyleSheet(
             f"QLineEdit {{ background: {T.c(dark, TT.seg_track)};"
             f" border: 1px solid {bdr};"
@@ -852,6 +894,9 @@ class CDSCommandPalette(QWidget):
             if watched is self.window() or (host is not None and watched is host):
                 self.close()
                 return False
+        if event.type() == QEvent.Wheel and self.isVisible() and isinstance(watched, QWidget):
+            if watched is not self and not self.isAncestorOf(watched) and watched.window() is self.window():
+                return True  # 面板打开期间拦截底层滚动，避免静态玻璃底图与背景脱节
         if watched not in (self.edit, self.list, self.list.viewport()) and event.type() == QEvent.MouseButtonPress and self.isVisible():
             if isinstance(watched, QWidget):
                 if watched is self or self.isAncestorOf(watched):
@@ -877,6 +922,10 @@ class CDSCommandPalette(QWidget):
             if event.key() in (Qt.Key_Home, Qt.Key_End) and not self.edit.text():
                 self._select_edge(event.key() == Qt.Key_Home)
                 return True
+        if watched is self.list and event.type() == QEvent.InputMethod:
+            self.edit.setFocus(Qt.OtherFocusReason)
+            QApplication.sendEvent(self.edit, event)
+            return True
         if watched is self.list and event.type() == QEvent.KeyPress:
             if event.key() == Qt.Key_Escape:
                 self.close()

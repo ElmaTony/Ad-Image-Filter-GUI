@@ -1257,6 +1257,44 @@ class ScanEngineTests(unittest.TestCase):
             self.assertTrue(af.update_history_disposal('undo_rec', 'quarantine', -5))
             self.assertEqual(af.load_history()[0]['disposed']['quarantine'], 0)
 
+    def test_v117_corrupt_config_backup_gray_ocr_direct_and_compare_index(self):
+        import numpy as np
+        # 1) 损坏配置自动备份为 .corrupt.* 且返回完整默认配置
+        bad_cfg = self.root / 'bad_cfg.json'
+        bad_cfg.write_text('{corrupt json', encoding='utf-8')
+        with patch.object(af, 'CONFIG_PATH', bad_cfg):
+            loaded = af.load_config()
+        self.assertEqual(loaded, af.DEFAULT_CONFIG)
+        backups = list(self.root.glob('bad_cfg.json.corrupt.*'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding='utf-8'), '{corrupt json')
+
+        # 2) RapidOCR 2D 灰度直通与 3 通道 BGR 输入检测预处理数值逐像素一致
+        ocr = af.get_ocr()
+        dp = ocr.text_det.get_preprocess(400)
+        rng = np.random.default_rng(117)
+        gray = rng.integers(0, 256, size=(240, 320), dtype=np.uint8)
+        bgr = np.stack([gray, gray, gray], axis=-1)
+        out_gray = dp(gray)
+        out_bgr = dp(bgr)
+        self.assertEqual(out_gray.shape, out_bgr.shape)
+        self.assertLess(float(np.max(np.abs(out_gray - out_bgr))), 1e-6)
+
+        # 3) _wrap_rgb_array 共享零拷贝视图可正常供 PIL 与 numpy 读取
+        rgb = np.zeros((32, 48, 3), dtype=np.uint8)
+        rgb[:, :, 0] = 200
+        im = af._wrap_rgb_array(rgb)
+        self.assertEqual(im.size, (48, 32))
+        self.assertIs(getattr(im, '_rgb_arr', None), rgb)
+        self.assertEqual(im.getpixel((0, 0)), (200, 0, 0))
+
+        # 4) SQLite compare_features 具备 version 索引
+        idx_names = [
+            row[1]
+            for row in self.cache.conn.execute("PRAGMA index_list('compare_features')").fetchall()
+        ]
+        self.assertIn('idx_compare_features_ver', idx_names)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

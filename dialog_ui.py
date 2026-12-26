@@ -10,7 +10,7 @@ from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QGuiApplication, QImage,
                            QKeySequence, QLinearGradient, QPainter, QPainterPath,
                            QPen, QPixmap, QShortcut)
-from PySide6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView, QDialog, QFrame,
+from PySide6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView, QApplication, QDialog, QFrame,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QPushButton,
                                QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 from qfluentwidgets import (ComboBox, PrimaryPushButton, PushButton, SearchLineEdit,
@@ -21,43 +21,13 @@ GE.patch_qfluent_stylesheet_manager()
 import update_check
 
 
-_ABOUT_ICON_IMAGE = None
-
-
 def _rounded_app_pixmap(size: int = 56, radius: int = 13, dpr: float = 0.0) -> QPixmap:
-    """加载内嵌高清应用图标并裁剪平滑圆角（支持高 DPI 物理像素渲染，兼容离屏测试与单文件打包）。"""
-    global _ABOUT_ICON_IMAGE
-    if _ABOUT_ICON_IMAGE is None:
-        try:
-            from icon_embed import ICON_B64
-            _ABOUT_ICON_IMAGE = QImage.fromData(base64.b64decode(ICON_B64), 'PNG')
-        except Exception:
-            _ABOUT_ICON_IMAGE = QImage()
+    """加载内嵌高清应用图标并裁剪平滑抗锯齿圆角（复用 icon_embed 统一缓存）。"""
+    from icon_embed import get_app_pixmap
     if dpr <= 0:
         scr = QGuiApplication.primaryScreen()
         dpr = float(scr.devicePixelRatio()) if scr is not None else 1.0
-    dpr = max(1.0, min(3.0, float(dpr)))
-    px = max(1, int(round(size * dpr)))
-    rad = radius * dpr
-    if _ABOUT_ICON_IMAGE.isNull():
-        pm = QPixmap(px, px)
-        pm.fill(Qt.transparent)
-        pm.setDevicePixelRatio(dpr)
-        return pm
-    scaled = QPixmap.fromImage(_ABOUT_ICON_IMAGE).scaled(
-        px, px, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-    canvas = QPixmap(px, px)
-    canvas.fill(Qt.transparent)
-    painter = QPainter(canvas)
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setRenderHint(QPainter.SmoothPixmapTransform)
-    clip = QPainterPath()
-    clip.addRoundedRect(0, 0, px, px, rad, rad)
-    painter.setClipPath(clip)
-    painter.drawPixmap(0, 0, scaled)
-    painter.end()
-    canvas.setDevicePixelRatio(dpr)
-    return canvas
+    return get_app_pixmap(size=size, dpr=dpr, radius_ratio=float(radius) / max(1.0, float(size)))
 
 
 class DialogHeader(QFrame):
@@ -99,7 +69,13 @@ class DialogHeader(QFrame):
                 self._dragging = True
                 win = self.window()
                 if win.isMaximized() and hasattr(win, '_toggle_maximize'):
+                    # 最大化拖动还原：按点击点在原宽度的比例把还原后的窗口对齐到光标下方，杜绝突兀跳远
+                    old_geo = win.frameGeometry()
+                    ratio_x = (cur.x() - old_geo.left()) / max(1.0, float(old_geo.width()))
+                    local_y = max(8, min(32, cur.y() - old_geo.top()))
                     win._toggle_maximize()
+                    new_w = max(200, win.width())
+                    win.move(int(round(cur.x() - new_w * ratio_x)), cur.y() - local_y)
                     self._drag_origin = win.frameGeometry().topLeft()
                 if win.windowHandle() and win.windowHandle().startSystemMove():
                     self._press_gpos = None
@@ -180,11 +156,79 @@ class WorkbenchDialog(QDialog):
         self._deregistered = False
         self._in_theme_refresh = False
         self._edge_margin = 6
+        self._edge_filter_installed = False
+        self._edge_cursor_active = False
         self.setMouseTracking(True)
         self.finished.connect(self._on_finished_cleanup)
         self._escape = QShortcut(QKeySequence('Esc'), self)
         self._escape.setContext(Qt.WidgetWithChildrenShortcut)
         self._escape.activated.connect(self._on_escape)
+
+    def _install_edge_filter(self):
+        if self._edge_filter_installed or not getattr(self, 'resizable', False):
+            return
+        qapp = QApplication.instance()
+        if qapp is not None:
+            qapp.installEventFilter(self)
+            self._edge_filter_installed = True
+
+    def _remove_edge_filter(self):
+        if self._edge_cursor_active:
+            try:
+                QApplication.restoreOverrideCursor()
+            except Exception:
+                pass
+            self._edge_cursor_active = False
+        if self._edge_filter_installed:
+            qapp = QApplication.instance()
+            if qapp is not None:
+                try:
+                    qapp.removeEventFilter(self)
+                except RuntimeError:
+                    pass
+            self._edge_filter_installed = False
+
+    def _set_edge_cursor(self, edges):
+        if edges:
+            cur_shape = self._cursor_for_edges(edges)
+            if self._edge_cursor_active:
+                QApplication.changeOverrideCursor(cur_shape)
+            else:
+                QApplication.setOverrideCursor(cur_shape)
+                self._edge_cursor_active = True
+        elif self._edge_cursor_active:
+            QApplication.restoreOverrideCursor()
+            self._edge_cursor_active = False
+
+    def eventFilter(self, watched, event):
+        if getattr(self, 'resizable', False) and self.isVisible() and not self.isMaximized():
+            etype = event.type()
+            if etype in (QEvent.MouseMove, QEvent.HoverMove, QEvent.MouseButtonPress):
+                if isinstance(watched, QWidget):
+                    try:
+                        if watched.window() is self:
+                            if etype == QEvent.HoverMove:
+                                gpos = watched.mapToGlobal(event.position().toPoint())
+                            else:
+                                gpos = event.globalPosition().toPoint()
+                            pt = self.mapFromGlobal(gpos)
+                            edges = self._hit_resize_edges(pt)
+                            if etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton and edges:
+                                if self.windowHandle() and self.windowHandle().startSystemResize(edges):
+                                    self._set_edge_cursor(Qt.Edges())
+                                    return True
+                            elif etype in (QEvent.MouseMove, QEvent.HoverMove) and not (QApplication.mouseButtons() & Qt.LeftButton):
+                                self._set_edge_cursor(edges)
+                        elif self._edge_cursor_active:
+                            self._set_edge_cursor(Qt.Edges())
+                    except RuntimeError:
+                        self._set_edge_cursor(Qt.Edges())
+            elif etype in (QEvent.Leave, QEvent.WindowDeactivate, QEvent.ApplicationDeactivate):
+                if watched is self or etype == QEvent.ApplicationDeactivate:
+                    self._set_edge_cursor(Qt.Edges())
+        elif self._edge_cursor_active:
+            self._set_edge_cursor(Qt.Edges())
+        return super().eventFilter(watched, event)
 
     def _hit_resize_edges(self, pos: QPoint):
         if not getattr(self, 'resizable', False) or self.isMaximized():
@@ -299,20 +343,24 @@ class WorkbenchDialog(QDialog):
         p.fillRect(rf, QBrush(sheen))
         p.restore()
         if not is_max:
-            rim = GE.parse_color(T.c(dark, T.T.border_strong if dark else T.T.border))
+            rim = GE.parse_color(T.c(dark, T.T.border_strong))
             p.setPen(QPen(rim, 1.0))
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(inner, rad, rad)
+            # 顶部精致镜面内高光，提升无边框浮层窗的立体景深感
+            spec = QColor(255, 255, 255, 42 if dark else 175)
+            p.setPen(QPen(spec, 1.0))
+            p.drawLine(QPointF(inner.left() + rad, inner.top() + 1.0), QPointF(inner.right() - rad, inner.top() + 1.0))
 
     def _on_escape(self):
         # 表格/列表单元格正在编辑时，按 Esc 仅取消当前编辑而不关闭整个弹窗
         for view in self.findChildren(QAbstractItemView):
             if view.state() == QAbstractItemView.EditingState:
                 editor = self.focusWidget()
-                if editor is None or editor is view or editor is view.viewport():
+                if editor is None or editor is view or editor is view.viewport() or not view.isAncestorOf(editor):
                     idx = view.currentIndex()
                     editor = view.indexWidget(idx) if idx.isValid() else None
-                if editor is not None and editor is not view and editor is not view.viewport():
+                if editor is not None and editor is not view and editor is not view.viewport() and view.isAncestorOf(editor):
                     try:
                         view.closeEditor(editor, QAbstractItemDelegate.RevertModelCache)
                         view.setFocus()
@@ -362,6 +410,7 @@ class WorkbenchDialog(QDialog):
         return True
 
     def _on_finished_cleanup(self, *_args):
+        self._remove_edge_filter()
         self._cleanup_toasts()
         if not getattr(self, '_deregistered', False):
             self._deregistered = True
@@ -382,12 +431,17 @@ class WorkbenchDialog(QDialog):
         except Exception:
             pass
 
+    def hideEvent(self, event):
+        self._remove_edge_filter()
+        super().hideEvent(event)
+
     def closeEvent(self, event):
         self._on_finished_cleanup()
         super().closeEvent(event)
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._install_edge_filter()
         GE.apply_window_glass(self, isDarkTheme())
         if not getattr(self, '_centered_once', False):
             self._centered_once = True
@@ -522,7 +576,7 @@ def refresh_dialog_theme(dialog):
     dialog.setStyleSheet(
         f'QDialog#dialogWindow {{ background:transparent; border:none; }}'
         f'QLabel {{ color:{text}; font-family:"Microsoft YaHei UI"; background:transparent; }}'
-        f'QLabel#mutedText {{ color:{muted}; font-size:12px; }}'
+        f'CaptionLabel, QLabel#mutedText {{ color:{muted}; font-size:12px; }}'
         f'QLabel#sectionTitle {{ font-size:14px; font-weight:600; }}'
         f'QLabel#dialogTitle {{ font-size:19px; font-weight:600; }}'
         f'QFrame#settingsSection {{ background:transparent; border:none; }}'
@@ -607,6 +661,7 @@ def refresh_dialog_theme(dialog):
         f'ComboBox, SearchLineEdit {{ background:{glass_input}; color:{text};'
         f' border:1px solid {border}; border-radius:8px; padding:4px 10px; outline:none; }}'
         f'ComboBox {{ padding:4px 30px 4px 12px; }}'
+        f'SearchLineEdit {{ padding:4px 58px 4px 10px; }}'
         f'ComboBox:hover, SearchLineEdit:hover {{ border-color:{border_strong}; }}'
         f'ComboBox:focus, SearchLineEdit:focus {{ border-color:{accent}; background:{c(T.T.surface2)}; }}'
         f'ComboBox::drop-down {{ border:none; width:24px; }}'
@@ -1094,6 +1149,11 @@ class NoticeDialog(WorkbenchDialog):
         if self._is_danger:
             self._custom_yes_style = True
         style_dialog(self)
+        # style_dialog 注入字体 QSS 后按真实生效字体重测高度，消除测高偏差
+        text.ensurePolished()
+        text_h_real = max(48, text.heightForWidth(content_w) if text.hasHeightForWidth() else text.sizeHint().height())
+        self.preferred_height = max(210, min(460, 175 + text_h_real))
+        self.resize(self.width(), self.preferred_height)
 
     def refresh_custom_theme(self):
         if not getattr(self, '_is_danger', False):
