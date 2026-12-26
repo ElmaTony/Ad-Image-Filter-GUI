@@ -27,7 +27,7 @@ GE.patch_qfluent_stylesheet_manager()
 from dialog_ui import AboutDialog, WorkbenchDialog, NoticeDialog
 from cds_tokens import T as CDSTT       # 主题类属性（surface / text / border / 判定色 …）
 
-from PySide6.QtCore import (QAbstractListModel, Property, QEvent, QItemSelectionModel, QModelIndex,
+from PySide6.QtCore import (QAbstractListModel, Property, QEvent, QItemSelection, QItemSelectionModel, QModelIndex,
                             QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QBrush, QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QImage,
                            QLinearGradient, QPainter, QPainterPath, QKeySequence, QPalette, QShortcut,
@@ -131,7 +131,10 @@ class ThumbCache(QObject):
         scr = QApplication.primaryScreen() if QApplication.instance() else None
         self._dpr = max(1.0, min(2.5, float(scr.devicePixelRatio()) if scr is not None else 1.0))
         self._cache: "OrderedDict[str, QPixmap]" = OrderedDict()
-        self._pending: set = set()
+        self._cache_bytes: dict[str, int] = {}
+        self._total_bytes = 0
+        self._max_bytes = 180 * 1024 * 1024
+        self._pending: dict[str, tuple[int, int]] = {}
         self._failed: set = set()
         self._path_gen: dict[str, int] = {}
         self._lock = threading.Lock()
@@ -161,15 +164,15 @@ class ThumbCache(QObject):
                 return self._cache[path]
             if path in self._pending:
                 return None
-            self._pending.add(path)
             generation = self._generation
             pgen = self._path_gen.get(path, 0)
+            self._pending[path] = (generation, pgen)
             self._q.append((generation, pgen, path))
             # 超出上限时淘汰最旧的未解码视口外任务，确保快速滚动时优先解码当前屏
             while len(self._q) > self._max_queue:
                 old_gen, old_pgen, old_path = self._q.popleft()
-                if old_gen == self._generation and old_pgen == self._path_gen.get(old_path, 0):
-                    self._pending.discard(old_path)
+                if self._pending.get(old_path) == (old_gen, old_pgen):
+                    self._pending.pop(old_path, None)
             pending_count = len(self._pending)
             self._cond.notify()
         try:
@@ -185,8 +188,14 @@ class ThumbCache(QObject):
             for p in paths:
                 self._path_gen[p] = self._path_gen.get(p, 0) + 1
                 self._cache.pop(p, None)
-                self._pending.discard(p)
+                old_b = self._cache_bytes.pop(p, 0)
+                if old_b:
+                    self._total_bytes = max(0, self._total_bytes - old_b)
+                self._pending.pop(p, None)
                 self._failed.discard(p)
+            if len(self._path_gen) > 4096:
+                live_keys = set(self._cache) | set(self._pending)
+                self._path_gen = {k: v for k, v in self._path_gen.items() if k in live_keys}
             pending_count = len(self._pending)
         try:
             self.pendingChanged.emit(pending_count)
@@ -197,6 +206,8 @@ class ThumbCache(QObject):
         with self._cond:
             self._generation += 1
             self._cache.clear()
+            self._cache_bytes.clear()
+            self._total_bytes = 0
             self._pending.clear()
             self._failed.clear()
             self._path_gen.clear()
@@ -265,7 +276,9 @@ class ThumbCache(QObject):
         with self._lock:
             stale = generation != self._generation or pgen != self._path_gen.get(path, 0)
             if stale:
-                self._pending.discard(path)
+                # 仅在 _pending 仍属于同一旧代次时才移除，绝不误删 invalidate 后新发起的任务占位
+                if self._pending.get(path) == (generation, pgen):
+                    self._pending.pop(path, None)
                 pending_count = len(self._pending)
         if stale:
             try:
@@ -289,19 +302,30 @@ class ThumbCache(QObject):
             return
         if dpr > 1.0:
             pm.setDevicePixelRatio(dpr)
+        nbytes = max(1, pm.width() * pm.height() * 4)
         with self._lock:
+            old_b = self._cache_bytes.pop(path, 0)
+            if old_b:
+                self._total_bytes = max(0, self._total_bytes - old_b)
             self._cache[path] = pm
-            while len(self._cache) > self._max:
-                self._cache.popitem(last=False)
-            self._pending.discard(path)
+            self._cache.move_to_end(path)
+            self._cache_bytes[path] = nbytes
+            self._total_bytes += nbytes
+            while len(self._cache) > self._max or (len(self._cache) > 16 and self._total_bytes > self._max_bytes):
+                ev_k, _ = self._cache.popitem(last=False)
+                ev_b = self._cache_bytes.pop(ev_k, 0)
+                self._total_bytes = max(0, self._total_bytes - ev_b)
+            self._pending.pop(path, None)
             pending_count = len(self._pending)
         self.pendingChanged.emit(pending_count)
         self.ready.emit(path)
 
     def _mark_failed(self, path):
         with self._lock:
-            self._pending.discard(path)
+            self._pending.pop(path, None)
             self._failed.add(path)
+            if len(self._failed) > 4096:
+                self._failed.clear()
             pending_count = len(self._pending)
         self.pendingChanged.emit(pending_count)
         self.ready.emit(path)
@@ -311,7 +335,11 @@ class ThumbCache(QObject):
         with self._cond:
             self._stopped = True
             self._q.clear()
+            self._pending.clear()
             self._cond.notify_all()
+        for t in getattr(self, "_threads", ()):
+            if t.is_alive():
+                t.join(timeout=0.2)
 
 
 # ================================================================ 数据模型
@@ -396,20 +424,30 @@ class CardDelegate(QStyledItemDelegate):
             if want:
                 items = self.model.items
                 n = len(items)
-                gs = view.gridSize()
-                step_w = max(1, gs.width())
-                step_h = max(1, gs.height())
-                cols = max(1, vp_rect.width() // step_w)
-                sb_val = view.verticalScrollBar().value()
-                first_row = max(0, (sb_val // step_h - 1) * cols)
-                vis_rows = ((vp_rect.height() // step_h) + 3) * cols
-                end_row = min(n, first_row + vis_rows)
-                for r in range(first_row, end_row):
-                    if items[r]["path"] in want:
-                        vr = view.visualRect(self.model.index(r, 0)).adjusted(-8, -8, 8, 8)
-                        inter = vr.intersected(vp_rect)
-                        if not inter.isEmpty():
-                            reg = reg.united(inter)
+                if n > 0:
+                    gs = view.gridSize()
+                    step_w = max(1, gs.width())
+                    step_h = max(1, gs.height())
+                    # 直接用真实几何探测可见起止索引，彻底避免临界窗口宽度下整除估算列数偏移导致悬停残影
+                    top_idx = view.indexAt(QPoint(min(vp_rect.width() - 1, step_w // 2), min(vp_rect.height() - 1, step_h // 2)))
+                    bot_idx = view.indexAt(QPoint(max(0, vp_rect.width() - 8), max(0, vp_rect.height() - 8)))
+                    cols = max(1, vp_rect.width() // step_w)
+                    if top_idx.isValid():
+                        first_row = max(0, top_idx.row() - cols)
+                    else:
+                        sb_val = view.verticalScrollBar().value()
+                        first_row = max(0, (sb_val // step_h - 1) * cols)
+                    if bot_idx.isValid():
+                        end_row = min(n, bot_idx.row() + cols * 2 + 1)
+                    else:
+                        vis_rows = ((vp_rect.height() // step_h) + 3) * cols
+                        end_row = min(n, first_row + vis_rows)
+                    for r in range(first_row, end_row):
+                        if items[r]["path"] in want:
+                            vr = view.visualRect(self.model.index(r, 0)).adjusted(-8, -8, 8, 8)
+                            inter = vr.intersected(vp_rect)
+                            if not inter.isEmpty():
+                                reg = reg.united(inter)
             for er in (extra_rects or ()):
                 inter = er.intersected(vp_rect)
                 if not inter.isEmpty():
@@ -1026,6 +1064,9 @@ class FolderBar(GE.GlassPanel):
         dialog.table = table
         dialog._paths = None
         dialog.remove_buttons = []
+        closed_flag = [False]
+        dialog.finished.connect(lambda _r=0: closed_flag.__setitem__(0, True))
+        dialog.destroyed.connect(lambda *_: closed_flag.__setitem__(0, True))
 
         def refresh():
             paths = self.app.get_roots()
@@ -1051,8 +1092,10 @@ class FolderBar(GE.GlassPanel):
                             self.app._toast('文件夹已不存在', ok=False)
 
                     def _remove_deferred(_, p=path):
-                        # 延后移除，避免在按钮 clicked 回调栈内同步销毁 sender 自身
+                        # 延后移除，避免在按钮 clicked 回调栈内同步销毁 sender 自身；若弹窗已关闭/销毁则放弃
                         def _do():
+                            if closed_flag[0]:
+                                return
                             try:
                                 self.app.remove_folder(p)
                                 refresh()
@@ -1119,11 +1162,19 @@ class FolderBar(GE.GlassPanel):
             dialog.deleteLater()
 
     def update_progress(self):
-        # 当前扫描的文件（文件夹 / 文件名），扫描结束清空；暂停优先显示避免收集/缓存阶段空白
+        # 当前扫描的文件（文件夹 / 文件名），扫描结束清空；取消/暂停优先显示避免残余事件覆盖
         cur_path = getattr(self.app, "_current_file", None)
+        cancelling = bool(self.app.cancel.is_set())
         paused = bool(self.app.pause.is_set())
         scanning = self.app._scan_running()
-        if paused and scanning:
+        prev_layout_sig = getattr(self, "_last_prog_sig", None)
+        if cancelling and scanning:
+            self.wave.stop()
+            self.wave.hide()
+            self.lbl_current.setText("正在取消…")
+            self.lbl_current.setToolTip("")
+            self.lbl_current.show()
+        elif paused and scanning:
             self.wave.stop()
             self.wave.hide()
             self.lbl_current.setText("已暂停")
@@ -1155,6 +1206,7 @@ class FolderBar(GE.GlassPanel):
         cur_root_ci = os.path.normcase(af._norm_root(self.app._current_root)) if getattr(self.app, "_current_root", None) else None
         any_total = bool(totals)
         labels = self.app._root_display_names(self.app.get_roots())
+        chip_sig = []
         for key, chip in self._chips.items():
             key_ci = os.path.normcase(key)
             total = totals.get(key, totals_ci.get(key_ci))
@@ -1166,10 +1218,11 @@ class FolderBar(GE.GlassPanel):
                 text, is_done = f"✓ {name}  {total}", True
             else:
                 text, is_done = f"{name}  {d}/{total}", False
-            is_active = (not paused and cur_root_ci is not None and key_ci == cur_root_ci
+            is_active = (not paused and not cancelling and cur_root_ci is not None and key_ci == cur_root_ci
                          and self.app.scan_thread is not None
                          and self.app.scan_thread.is_alive())
             chip.set_state(text, is_done, is_active)
+            chip_sig.append((text, is_done))
         # 总进度（扫描中才显示，完成后整组隐藏——100% 常驻是视觉噪音）
         total_all = self.app.total_files
         scanning = self.app._scan_running()
@@ -1182,9 +1235,11 @@ class FolderBar(GE.GlassPanel):
         elif not any_total:
             self.progress.setValue(0)
             self.lbl_pct.setText("")
-        self._fit_chips()
-        # 进度条或状态文字显隐变化后布局尺寸在下一帧才落定，补一次重排防芯片裁切
-        QTimer.singleShot(0, self._fit_chips_safe)
+        cur_sig = (show_prog, self.lbl_current.isVisible(), self.wave.isVisible(), tuple(chip_sig))
+        if cur_sig != prev_layout_sig:
+            self._last_prog_sig = cur_sig
+            self._fit_chips()
+            QTimer.singleShot(0, self._fit_chips_safe)
 
 
 # ================================================================ 标题栏（Windows 风格）
@@ -1324,8 +1379,9 @@ class DisplayLoader(QObject):
         self._req_lock = threading.Lock()
         self.generation = 0
         self.stopped = False
-        for _ in range(2):
-            threading.Thread(target=self._work, daemon=True).start()
+        self._threads = [threading.Thread(target=self._work, daemon=True) for _ in range(2)]
+        for t in self._threads:
+            t.start()
 
     def request(self, path, max_dim):
         with self._req_lock:
@@ -1353,6 +1409,9 @@ class DisplayLoader(QObject):
     def stop(self):
         self.stopped = True
         self.cancel()
+        for t in getattr(self, "_threads", ()):
+            if t.is_alive():
+                t.join(timeout=0.2)
 
     def _work(self):
         while not self.stopped:
@@ -1416,7 +1475,7 @@ class Lightbox(QWidget):
         self._loader = DisplayLoader(self)
         self._loader.ready.connect(self._loaded)
         self._original_size = (0, 0)
-        self._full_loaded = self._full_pending = False
+        self._full_loaded = self._full_pending = self._full_failed = False
         self._load(path)
         # 底部右侧：图内直接处置按钮（A 标广告 / K 保留），跟随当前激活主题色盘
         self.btn_ad = QPushButton("标记广告 (A)", self)
@@ -1514,16 +1573,20 @@ class Lightbox(QWidget):
         return idx is not None and 0 <= idx + delta < len(items)
 
     def _sync_mark_btn(self):
+        busy = bool(self.app._scan_running() or self.app._disposing or self.app._file_busy)
         if hasattr(self, "btn_ad"):
             checked = self.path in getattr(self.app, "checked", ())
             self.btn_ad.setText("✓ 已标广告 (A)" if checked else "标记广告 (A)")
+            self.btn_ad.setEnabled(not busy)
+        if hasattr(self, "btn_keep"):
+            self.btn_keep.setEnabled(not busy)
 
     def _load(self, path):
         self.path = path
         self.setWindowTitle(f'大图查看 · {Path(path).name}')
         self._pix = None
         self._original_size = (0, 0)
-        self._full_loaded = self._full_pending = False
+        self._full_loaded = self._full_pending = self._full_failed = False
         self._load_error = None
         self._loader.request(path, 2400)
         self.scale = 1.0
@@ -1540,8 +1603,13 @@ class Lightbox(QWidget):
             self._pix = QPixmap.fromImage(QImage(data, w, h, w*3, QImage.Format_RGB888).copy())
             self._original_size = original
             self._full_loaded = full or (w, h) == original
+            self._full_failed = False
         elif self._pix is not None:
+            # 原图按需加载失败时标记终止，避免 _ensure_detail 陷入无限重试和 Toast 轰炸
+            self._full_failed = True
             self.app._toast('原始图片加载失败：' + error, ok=False)
+            self.update()
+            return
         else:
             self._load_error = error
         self._fit()
@@ -1549,7 +1617,7 @@ class Lightbox(QWidget):
         self.update()
 
     def _ensure_detail(self):
-        if not self._pix or self._full_loaded or self._full_pending:
+        if not self._pix or self._full_loaded or self._full_pending or self._full_failed:
             return
         dpr = self.devicePixelRatioF()
         if self._fit_w*self.scale*dpr > self._pix.width() or self._fit_h*self.scale*dpr > self._pix.height():
@@ -2363,6 +2431,10 @@ class App(FramelessWindow):
         self._scan_generation = 0
         self._sim_generation = 0
         self._sim_cancel = threading.Event()
+        self._sim_thread = None
+        self._dispose_thread = None
+        self._undo_scan_id = None
+        self._last_sort_flush_ts = 0.0
         self._last_scan_id = None
         self._scan_enable = {}
         self._scan_roots_snapshot = []
@@ -2531,6 +2603,10 @@ class App(FramelessWindow):
         self._apply_selection_palette()
         if hasattr(self, "status_pill"):
             self._apply_styles()
+        for fade_name in ("_fade_top", "_fade_bottom"):
+            fw = getattr(self, fade_name, None)
+            if fw is not None:
+                fw.update()
         self._sync_lightbox(theme_changed=True)
         self.update()
 
@@ -2875,7 +2951,7 @@ class App(FramelessWindow):
         if db is not None:
             cur = self._current_item()
             if cur:
-                self._paint_detail_badge(cur)
+                self._refresh_detail_text(cur)
             else:
                 db.setText("未选中")
                 db.setFixedHeight(26)
@@ -3227,7 +3303,7 @@ class App(FramelessWindow):
         return self
 
     def select_all(self):
-        """全选 / 再按一次取消全选（toggle）。"""
+        """全选 / 再按一次取消全选（toggle）。批量变更选区避免 O(N^2) 信号风暴。"""
         if hasattr(self, "_search_timer") and self._search_timer.isActive():
             self.refresh()
         items = list(self.model.items)
@@ -3238,9 +3314,12 @@ class App(FramelessWindow):
         if visible_paths.issubset(self.model.checked):
             self.model.checked.difference_update(visible_paths)
             if sm is not None:
-                for row in range(len(items)):
-                    sm.select(self.model.index(row, 0), QItemSelectionModel.Deselect)
-                self._prev_sel_rows = len(sm.selectedRows())
+                sm.blockSignals(True)
+                try:
+                    sm.clearSelection()
+                finally:
+                    sm.blockSignals(False)
+                self._prev_sel_rows = 0
             self._log("已取消全选")
         else:
             for it in items:
@@ -3256,24 +3335,37 @@ class App(FramelessWindow):
         self.checked = self.model.checked
         self._prev_sel_rows = 0
         if hasattr(self, "grid"):
-            self.grid.clearSelection()
+            sm = self.grid.selectionModel()
+            if sm is not None:
+                sm.blockSignals(True)
+                try:
+                    sm.clearSelection()
+                finally:
+                    sm.blockSignals(False)
         self._selection_updated()
         return self
 
     def invert_sel(self):
-        """反选：已勾的取消、没勾的勾上。"""
+        """反选：已勾的取消、没勾的勾上（批量取消选区避免 O(N^2) 卡顿）。"""
         if hasattr(self, "_search_timer") and self._search_timer.isActive():
             self.refresh()
         sm = self.grid.selectionModel() if hasattr(self, "grid") else None
+        deselect_sel = QItemSelection()
         for row, it in enumerate(list(self.model.items)):
             p = it["path"]
             if p in self.model.checked:
                 self.model.checked.discard(p)
                 if sm is not None:
-                    sm.select(self.model.index(row, 0), QItemSelectionModel.Deselect)
+                    ix = self.model.index(row, 0)
+                    deselect_sel.select(ix, ix)
             else:
                 self.model.checked.add(p)
-        if sm is not None:
+        if sm is not None and not deselect_sel.isEmpty():
+            sm.blockSignals(True)
+            try:
+                sm.select(deselect_sel, QItemSelectionModel.Deselect)
+            finally:
+                sm.blockSignals(False)
             self._prev_sel_rows = len(sm.selectedRows())
         self.checked = self.model.checked
         self._selection_updated()
@@ -3320,12 +3412,20 @@ class App(FramelessWindow):
                 if hasattr(self, "_dim_cache"):
                     self._dim_cache.pop(p, None)
             self.checked = self.model.checked
+            if hasattr(self, "thumbs"):
+                self.thumbs.invalidate(removed_paths)
             self._exit_selected_only_if_empty()
             self._apply_similar(self.similar_groups, update_status=False)
+        removed_total = 0
+        removed_done = 0
         for key in list(self._folder_totals):
             if os.path.normcase(af._norm_root(key)) in removed_keys:
-                self._folder_totals.pop(key, None)
-                self._folder_done.pop(key, None)
+                removed_total += int(self._folder_totals.pop(key, 0) or 0)
+                removed_done += int(self._folder_done.pop(key, 0) or 0)
+        if removed_total:
+            self.total_files = max(0, int(self.total_files) - removed_total)
+        if removed_done:
+            self._last_progress = max(0, int(getattr(self, "_last_progress", 0)) - removed_done)
         for it in self.items:
             it.pop("_folder", None)
             self._ensure_folder_label(it, remain_roots)
@@ -3617,6 +3717,25 @@ class App(FramelessWindow):
                 pass
             self._glass_tracker = None
         GE.deregister_qfluent_tree(self)
+        # 短超时收敛轻量后台线程，并在无活跃扫描/处置写入时安全关闭 SQLite 缓存防文件句柄泄漏
+        for t_attr in ("_sim_thread", "scan_thread", "_dispose_thread"):
+            th = getattr(self, t_attr, None)
+            if th is not None and th.is_alive():
+                try:
+                    th.join(timeout=1.5 if t_attr == "_dispose_thread" else 0.6)
+                except Exception:
+                    pass
+        if getattr(self, "_cache", None) is not None:
+            still_using_cache = any(
+                getattr(self, attr, None) is not None and getattr(self, attr).is_alive()
+                for attr in ("scan_thread", "_sim_thread")
+            )
+            if not still_using_cache:
+                try:
+                    self._cache.commit()
+                    self._cache.close()
+                except Exception:
+                    pass
         e.accept()
 
     # ---------- 文件夹 ----------
@@ -3713,6 +3832,9 @@ class App(FramelessWindow):
         self._sim_cancel = threading.Event()
         scan_gen = self._scan_generation
         self._last_scan_id = None
+        self._undo_batch = None
+        self._undo_dsts = None
+        self._undo_scan_id = None
         self._scan_enable = dict(enable)
         self._scan_roots_snapshot = [af._norm_root(r) for r in roots]
         with self._clean_counts_lock:
@@ -3817,7 +3939,9 @@ class App(FramelessWindow):
             return self
         self.cancel.set()
         self.pause.clear()
-        self.set_status("取消中…")
+        self.set_status("取消中…", role="warn")
+        if hasattr(self, "folder_bar"):
+            self.folder_bar.update_progress()
         self._sync_actions()
         return self
 
@@ -3922,7 +4046,9 @@ class App(FramelessWindow):
                 self._last_progress = latest_progress
                 self.progress.setValue(int(latest_progress * 100 / max(1, self.total_files)))
                 cached_hint = f" · 缓存 {self._cached_count}" if self._cached_count else ""
-                if self.pause.is_set():
+                if self.cancel.is_set():
+                    self.set_status("取消中…", role="warn")
+                elif self.pause.is_set():
                     self.set_status(f"已暂停 · {latest_progress}/{self.total_files} · 命中 {len(self.items)}", role="warn")
                 else:
                     self.set_status(f"{latest_progress}/{self.total_files}{cached_hint} · 命中 {len(self.items)}", role="clay")
@@ -4073,6 +4199,12 @@ class App(FramelessWindow):
                 if mode == "quarantine" and ok_paths and q_root_str:
                     self._undo_batch = (q_root_str, list(ok_paths))
                     self._undo_dsts = list(ok_dsts) if ok_dsts else None
+                    self._undo_scan_id = getattr(self, "_last_scan_id", None)
+                elif mode in ("recycle", "delete") and moved > 0:
+                    # 执行非隔离处置后清理旧隔离撤销批次，避免后续 Ctrl+Z 意外还原旧批次目录文件
+                    self._undo_batch = None
+                    self._undo_dsts = None
+                    self._undo_scan_id = None
                 if mode == "quarantine" and moved > 0 and q_root_str and self._quarantine_override is None:
                     q_norm = af._norm_root(q_root_str)
                     known = list(self.cfg.get('quarantine_locations', []))
@@ -4124,7 +4256,10 @@ class App(FramelessWindow):
                 retry_batch = restored[2] if len(restored) > 2 else None
                 retry_dsts = restored[3] if len(restored) > 3 else None
                 restored_paths = restored[4] if len(restored) > 4 else None
+                restored_scan_id = restored[5] if len(restored) > 5 else None
                 self._disposing = False
+                if restored_n > 0 and restored_scan_id:
+                    af.update_history_disposal(restored_scan_id, "quarantine", -restored_n)
                 if restored_paths:
                     self.thumbs.invalidate(restored_paths)
                     for rp in restored_paths:
@@ -4137,6 +4272,7 @@ class App(FramelessWindow):
                 if retry_batch:
                     self._undo_batch = retry_batch
                     self._undo_dsts = retry_dsts
+                    self._undo_scan_id = restored_scan_id
                 msg = f"恢复完成：{restored_n} 张" + (f"，{len(errors)} 张失败" if errors else "")
                 status_role = 'ok' if not errors else ('danger' if restored_n == 0 else 'warn')
                 self._log(f"从隔离区恢复 {restored_n} 张" + (f"（{len(errors)} 张失败）" if errors else ""),
@@ -4252,6 +4388,15 @@ class App(FramelessWindow):
     def _flush_rows(self, limit=120):
         if not self._pending_rows:
             return False
+        if hasattr(self, "_search_timer") and self._search_timer.isActive():
+            return False
+        sort_idx = self.f_sort.currentIndex() if hasattr(self, "f_sort") else 0
+        if sort_idx != 0 and self._scan_running():
+            now_m = time.monotonic()
+            if len(self._pending_rows) < 240 and now_m - getattr(self, "_last_sort_flush_ts", 0.0) < 0.35:
+                return False
+            self._last_sort_flush_ts = now_m
+            limit = max(limit, len(self._pending_rows))
         batch = self._pending_rows[:limit]
         del self._pending_rows[:limit]
         fp = self._filter_params()
@@ -4261,16 +4406,19 @@ class App(FramelessWindow):
             root_names = self._root_display_names(norm_roots)
             for it in add:
                 self._ensure_folder_label(it, norm_roots, root_names)
-            if self.f_sort.currentIndex() != 0:
+            if sort_idx != 0:
                 cur = self._current_item()
                 cur_path = cur["path"] if cur else None
                 scroll_val = self.grid.verticalScrollBar().value()
                 self.model.reset_items(self._sorted_items(self.model.items + add))
+                self._prev_sel_rows = 0
                 if cur_path:
                     new_row = next((i for i, it in enumerate(self.model.items) if it["path"] == cur_path), -1)
                     if new_row >= 0:
-                        self.grid.setCurrentIndex(self.model.index(new_row, 0))
-                self.grid.verticalScrollBar().setValue(scroll_val)
+                        sm = self.grid.selectionModel()
+                        if sm is not None:
+                            sm.setCurrentIndex(self.model.index(new_row, 0), QItemSelectionModel.NoUpdate)
+                QTimer.singleShot(0, lambda v=scroll_val: self.grid.verticalScrollBar().setValue(v))
             else:
                 start = len(self.model.items)
                 self.model.beginInsertRows(QModelIndex(), start, start + len(add) - 1)
@@ -4576,7 +4724,8 @@ class App(FramelessWindow):
             else:
                 has_checked = any(it['path'] in self.checked for it in self.items)
         self.btn_scan.setEnabled(not scanning and not busy)
-        self.btn_pause.setEnabled(scanning and not self.cancel.is_set())
+        thread_alive = bool(self.scan_thread and self.scan_thread.is_alive())
+        self.btn_pause.setEnabled(thread_alive and not self.cancel.is_set())
         self.btn_cancel.setEnabled(scanning and not self.cancel.is_set())
         self.btn_pause.setVisible(scanning)
         self.btn_cancel.setVisible(scanning)
@@ -4602,6 +4751,13 @@ class App(FramelessWindow):
         self.btn_big.setEnabled(has_cur and not busy)
         self.btn_prev.setEnabled(has_cur and cur_row > 0 and not busy)
         self.btn_next.setEnabled(has_cur and 0 <= cur_row < n_vis - 1 and not busy)
+        bw = getattr(self, "_big_win", None)
+        if bw is not None:
+            try:
+                if bw.isVisible():
+                    bw._sync_mark_btn()
+            except RuntimeError:
+                self._big_win = None
 
     def _quarantine_root(self):
         if self._quarantine_override is not None:
@@ -4648,7 +4804,9 @@ class App(FramelessWindow):
             if not cancel_ev.is_set():
                 self.scan_q.put(("similar", (generation, groups)))
 
-        threading.Thread(target=work, daemon=True).start()
+        th = threading.Thread(target=work, daemon=True)
+        self._sim_thread = th
+        th.start()
 
     def _apply_similar(self, groups, *, update_status=True):
         live = {it['path'] for it in self.items}
@@ -4669,11 +4827,13 @@ class App(FramelessWindow):
         if groups and update_status:
             n_p = sum(len(g) for g in groups)
             cur_st = self.status.text() if hasattr(self, "status") else ""
-            prefix = "扫描完成 · " if cur_st.startswith("扫描完成") else ""
-            self.set_status(
-                f"{prefix}命中 {len(self.items)} 张 · 相似 {len(groups)} 组共 {n_p} 张（右键可批量勾选）",
-                role="ok",
-            )
+            # 仅在当前仍展示“扫描完成”状态时追加相似组摘要，不丢失原有扫描统计，也不覆盖后续用户处置/错误提示
+            if cur_st.startswith("扫描完成"):
+                base_st = cur_st.split(" · 相似 ")[0]
+                self.set_status(f"{base_st} · 相似 {len(groups)} 组共 {n_p} 张", role="ok")
+            elif not cur_st or cur_st == "就绪":
+                self.set_status(f"命中 {len(self.items)} 张 · 相似 {len(groups)} 组共 {n_p} 张", role="ok")
+            self._log(f"相似聚类完成：{len(groups)} 组共 {n_p} 张", update_status=False)
         cur_p = getattr(self, "_preview_path", None)
         if cur_p:
             it = self._get_item(cur_p)
@@ -4805,13 +4965,33 @@ class App(FramelessWindow):
             )
         self._paint_detail_badge(it)
 
+    def _on_detail_path_menu(self, pos):
+        cur = self._current_item()
+        if not cur:
+            return
+        full_path = cur["path"]
+        menu = QMenu(self)
+        menu.setStyleSheet(GE.glass_menu_qss(isDarkTheme()))
+        def _copy_full():
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(full_path)
+            self._toast("已复制完整文件路径")
+        menu.addAction("复制完整路径", _copy_full)
+        menu.addAction("复制文件名", lambda: (QApplication.clipboard().setText(Path(full_path).name) if QApplication.clipboard() else None, self._toast("已复制文件名")))
+        menu.addSeparator()
+        row = self.grid.currentIndex().row()
+        menu.addAction("在资源管理器中定位", lambda: self.open_item_folder(row))
+        menu.exec(self.detail_path.mapToGlobal(pos))
+
     def _flush_preview(self):
         self._preview_timer.stop()
         path = self._pending_preview
         if not path:
             return
-        prev_path = self._preview_path
-        self._preview_path = path
+        if path != self._preview_path:
+            self._preview_path = path
+            self._show_preview_placeholder(path)
         it = self._get_item(path)
         if not it:
             return
@@ -4820,9 +5000,6 @@ class App(FramelessWindow):
         dpr = max(1.0, min(3.0, float(self.devicePixelRatioF())))
         tw = max(200, self.preview.width() - 6)
         th = max(120, self.preview.height() - 6)
-        if path != prev_path:
-            self._show_preview_placeholder(path)
-
         self._preview_loader.request(path, int(round(max(tw, th, 720) * dpr)))
 
     def _preview_loaded(self, result):
@@ -4860,6 +5037,19 @@ class App(FramelessWindow):
         super().showEvent(e)
         GE.apply_window_glass(self, self.theme == 'dark', backdrop=True)
         self._sync_titlebar()   # 首次显示时窗口尺寸才最终确定
+
+    def _grid_column_count(self) -> int:
+        n = len(self.model.items)
+        if n >= 2:
+            y0 = self.grid.visualRect(self.model.index(0, 0)).y()
+            cols = 1
+            for r in range(1, min(n, 32)):
+                if self.grid.visualRect(self.model.index(r, 0)).y() == y0:
+                    cols += 1
+                else:
+                    return max(1, cols)
+        gs = self.grid.gridSize()
+        return max(1, self.grid.viewport().width() // max(1, gs.width()))
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_K and (e.modifiers() & Qt.ControlModifier):
@@ -4914,13 +5104,12 @@ class App(FramelessWindow):
                     self.step(1)
                     return
                 if k in (Qt.Key_Up, Qt.Key_Down) and mod == Qt.NoModifier:
-                    gs = self.grid.gridSize()
-                    cols = max(1, self.grid.viewport().width() // max(1, gs.width()))
+                    cols = self._grid_column_count()
                     self.step(-cols if k == Qt.Key_Up else cols)
                     return
                 if k in (Qt.Key_PageUp, Qt.Key_PageDown) and mod == Qt.NoModifier:
                     gs = self.grid.gridSize()
-                    cols = max(1, self.grid.viewport().width() // max(1, gs.width()))
+                    cols = self._grid_column_count()
                     rows_vis = max(1, self.grid.viewport().height() // max(1, gs.height()))
                     delta = cols * rows_vis
                     self.step(-delta if k == Qt.Key_PageUp else delta)
@@ -5239,7 +5428,9 @@ class App(FramelessWindow):
                 self.scan_q.put(("disposed", (mode, moved, errors, ok_paths,
                                               str(q_root) if q_root else None, ok_dsts)))
 
-        threading.Thread(target=work, daemon=True).start()
+        th = threading.Thread(target=work, daemon=True)
+        self._dispose_thread = th
+        th.start()
         return self
 
     def open_quarantine_dir(self):
@@ -5288,9 +5479,17 @@ class App(FramelessWindow):
             return self
         if not self._ask("撤销处置", f"将把上次隔离的 {len(srcs)} 张图移回原位置\n继续？"):
             return self
+        if self._big_win is not None:
+            try:
+                self._big_win.close()
+            except RuntimeError:
+                pass
+            self._big_win = None
+        undo_scan_id = getattr(self, "_undo_scan_id", None)
         self.btn_undo.setEnabled(False)
         self._undo_batch = None
         self._undo_dsts = None
+        self._undo_scan_id = None
         self._disposing = True
         self._sync_actions()
 
@@ -5333,9 +5532,11 @@ class App(FramelessWindow):
                 retry_batch = (q_root_str, srcs)
                 retry_dsts = exact_dsts
             finally:
-                self.scan_q.put(("restored", (restored, errors, retry_batch, retry_dsts, srcs)))
+                self.scan_q.put(("restored", (restored, errors, retry_batch, retry_dsts, srcs, undo_scan_id)))
 
-        threading.Thread(target=work, daemon=True).start()
+        th = threading.Thread(target=work, daemon=True)
+        self._dispose_thread = th
+        th.start()
         self.set_status(f"正在撤销隔离（{len(srcs)} 张）…", role="clay")
         self._log(f"撤销上次隔离处置（{len(srcs)} 张）", update_status=False)
         return self
@@ -5429,6 +5630,19 @@ class FolderDropList(ListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+
+    def _grid_column_count(self) -> int:
+        n = len(self.model.items)
+        if n >= 2:
+            y0 = self.grid.visualRect(self.model.index(0, 0)).y()
+            cols = 1
+            for r in range(1, min(n, 32)):
+                if self.grid.visualRect(self.model.index(r, 0)).y() == y0:
+                    cols += 1
+                else:
+                    return max(1, cols)
+        gs = self.grid.gridSize()
+        return max(1, self.grid.viewport().width() // max(1, gs.width()))
 
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
@@ -5789,11 +6003,14 @@ class ConfigDialog(WorkbenchDialog):
         directory = Path(cleaned).expanduser()
         if not directory.is_absolute():
             raise ValueError('请选择完整的隔离目录路径')
-        directory = directory.resolve()
-        if directory.anchor and not Path(directory.anchor).exists():
-            raise ValueError('所选隔离目录所在磁盘不存在')
-        if directory == Path(directory.anchor) or (directory.exists() and not directory.is_dir()):
-            raise ValueError('请选择一个文件夹作为隔离目录，不能使用磁盘根目录或文件')
+        try:
+            directory = directory.resolve()
+            if directory.anchor and not Path(directory.anchor).exists():
+                raise ValueError('所选隔离目录所在磁盘不存在')
+            if directory == Path(directory.anchor) or (directory.exists() and not directory.is_dir()):
+                raise ValueError('请选择一个文件夹作为隔离目录，不能使用磁盘根目录或文件')
+        except OSError as exc:
+            raise ValueError(f'隔离目录路径包含非法字符或无法访问：{exc}') from exc
         data['quarantine_dir'] = str(directory)
 
     def _add(self):
@@ -5937,7 +6154,7 @@ class ConfigDialog(WorkbenchDialog):
             return False
         try:
             self._validate_quarantine(data)
-        except ValueError as e:
+        except (ValueError, OSError) as e:
             self.navigation.setCurrentRow(2)
             self.app._info('隔离目录无效', str(e))
             return False
@@ -5976,9 +6193,11 @@ class ConfigDialog(WorkbenchDialog):
         removed_roots = [r for r in old_roots if os.path.normcase(af._norm_root(r)) not in seen_roots]
         self.app._roots = dedup_roots
         self.app._prune_removed_roots(removed_roots)
+        old_sig = af.result_signature(self.cfg)
         old_phash = copy.deepcopy(self.cfg.get('phash', {}))
         self.cfg.clear()
         self.cfg.update(data)
+        new_sig = af.result_signature(self.cfg)
         new_theme = data.get("ui_theme")
         if new_theme in ("light", "dark") and new_theme != self.app.theme:
             setTheme(Theme.DARK if new_theme == "dark" else Theme.LIGHT)
@@ -5990,6 +6209,10 @@ class ConfigDialog(WorkbenchDialog):
             self.app.folder_bar.rebuild()
             self.app.refresh()
             self.app._reload_reason_filter()
+        if old_sig != new_sig and (self.app.items or self.app._scan_outcome is not None):
+            self.app._toast("识别参数已更新，重新扫描后生效")
+        else:
+            self.app._toast("设置已保存")
         self.accept()
         return True
 
@@ -6143,19 +6366,21 @@ class RuleEditorLite(WorkbenchDialog):
         row.addWidget(btn_add)
         btn_del = TransparentPushButton(FIF.DELETE, "删除选中行", page)
         def _sync_del_state():
-            has_sel = bool(t.selectedIndexes()) or (t.rowCount() > 0 and t.currentRow() >= 0)
-            btn_del.setEnabled(has_sel)
+            btn_del.setEnabled(bool(t.selectedIndexes()))
         def _delete_rows():
             self._commit_table_edits(t)
             rows = sorted({ix.row() for ix in t.selectedIndexes()}, reverse=True)
-            if not rows and t.currentRow() >= 0:
-                rows = [t.currentRow()]
             for r in rows:
                 t.removeRow(r)
             _sync_del_state()
         btn_del.clicked.connect(_delete_rows)
         t.itemSelectionChanged.connect(_sync_del_state)
         t.currentCellChanged.connect(lambda *_a: _sync_del_state())
+        def _clear_err_on_edit(*_a):
+            if hasattr(self, "_err_banner") and self._err_banner.isVisible():
+                self._err_banner.clear()
+                self._err_banner.hide()
+        t.itemChanged.connect(_clear_err_on_edit)
         _sync_del_state()
         row.addWidget(btn_del)
         btn_reset = TransparentPushButton(FIF.SYNC, "恢复默认", page)
@@ -6235,6 +6460,9 @@ class RuleEditorLite(WorkbenchDialog):
                     if lab in ("", "自定义") and raw_w in ("", "1"):
                         continue
                     error_items.append((key, r, f"{label} 第{r + 1}行：规则（正则）不能为空"))
+                    continue
+                if len(pat) > 500:
+                    error_items.append((key, r, f"{label} 第{r + 1}行：正则长度超过 500 字符限制"))
                     continue
                 try:
                     re.compile(pat)
@@ -6327,7 +6555,7 @@ class RuleEditorLite(WorkbenchDialog):
         high = float(self._score_high_override if self._score_high_override is not None else ocr_cfg.get("score_high", 6))
         lines = []
         if warnings:
-            lines.append(f"⚠ 表格中存在 {len(warnings)} 条无效规则（已跳过，保存时需修正）：")
+            lines.append(f"[提示] 表格中存在 {len(warnings)} 条无效规则（已跳过，保存时需修正）：")
             lines += [f"  · {w}" for w in warnings[:5]]
             lines.append("")
 
@@ -6508,6 +6736,11 @@ class HistoryDialog(WorkbenchDialog):
         self.cb_hit_filter.setMinimumWidth(116)
         self.cb_hit_filter.currentIndexChanged.connect(lambda _=0: self._filter(self.search.text()))
         top_row.addWidget(self.cb_hit_filter)
+        self.btn_refresh_hist = PushButton(FIF.SYNC, '刷新', p_runs)
+        self.btn_refresh_hist.setFixedHeight(32)
+        self.btn_refresh_hist.setToolTip('重新加载最新扫描记录（F5）')
+        self.btn_refresh_hist.clicked.connect(self.reload_history)
+        top_row.addWidget(self.btn_refresh_hist)
         self.btn_export_hist = PushButton('导出 CSV', p_runs)
         self.btn_export_hist.setFixedHeight(32)
         self.btn_export_hist.clicked.connect(self._export_history_csv)
@@ -6630,6 +6863,7 @@ class HistoryDialog(WorkbenchDialog):
         ft.setColumnWidth(6, 76)
         ft.itemSelectionChanged.connect(self._sync_ledger_buttons)
         ft.cellDoubleClicked.connect(lambda _r, _c: self._open_selected_ledger_dir())
+        ft.installEventFilter(self)
         self.folder_table = ft
         pf_lay.addWidget(ft, 1)
         self._empty_folder_lbl = CaptionLabel("没有匹配的扫描文件夹。", p_folders)
@@ -6651,6 +6885,10 @@ class HistoryDialog(WorkbenchDialog):
         style_dialog(self)
         self._reload_tables()
         self.refresh_custom_theme()
+
+    def reload_history(self):
+        self._hist_all = list(reversed(af.load_history()))
+        self._reload_tables()
 
     def _switch_view(self, index: int):
         self.view_stack.setCurrentIndex(index)
@@ -6833,9 +7071,12 @@ class HistoryDialog(WorkbenchDialog):
                 sp = str(smp.get("path", ""))
                 sv = VERDICT_TEXT.get(smp.get("verdict", ""), smp.get("verdict", ""))
                 sr = str(smp.get("reason", ""))
-                line_btn = QPushButton(f"[{sv}] {Path(sp).name}  ·  {sr}", self._det_body)
+                raw_txt = f"[{sv}] {Path(sp).name}  ·  {sr}"
+                line_btn = QPushButton(self._det_body)
                 line_btn.setCursor(Qt.PointingHandCursor)
                 line_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+                fm_smp = QFontMetrics(line_btn.font())
+                line_btn.setText(fm_smp.elidedText(raw_txt, Qt.ElideRight, 310))
                 line_btn.setToolTip(f"{sp}\n{sr}")
                 line_btn.setStyleSheet(
                     f"QPushButton {{ text-align:left;background:transparent;border:none;"
@@ -6892,12 +7133,22 @@ class HistoryDialog(WorkbenchDialog):
         b_open = PushButton("打开目录", box)
         b_open.setFixedHeight(24)
         b_open.setEnabled(exists)
-        b_open.clicked.connect(lambda _=False, p_str=fp: QDesktopServices.openUrl(QUrl.fromLocalFile(p_str)))
+        def _open_chip_dir(_=False, p_str=fp):
+            if p_str and Path(p_str).is_dir():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(p_str))
+            else:
+                self.show_toast("该文件夹已不存在或已被移除", "warn")
+        b_open.clicked.connect(_open_chip_dir)
         b_add = PushButton("加入扫描", box)
         b_add.setFixedHeight(24)
         busy = self.app._scan_running() or self.app._disposing or self.app._file_busy
         b_add.setEnabled(exists and not busy)
-        b_add.clicked.connect(lambda _=False, p_str=fp: self.app.add_folders([p_str]))
+        def _add_chip_dir(_=False, p_str=fp):
+            if p_str and Path(p_str).is_dir():
+                self.app.add_folders([p_str])
+            else:
+                self.show_toast("该文件夹已不存在或已被移除", "warn")
+        b_add.clicked.connect(_add_chip_dir)
         btns.addWidget(b_open)
         btns.addWidget(b_add)
         btns.addStretch(1)
@@ -6918,25 +7169,52 @@ class HistoryDialog(WorkbenchDialog):
         self.app._toast('已复制扫描摘要')
 
     def eventFilter(self, obj, event):
-        if obj is getattr(self, 'table', None) and event.type() == QEvent.KeyPress:
-            if event.matches(QKeySequence.Copy):
-                row = self.table.currentRow()
-                if 0 <= row < len(self._hist_all) and not self.table.isRowHidden(row):
-                    self._copy_row_summary(row)
-                    return True
-            if event.key() == Qt.Key_Delete and self._selected_run_rows():
-                self._delete_selected()
+        if event.type() == QEvent.KeyPress:
+            if event.key() == Qt.Key_F5 and obj in (getattr(self, 'table', None), getattr(self, 'folder_table', None)):
+                self.reload_history()
                 return True
+            if obj in (getattr(self, 'table', None), getattr(self, 'folder_table', None)) and event.matches(QKeySequence.SelectAll):
+                # 仅全选可见行，防止清空搜索后意外操作隐藏记录
+                t = obj
+                sm = t.selectionModel()
+                model = t.model()
+                if sm is not None and model is not None:
+                    sel = QItemSelection()
+                    for r in range(t.rowCount()):
+                        if not t.isRowHidden(r):
+                            sel.select(model.index(r, 0), model.index(r, t.columnCount() - 1))
+                    t.blockSignals(True)
+                    try:
+                        sm.select(sel, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+                    finally:
+                        t.blockSignals(False)
+                if obj is self.table:
+                    self._on_run_selection_changed()
+                else:
+                    self._sync_ledger_buttons()
+                return True
+            if obj is getattr(self, 'table', None):
+                if event.matches(QKeySequence.Copy):
+                    row = self.table.currentRow()
+                    if 0 <= row < len(self._hist_all) and not self.table.isRowHidden(row):
+                        self._copy_row_summary(row)
+                        return True
+                if event.key() == Qt.Key_Delete and self._selected_run_rows():
+                    self._delete_selected()
+                    return True
         return super().eventFilter(obj, event)
 
     def _on_context_menu(self, pos):
         row = self.table.rowAt(pos.y())
         if not (0 <= row < len(self._hist_all)) or self.table.isRowHidden(row):
             return
-        self.table.selectRow(row)
+        if row not in self._selected_run_rows():
+            self.table.selectRow(row)
+        sel_rows = self._selected_run_rows()
         menu = QMenu(self)
         menu.addAction('复制扫描摘要', lambda: self._copy_row_summary(row))
-        menu.addAction('删除此条记录', self._delete_selected)
+        del_label = f'删除选中的 {len(sel_rows)} 条记录' if len(sel_rows) > 1 else '删除此条记录'
+        menu.addAction(del_label, self._delete_selected)
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _filter(self, text):
@@ -6944,29 +7222,38 @@ class HistoryDialog(WorkbenchDialog):
         hit_mode = self.cb_hit_filter.currentIndex() if hasattr(self, "cb_hit_filter") else 0
         shown = 0
         matched_scanned = 0
-        for row in range(self.table.rowCount()):
-            h = self._hist_all[row] if row < len(self._hist_all) else {}
-            r_paths = h.get("root_paths", [])
-            hay = " ".join([
-                self.table.item(row, 0).text() if self.table.item(row, 0) else "",
-                self.table.item(row, 1).text() if self.table.item(row, 1) else "",
-                " ".join(map(str, r_paths)) if isinstance(r_paths, list) else "",
-            ]).casefold()
-            match_q = (not query) or (query in hay)
-            hits_n = int(h.get("hits", 0) or 0) if isinstance(h.get("hits", 0), (int, float)) else 0
-            match_h = (hit_mode == 0) or (hit_mode == 1 and hits_n > 0) or (hit_mode == 2 and hits_n == 0)
-            match = match_q and match_h
-            self.table.setRowHidden(row, not match)
-            if not match:
-                for col in range(self.table.columnCount()):
-                    cell = self.table.item(row, col)
-                    if cell is not None and cell.isSelected():
-                        cell.setSelected(False)
-            if match:
-                shown += 1
-                val = h.get("total", 0)
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
-                    matched_scanned += val
+        t = self.table
+        sm = t.selectionModel()
+        model = t.model()
+        deselect_sel = QItemSelection()
+        t.setUpdatesEnabled(False)
+        t.blockSignals(True)
+        try:
+            for row in range(t.rowCount()):
+                h = self._hist_all[row] if row < len(self._hist_all) else {}
+                r_paths = h.get("root_paths", [])
+                hay = " ".join([
+                    t.item(row, 0).text() if t.item(row, 0) else "",
+                    t.item(row, 1).text() if t.item(row, 1) else "",
+                    " ".join(map(str, r_paths)) if isinstance(r_paths, list) else "",
+                ]).casefold()
+                match_q = (not query) or (query in hay)
+                hits_n = int(h.get("hits", 0) or 0) if isinstance(h.get("hits", 0), (int, float)) else 0
+                match_h = (hit_mode == 0) or (hit_mode == 1 and hits_n > 0) or (hit_mode == 2 and hits_n == 0)
+                match = match_q and match_h
+                t.setRowHidden(row, not match)
+                if not match and sm is not None and model is not None:
+                    deselect_sel.select(model.index(row, 0), model.index(row, t.columnCount() - 1))
+                if match:
+                    shown += 1
+                    val = h.get("total", 0)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        matched_scanned += val
+            if sm is not None and not deselect_sel.isEmpty():
+                sm.select(deselect_sel, QItemSelectionModel.Deselect | QItemSelectionModel.Rows)
+        finally:
+            t.blockSignals(False)
+            t.setUpdatesEnabled(True)
         total_cnt = len(self._hist_all)
         total_scanned = sum(
             h.get("total", 0) for h in self._hist_all
@@ -6991,20 +7278,29 @@ class HistoryDialog(WorkbenchDialog):
     def _filter_folders(self, text: str):
         query = text.strip().casefold()
         shown = 0
-        for row in range(self.folder_table.rowCount()):
-            hay = " ".join(
-                self.folder_table.item(row, c).text() if self.folder_table.item(row, c) else ""
-                for c in (0, 1)
-            ).casefold()
-            match = not (query and query not in hay)
-            self.folder_table.setRowHidden(row, not match)
-            if not match:
-                for col in range(self.folder_table.columnCount()):
-                    cell = self.folder_table.item(row, col)
-                    if cell is not None and cell.isSelected():
-                        cell.setSelected(False)
-            else:
-                shown += 1
+        ft = self.folder_table
+        sm = ft.selectionModel()
+        model = ft.model()
+        deselect_sel = QItemSelection()
+        ft.setUpdatesEnabled(False)
+        ft.blockSignals(True)
+        try:
+            for row in range(ft.rowCount()):
+                hay = " ".join(
+                    ft.item(row, c).text() if ft.item(row, c) else ""
+                    for c in (0, 1)
+                ).casefold()
+                match = not (query and query not in hay)
+                ft.setRowHidden(row, not match)
+                if not match and sm is not None and model is not None:
+                    deselect_sel.select(model.index(row, 0), model.index(row, ft.columnCount() - 1))
+                elif match:
+                    shown += 1
+            if sm is not None and not deselect_sel.isEmpty():
+                sm.select(deselect_sel, QItemSelectionModel.Deselect | QItemSelectionModel.Rows)
+        finally:
+            ft.blockSignals(False)
+            ft.setUpdatesEnabled(True)
         if hasattr(self, "_empty_folder_lbl"):
             if not self._folder_rows:
                 self._empty_folder_lbl.setText("还没有已扫描的文件夹记录。")
@@ -7030,17 +7326,24 @@ class HistoryDialog(WorkbenchDialog):
         self.btn_fld_filter.setEnabled(len(picked) == 1)
 
     def _open_selected_ledger_dir(self):
-        picked = [r for r in self._selected_ledger_rows() if r["exists"] and r["has_full_path"]]
-        if picked:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(picked[0]["path"]))
+        picked = [r for r in self._selected_ledger_rows() if r["has_full_path"]]
+        if not picked:
+            return
+        p = Path(picked[0]["path"])
+        if p.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+        else:
+            self.show_toast("该文件夹已不存在或已被移除", "warn")
 
     def _add_selected_ledger_to_scan(self):
-        picked = [r["path"] for r in self._selected_ledger_rows() if r["exists"] and r["has_full_path"]]
+        picked = [r["path"] for r in self._selected_ledger_rows() if r["has_full_path"] and Path(r["path"]).is_dir()]
         if picked:
             self.app.add_folders(picked)
+        else:
+            self.show_toast("所选文件夹已不存在", "warn")
 
     def _send_ledger_to_compare(self):
-        picked = [r["path"] for r in self._selected_ledger_rows() if r["exists"] and r["has_full_path"]]
+        picked = [r["path"] for r in self._selected_ledger_rows() if r["has_full_path"] and Path(r["path"]).is_dir()]
         if len(picked) < 2:
             self.show_toast("请至少选中 2 个仍存在的历史文件夹", "warn")
             return
@@ -7053,7 +7356,13 @@ class HistoryDialog(WorkbenchDialog):
             return
         target = picked[0]["path"] if picked[0]["has_full_path"] else picked[0]["name"]
         self.view_tabs.set_index(0)
+        if hasattr(self, "cb_hit_filter"):
+            self.cb_hit_filter.blockSignals(True)
+            self.cb_hit_filter.setCurrentIndex(0)
+            self.cb_hit_filter.blockSignals(False)
+        self.search.blockSignals(True)
         self.search.setText(target)
+        self.search.blockSignals(False)
         self._filter(target)
 
     def _delete_selected(self):
@@ -7177,7 +7486,8 @@ class HistoryDialog(WorkbenchDialog):
             self._det_scroll.setStyleSheet("QScrollArea { background:transparent; border:none; }")
             self._det_scroll.viewport().setStyleSheet("background:transparent;")
         if hasattr(self, "table"):
-            self._render_run_detail(self.table.currentRow())
+            sel_rows = self._selected_run_rows()
+            self._render_run_detail(sel_rows[0] if sel_rows else -1)
 
 
 # ================================================================ 隔离区管理
@@ -7282,6 +7592,8 @@ class QuarantineDialog(WorkbenchDialog):
         self.reload()
 
     def _open_entry_file(self, row: int):
+        if self.app._file_busy:
+            return
         if not (0 <= row < len(self.entries)):
             return
         entry = self.entries[row]
@@ -7292,6 +7604,8 @@ class QuarantineDialog(WorkbenchDialog):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(dst)))
 
     def _reveal_entry_file(self, row: int):
+        if self.app._file_busy:
+            return
         if not (0 <= row < len(self.entries)):
             return
         dst = Path(self.entries[row].get("dst", ""))
@@ -7312,6 +7626,8 @@ class QuarantineDialog(WorkbenchDialog):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(dst.parent)))
 
     def _on_context_menu(self, pos):
+        if self.app._file_busy:
+            return
         row = self.table.rowAt(pos.y())
         if not (0 <= row < len(self.entries)) or self.table.isRowHidden(row):
             return
@@ -7321,8 +7637,9 @@ class QuarantineDialog(WorkbenchDialog):
         busy = self.app._file_busy
         menu = QMenu(self)
         act_open = menu.addAction('打开图片预览', lambda: self._open_entry_file(row))
-        act_open.setEnabled(bool(entry.get('exists', False)))
-        menu.addAction('在资源管理器中定位', lambda: self._reveal_entry_file(row))
+        act_open.setEnabled(not busy and bool(entry.get('exists', False)))
+        act_rev = menu.addAction('在资源管理器中定位', lambda: self._reveal_entry_file(row))
+        act_rev.setEnabled(not busy)
         menu.addSeparator()
         act_rs = menu.addAction('还原选中', self._restore_selected)
         act_dl = menu.addAction('彻底删除选中', self._delete_selected)
@@ -7333,16 +7650,20 @@ class QuarantineDialog(WorkbenchDialog):
     def eventFilter(self, obj, event):
         if obj is getattr(self, 'table', None) and event.type() == QEvent.KeyPress:
             if event.matches(QKeySequence.SelectAll):
-                # 仅全选当前未隐藏的可见行，防止清空搜索后误操作隐藏条目
+                # 批量构造可见行选区，防止大表下 O(N^2) 信号风暴
                 t = self.table
-                t.clearSelection()
                 sm = t.selectionModel()
                 model = t.model()
                 if sm is not None and model is not None:
-                    flags = QItemSelectionModel.Select | QItemSelectionModel.Rows
+                    sel = QItemSelection()
                     for r in range(t.rowCount()):
                         if not t.isRowHidden(r):
-                            sm.select(model.index(r, 0), flags)
+                            sel.select(model.index(r, 0), model.index(r, t.columnCount() - 1))
+                    t.blockSignals(True)
+                    try:
+                        sm.select(sel, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+                    finally:
+                        t.blockSignals(False)
                 self._selection_changed()
                 return True
             if event.key() == Qt.Key_Delete and not self.app._file_busy:
@@ -7424,17 +7745,26 @@ class QuarantineDialog(WorkbenchDialog):
 
     def _filter(self, text=None):
         query = (self.search.text() if text is None else text).strip().casefold()
-        for row in range(self.table.rowCount()):
-            match = any(
-                query in (self.table.item(row, col).text() if self.table.item(row, col) else '').casefold()
-                for col in (0, 1)
-            )
-            self.table.setRowHidden(row, not match)
-            if not match:
-                for col in range(self.table.columnCount()):
-                    cell = self.table.item(row, col)
-                    if cell is not None and cell.isSelected():
-                        cell.setSelected(False)
+        t = self.table
+        sm = t.selectionModel()
+        model = t.model()
+        deselect_sel = QItemSelection()
+        t.setUpdatesEnabled(False)
+        t.blockSignals(True)
+        try:
+            for row in range(t.rowCount()):
+                match = any(
+                    query in (t.item(row, col).text() if t.item(row, col) else '').casefold()
+                    for col in (0, 1)
+                )
+                t.setRowHidden(row, not match)
+                if not match and sm is not None and model is not None:
+                    deselect_sel.select(model.index(row, 0), model.index(row, t.columnCount() - 1))
+            if sm is not None and not deselect_sel.isEmpty():
+                sm.select(deselect_sel, QItemSelectionModel.Deselect | QItemSelectionModel.Rows)
+        finally:
+            t.blockSignals(False)
+            t.setUpdatesEnabled(True)
         self._selection_changed()
 
     def _selection_changed(self):
@@ -7536,7 +7866,7 @@ class QuarantineDialog(WorkbenchDialog):
         present = [e["dst"] for e in picked if e.get("exists", True)]
         missing_cnt = len(picked) - len(present)
         if not present:
-            self.app._info('无法还原', '所选记录的隔离文件均已丢失，可点击「彻底删除选中」清理失效记录。')
+            self.app._info('无法还原', '所选记录的隔离文件均已丢失，可点击「清理失效记录」一键清理。')
             return
         if missing_cnt:
             if not self.app._ask("还原选中", f"将还原 {len(present)} 个存在的文件（自动跳过 {missing_cnt} 个已丢失记录）\n继续？"):
@@ -7557,7 +7887,7 @@ class QuarantineDialog(WorkbenchDialog):
         present = [e["dst"] for e in self.entries if e.get("exists", True)]
         missing_cnt = len(self.entries) - len(present)
         if not present:
-            self.app._info('无法还原', '当前隔离区中的文件均已丢失，可选中后点击「彻底删除选中」清理失效记录。')
+            self.app._info('无法还原', '当前隔离区中的文件均已丢失，可点击「清理失效记录」一键清理。')
             return
         hidden_cnt = sum(1 for r in range(self.table.rowCount()) if self.table.isRowHidden(r))
         notes = []
@@ -7660,9 +7990,13 @@ def run_gui(return_app=False):
         exit_code = qapp.exec()
     finally:
         try:
-            if app.scan_thread and app.scan_thread.is_alive():
-                app.cancel.set()
-                app.scan_thread.join(timeout=3.0)
+            app.cancel.set()
+            if hasattr(app, "_sim_cancel"):
+                app._sim_cancel.set()
+            for attr, t_out in (("scan_thread", 3.0), ("_sim_thread", 1.5), ("_dispose_thread", 3.0)):
+                th = getattr(app, attr, None)
+                if th is not None and th.is_alive():
+                    th.join(timeout=t_out)
         except Exception:
             pass
         try:

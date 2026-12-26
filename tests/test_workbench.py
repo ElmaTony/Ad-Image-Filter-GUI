@@ -3101,6 +3101,145 @@ class WorkbenchTests(unittest.TestCase):
         self.app._refresh_detail_text(self.rows[1])
         self.assertEqual(self.app.info.textCursor().selectedText(), cur.selectedText())
 
+    def test_v115_interaction_fixes_lightbox_thumb_palette_history_and_config(self):
+        from PySide6.QtCore import Qt, QEvent
+        from PySide6.QtGui import QKeyEvent
+        from cds_widgets import CDSCommandPalette
+
+        # 1) Lightbox 原图失败置位 _full_failed 终止重试死循环，忙碌态禁用标记按钮
+        self.app.items = list(self.rows)
+        self.app.refresh()
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app.open_big()
+        lb = self.app._big_win
+        try:
+            self.assertTrue(self.pump(until=lambda: lb._pix is not None, timeout=5))
+            lb._full_failed = False
+            lb._full_loaded = False
+            lb._loaded((lb._loader.generation, lb.path, None, 0, 0, (0, 0), True, 'corrupt full'))
+            self.assertTrue(lb._full_failed)
+            with patch.object(lb._loader, 'request') as req_mock:
+                lb.scale = 4.0
+                lb._ensure_detail()
+                req_mock.assert_not_called()
+            self.app._file_busy = True
+            self.app._sync_actions()
+            self.assertFalse(lb.btn_ad.isEnabled())
+            self.assertFalse(lb.btn_keep.isEnabled())
+            self.app._file_busy = False
+            self.app._sync_actions()
+            self.assertTrue(lb.btn_ad.isEnabled())
+        finally:
+            if self.app._big_win is not None:
+                self.app._big_win.close()
+                self.pump(0.05)
+
+        # 2) ThumbCache invalidate 竞态保护：旧代次 _on_store 不得误删新代次 _pending
+        tc = self.app.thumbs
+        p0 = self.rows[0]['path']
+        tc._pending[p0] = (tc._generation, 1)
+        tc.invalidate([p0])
+        new_pgen = tc._path_gen.get(p0, 0)
+        tc._pending[p0] = (tc._generation, new_pgen)
+        tc._on_store((tc._generation, p0, None, 0, 0, False, 1))
+        self.assertIn(p0, tc._pending)
+        tc._pending.pop(p0, None)
+
+        # 3) 切主题自动刷新右侧详情 HTML 文本配色
+        self.app.grid.setCurrentIndex(self.app.model.index(0, 0))
+        self.app._refresh_detail_text(self.rows[0])
+        html_before = self.app.info.toHtml()
+        self.app.toggle_theme()
+        self.pump(0.1)
+        html_after = self.app.info.toHtml()
+        self.assertNotEqual(html_before, html_after)
+        self.app.toggle_theme()
+        self.pump(0.1)
+
+        # 4) CDSCommandPalette 执行无弹窗命令后焦点归还而非被搜索框劫持；支持 Ctrl+Z 拦截
+        self.app.grid.setFocus()
+        self.qt.processEvents()
+        ran = []
+        pal = CDSCommandPalette.popup(self.app, [('静默操作', lambda: ran.append(1))])
+        self.pump(0.05)
+        undo_ev = QKeyEvent(QEvent.ShortcutOverride, Qt.Key_Z, Qt.ControlModifier)
+        self.assertTrue(pal.eventFilter(pal.edit, undo_ev))
+        self.assertTrue(undo_ev.isAccepted())
+        pal._run_current()
+        self.pump(0.05)
+        self.assertEqual(ran, [1])
+        self.assertNotIsInstance(self.qt.focusWidget(), type(self.app.f_search))
+
+        # 5) 取消扫描后残余进度不覆盖“正在取消…”
+        self.app._scan_active = True
+        self.app._current_file = self.rows[0]['path']
+        self.app.cancel.set()
+        self.app.folder_bar.update_progress()
+        self.assertIn('取消', self.app.folder_bar.lbl_current.text())
+        self.app.cancel.clear()
+        self.app._scan_active = False
+        self.app._current_file = None
+
+        # 6) _apply_similar 在“扫描完成”后保留统计追加相似组，不覆盖其他明确状态
+        self.app.set_status('扫描完成：10 张，命中 4', role='ok')
+        self.app._apply_similar([[self.rows[0]['path'], self.rows[1]['path']]])
+        self.assertTrue(self.app.status.text().startswith('扫描完成：10 张，命中 4 · 相似 1 组'))
+        self.app.set_status('处置完成：隔离 2 张', role='ok')
+        self.app._apply_similar([[self.rows[0]['path'], self.rows[1]['path']]])
+        self.assertEqual(self.app.status.text(), '处置完成：隔离 2 张')
+
+        # 7) ConfigDialog 非法隔离路径 OSError 捕获与参数变更重扫提醒
+        dlg_c = self.app.build_config()
+        try:
+            dlg_c.quarantine_path.setText('C:\\invalid\x00path')
+            self.assertFalse(dlg_c.validate())
+            dlg_c.quarantine_path.clear()
+            toasts = []
+            orig_toast = self.app._toast
+            self.app._toast = lambda m, *a, **k: toasts.append(m)
+            try:
+                dlg_c.cb_ocr.setChecked(not dlg_c.cb_ocr.isChecked())
+                self.assertTrue(dlg_c.validate())
+            finally:
+                self.app._toast = orig_toast
+            self.assertTrue(any('重新扫描' in m for m in toasts))
+        finally:
+            dlg_c.close()
+            dlg_c.deleteLater()
+
+        # 8) HistoryDialog Ctrl+A 仅全选可见行 + 台账跳转清命中筛选 + 右键保留多选
+        d1 = self.root / 'v115_dir1'
+        d2 = self.root / 'v115_dir2'
+        d1.mkdir()
+        d2.mkdir()
+        af.save_history([
+            {'id': 'v115_1', 'time': '2026-12-26 01:00:00', 'roots': ['v115_dir1'], 'root_paths': [str(d1)],
+             'folder_stats': [{'path': str(d1), 'name': 'v115_dir1', 'total': 5, 'hits': 0, 'ad': 0, 'suspect': 0, 'error': 0, 'clean': 5}],
+             'total': 5, 'hits': 0, 'ad': 0, 'suspect': 0, 'error': 0, 'duration': 0.5},
+            {'id': 'v115_2', 'time': '2026-12-26 02:00:00', 'roots': ['v115_dir2'], 'root_paths': [str(d2)],
+             'folder_stats': [{'path': str(d2), 'name': 'v115_dir2', 'total': 6, 'hits': 2, 'ad': 2, 'suspect': 0, 'error': 0, 'clean': 4}],
+             'total': 6, 'hits': 2, 'ad': 2, 'suspect': 0, 'error': 0, 'duration': 0.6},
+        ])
+        hd = gui.HistoryDialog(self.app)
+        try:
+            hd.cb_hit_filter.setCurrentIndex(1)  # 仅看有命中
+            hd.eventFilter(hd.table, QKeyEvent(QEvent.KeyPress, Qt.Key_A, Qt.ControlModifier))
+            sel_rows = sorted({ix.row() for ix in hd.table.selectedIndexes()})
+            self.assertEqual(len(sel_rows), 1)
+            self.assertFalse(hd.table.isRowHidden(sel_rows[0]))
+            # 台账切回批次查看零命中目录时应自动重置命中筛选，避免空表
+            hd.view_tabs.set_index(1)
+            target_r = next(i for i, row in enumerate(hd._folder_rows) if row['name'] == 'v115_dir1')
+            hd.folder_table.selectRow(target_r)
+            hd._filter_runs_by_ledger()
+            self.assertEqual(hd.view_tabs.current_index(), 0)
+            self.assertEqual(hd.cb_hit_filter.currentIndex(), 0)
+            vis_rows = [r for r in range(hd.table.rowCount()) if not hd.table.isRowHidden(r)]
+            self.assertEqual(len(vis_rows), 1)
+        finally:
+            hd.close()
+            hd.deleteLater()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

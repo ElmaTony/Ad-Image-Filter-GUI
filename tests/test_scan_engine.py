@@ -1178,6 +1178,85 @@ class ScanEngineTests(unittest.TestCase):
             n_left = c2.conn.execute('SELECT COUNT(*) FROM compare_features').fetchone()[0]
             self.assertEqual(n_left, 1)
 
+    def test_v115_qr_prefilter_cancel_dhash_vector_and_history_undo(self):
+        import cv2
+        import numpy as np
+        import qrcode
+
+        # 1) _has_qr_edge_activity 对纯柔和渐变大图跳过，但短边 <160 或含二维码结构绝不跳过
+        grad = np.tile(np.linspace(60, 180, 900, dtype=np.uint8)[:, None], (1, 1200))
+        self.assertFalse(af._has_qr_edge_activity(grad))
+        small_grad = np.tile(np.linspace(60, 180, 120, dtype=np.uint8)[:, None], (1, 120))
+        self.assertTrue(af._has_qr_edge_activity(small_grad))
+        qr = qrcode.QRCode(version=2, border=2, box_size=4)
+        qr.add_data('https://t.me/v115_edge')
+        qr.make(fit=True)
+        q_gray = np.asarray(qr.make_image(fill_color='black', back_color='white').convert('L'))
+        canvas = np.full((600, 800), 240, dtype=np.uint8)
+        qh, qw = q_gray.shape
+        canvas[50:50 + qh, 60:60 + qw] = q_gray
+        self.assertTrue(af._has_qr_edge_activity(canvas))
+
+        # 2) _find_dark_qr_roi 排除单轴孤立亮线，同时为暗底真白码锁定紧致 ROI
+        dark_line = np.full((800, 1000), 18, dtype=np.uint8)
+        cv2.line(dark_line, (40, 400), (960, 400), 235, 3)
+        roi_b, try_b, _, _ = af._find_dark_qr_roi(dark_line)
+        self.assertIsNone(roi_b)
+        self.assertFalse(try_b)
+        dark_with_qr = np.full((800, 1000), 18, dtype=np.uint8)
+        inv_q = np.asarray(qr.make_image(fill_color='white', back_color='#121212').convert('L').resize((140, 140), Image.Resampling.NEAREST))
+        dark_with_qr[60:200, 80:220] = inv_q
+        roi_q, try_q, _, _ = af._find_dark_qr_roi(dark_with_qr)
+        self.assertTrue(try_q)
+        self.assertIsNotNone(roi_q)
+
+        # 3) analyze_file 收到已置位 _cancel 立即中断，不调用 OCR 且不污染 SQLite 缓存
+        sample = self.root / 'cancel_target.png'
+        im_c = Image.new('RGB', (480, 360), (240, 240, 240))
+        ImageDraw.Draw(im_c).text((40, 40), 'sample text', fill=(20, 20, 20))
+        im_c.save(sample)
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        with patch.object(af, '_ocr_ndarray', side_effect=AssertionError('cancelled must not run ocr')):
+            res_c = af.analyze_file(sample, self.cfg, self.cache, dict(filename=False, shape=False, qr=True, ocr=True), _cancel=cancel_ev)
+        self.assertEqual(res_c['verdict'], 'clean')
+        st = sample.stat()
+        self.assertIsNone(self.cache.get(str(sample), st.st_size, st.st_mtime))
+
+        # 4) 短高横条 OCR 异常（verdict == 'error'）时不被兜底逻辑覆盖
+        banner = self.root / 'thin_err.png'
+        im = Image.new('RGB', (1200, 72), (240, 240, 240))
+        ImageDraw.Draw(im).text((20, 18), 'hello', fill=(20, 20, 20))
+        im.save(banner)
+        with patch.object(af, '_ocr_ndarray', side_effect=RuntimeError('ocr boom')):
+            res_err = af.analyze_file(banner, self.cfg, self.cache, dict(filename=False, shape=False, qr=False, ocr=True))
+        self.assertEqual(res_err['verdict'], 'error')
+
+        # 5) 向量化 dhash_bits 与逐像素参考实现完全一致
+        img_d = Image.new('RGB', (320, 240), (30, 50, 70))
+        ImageDraw.Draw(img_d).rectangle((20, 20, 180, 200), fill=(210, 190, 100))
+        p_d = self.root / 'dhash_vec.png'
+        img_d.save(p_d)
+        got_bits = af.dhash_bits(p_d)
+        px = np.asarray(img_d.convert('L').resize((9, 8)), dtype=np.uint8)
+        ref_bits = 0
+        for row in range(8):
+            for col in range(8):
+                ref_bits = (ref_bits << 1) | int(px[row, col] > px[row, col + 1])
+        self.assertEqual(got_bits, ref_bits)
+
+        # 6) update_history_disposal 支持负值回退计数且下限为 0
+        with patch.object(af, 'HISTORY_PATH', self.root / 'hist_undo.json'):
+            af.save_history([{
+                'id': 'undo_rec', 'time': '2026-12-26 00:00:00', 'roots': ['A'],
+                'total': 10, 'hits': 3, 'ad': 3, 'suspect': 0, 'error': 0,
+                'disposed': {'quarantine': 3, 'recycle': 0, 'delete': 0},
+            }])
+            self.assertTrue(af.update_history_disposal('undo_rec', 'quarantine', -2))
+            self.assertEqual(af.load_history()[0]['disposed']['quarantine'], 1)
+            self.assertTrue(af.update_history_disposal('undo_rec', 'quarantine', -5))
+            self.assertEqual(af.load_history()[0]['disposed']['quarantine'], 0)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

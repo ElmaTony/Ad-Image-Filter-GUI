@@ -809,7 +809,7 @@ class GlassPointerTracker(QObject):
         if win is None:
             return
         try:
-            if not win.isVisible():
+            if not win.isVisible() or win.isMinimized():
                 return
         except RuntimeError:
             return
@@ -837,12 +837,12 @@ class GlassPointerTracker(QObject):
                 return False
             if isinstance(watched, QWidget):
                 try:
-                    if watched.window() is not win:
+                    if watched.window() is not win or win.isMinimized():
                         return False
                 except RuntimeError:
                     return False
                 now = time.monotonic()
-                if now - self._last_emit >= 0.016:
+                if now - self._last_emit >= 0.025:
                     self._last_emit = now
                     try:
                         self._dispatch_global(event.globalPosition())
@@ -1007,6 +1007,21 @@ class GlassPanel(QWidget):
             rg.setColorAt(0.48, QColor(ar, ag, ab, int(round((14 if dark else 11) * ga))))
             rg.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.fillRect(rf, QBrush(rg))
+
+        if self._top_specular and rf.width() >= 24:
+            spec_col = parse_color(
+                _token_or(dark, "glass_specular_soft", "rgba(255,255,255,0.48)", "rgba(255,255,255,0.12)")
+            )
+            spec_edge = QColor(spec_col)
+            spec_edge.setAlpha(0)
+            y_sp = rf.top() + (1.5 if "top" in self._borders else 0.5)
+            hg = QLinearGradient(rf.left() + 12.0, y_sp, rf.right() - 12.0, y_sp)
+            hg.setColorAt(0.0, spec_edge)
+            hg.setColorAt(0.22, spec_col)
+            hg.setColorAt(0.78, spec_col)
+            hg.setColorAt(1.0, spec_edge)
+            p.setPen(QPen(QBrush(hg), 1.0))
+            p.drawLine(QPointF(rf.left() + 12.0, y_sp), QPointF(rf.right() - 12.0, y_sp))
 
         rim = parse_color(_token_or(dark, "border", "rgba(28,24,20,0.11)", "rgba(255,250,245,0.11)"))
         p.setPen(QPen(rim, 1.0))

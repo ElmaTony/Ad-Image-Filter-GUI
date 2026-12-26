@@ -723,20 +723,33 @@ class CDSCommandPalette(QWidget):
         fn = it.data(Qt.UserRole)
         self._running_command = True
         host = getattr(self, "_host", None)
+        prev = self._prev_focus
         self.close()
+        fw_before = QApplication.focusWidget()
         if callable(fn):
             fn()
-        # 命令未弹出模态窗口或未切走焦点时，尝试归还焦点以便继续键盘操作
+        # 命令未弹出模态窗口且未主动把焦点切到新控件时，恢复原焦点或交还给主网格（防止被搜索框劫持）
         if QApplication.activeModalWidget() is None and host is not None:
             fw = QApplication.focusWidget()
-            if fw is None or fw is host:
-                grid = getattr(host, "grid", None)
-                if grid is not None:
+            f_search = getattr(host, "f_search", None)
+            hijacked_by_search = (fw is f_search and prev is not f_search)
+            if fw is None or fw is host or fw is fw_before or hijacked_by_search:
+                restored = False
+                if prev is not None and prev is not self and not self.isAncestorOf(prev):
                     try:
-                        if grid.isVisible():
-                            grid.setFocus(Qt.OtherFocusReason)
+                        if prev.isVisible() and prev.isEnabled():
+                            prev.setFocus(Qt.OtherFocusReason)
+                            restored = True
                     except RuntimeError:
                         pass
+                if not restored:
+                    grid = getattr(host, "grid", None)
+                    if grid is not None:
+                        try:
+                            if grid.isVisible():
+                                grid.setFocus(Qt.OtherFocusReason)
+                        except RuntimeError:
+                            pass
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
@@ -775,6 +788,9 @@ class CDSCommandPalette(QWidget):
                     self.close()
                     return True  # 吞掉本次外部点击，防止穿透误触底下按钮或卡片勾选
             return False
+        if watched is self.edit and event.type() == QEvent.ShortcutOverride and event.matches(QKeySequence.Undo):
+            event.accept()
+            return True
         if watched is self.edit and event.type() == QEvent.KeyPress:
             if event.key() == Qt.Key_Escape:
                 self.close()

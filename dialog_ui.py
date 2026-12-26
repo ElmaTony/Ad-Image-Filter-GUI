@@ -137,10 +137,15 @@ class WorkbenchDialog(QDialog):
         rf = QRectF(self.rect())
         if rf.width() <= 2 or rf.height() <= 2:
             return
-        # 透明圆角无边框弹窗：使用 12px 抗锯齿圆角裁剪绘制干净实底画布与 1px 外框，消除四角白灰锯齿
-        inner = rf.adjusted(0.5, 0.5, -0.5, -0.5)
+        # 透明圆角无边框弹窗：最大化时铺满屏幕直角显示，常态使用 12px 抗锯齿圆角裁剪绘制干净实底画布与 1px 外框
+        is_max = self.isMaximized()
+        rad = 0.0 if is_max else 12.0
+        inner = rf if is_max else rf.adjusted(0.5, 0.5, -0.5, -0.5)
         clip = QPainterPath()
-        clip.addRoundedRect(inner, 12.0, 12.0)
+        if rad > 0:
+            clip.addRoundedRect(inner, rad, rad)
+        else:
+            clip.addRect(inner)
         p.save()
         p.setClipPath(clip)
         GE.paint_ambient_canvas(p, rf, dark)
@@ -148,10 +153,11 @@ class WorkbenchDialog(QDialog):
         base_col.setAlpha(246 if not dark else 244)
         p.fillRect(rf, base_col)
         p.restore()
-        rim = GE.parse_color(T.c(dark, T.T.border_strong if dark else T.T.border))
-        p.setPen(QPen(rim, 1.0))
-        p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(inner, 12.0, 12.0)
+        if not is_max:
+            rim = GE.parse_color(T.c(dark, T.T.border_strong if dark else T.T.border))
+            p.setPen(QPen(rim, 1.0))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(inner, rad, rad)
 
     def _on_escape(self):
         # 表格/列表单元格正在编辑时，按 Esc 仅取消当前编辑而不关闭整个弹窗
@@ -447,9 +453,15 @@ def refresh_dialog_theme(dialog):
     if not getattr(dialog, '_custom_yes_style', False):
         setCustomStyleSheet(dialog.yesButton, primary_qss, primary_qss)
         GE.set_primary_button_icon_colors(dialog.yesButton, on_accent, dis_fg)
-    # 统一弹窗内全部次要按钮（PushButton / TransparentPushButton）与下拉/搜索框为 8px 圆角风格
+    # 统一弹窗内全部按钮（主按钮 / 次要按钮）与下拉/搜索框为一致圆角与图标配色风格
     for btn in dialog.findChildren(PushButton):
-        if isinstance(btn, PrimaryPushButton) or btn.objectName() == 'dialogClose':
+        if btn.objectName() == 'dialogClose':
+            continue
+        if isinstance(btn, PrimaryPushButton):
+            if btn is dialog.yesButton or getattr(btn, '_custom_primary_style', False):
+                continue
+            setCustomStyleSheet(btn, primary_qss, primary_qss)
+            GE.set_primary_button_icon_colors(btn, on_accent, dis_fg)
             continue
         compact = btn.height() <= 28
         if compact:
@@ -511,13 +523,17 @@ def style_dialog(dialog):
     dialog.vBoxLayout.removeItem(dialog.viewLayout)
     dialog.viewLayout.setParent(None)
     content.setLayout(dialog.viewLayout)
-    scroll = QScrollArea(dialog)
-    scroll.setWidgetResizable(True)
-    scroll.setFrameShape(QScrollArea.NoFrame)
-    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-    scroll.setWidget(content)
-    dialog.content_scroll = scroll
-    dialog.vBoxLayout.insertWidget(0, scroll, 1)
+    if getattr(dialog, 'use_outer_scroll', True):
+        scroll = QScrollArea(dialog)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        dialog.content_scroll = scroll
+        dialog.vBoxLayout.insertWidget(0, scroll, 1)
+    else:
+        dialog.content_scroll = None
+        dialog.vBoxLayout.insertWidget(0, content, 1)
     dialog.vBoxLayout.insertWidget(0, header)
     parent = dialog.parentWidget()
     screen = (parent.screen() if parent else None) or dialog.screen() or QGuiApplication.primaryScreen()
@@ -527,14 +543,17 @@ def style_dialog(dialog):
         available = parent.geometry()
     else:
         available = dialog.geometry()
-    width = max(320, min(dialog.width(), available.width() - 40))
-    dialog.setMinimumWidth(width)
-    dialog.setMinimumHeight(0)
+    pref_w = getattr(dialog, 'preferred_width', 0) or dialog.width()
+    width = max(320, min(pref_w, available.width() - 40))
     height = max(200, min(getattr(dialog, 'preferred_height', 660), available.height() - 48))
     if getattr(dialog, 'resizable', False):
-        dialog.setMaximumWidth(max(width, available.width() - 24))
-        dialog.setMaximumHeight(max(height, available.height() - 32))
+        min_w = min(width, getattr(dialog, 'min_width', width))
+        min_h = min(height, getattr(dialog, 'min_height', 0))
+        dialog.setMinimumSize(max(320, min_w), max(0, min_h))
+        dialog.setMaximumSize(16777215, 16777215)
     else:
+        dialog.setMinimumWidth(width)
+        dialog.setMinimumHeight(0)
         dialog.setMaximumWidth(width)
         dialog.setMaximumHeight(height)
     dialog.resize(width, height)

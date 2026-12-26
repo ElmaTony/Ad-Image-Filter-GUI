@@ -227,6 +227,85 @@ class FolderCompareEngineTests(unittest.TestCase):
             self.assertTrue(raw_bytes.startswith(b"\xef\xbb\xbf"))
             self.assertIn("文件夹汇总", raw_bytes.decode("utf-8-sig"))
 
+    def test_v115_nested_conflict_non_image_empty_disambiguate_preserve_sub_and_protected(self):
+        # 1) 父子嵌套与同名目录检测
+        parent_d = self.root / "ParentAlbum"
+        child_d = parent_d / "SubAlbum"
+        other_d = self.root / "OtherAlbum"
+        child_d.mkdir(parents=True)
+        other_d.mkdir(parents=True)
+        self.assertIsNotNone(fc.find_nested_folder_conflict([str(parent_d)], str(child_d)))
+        self.assertIsNotNone(fc.find_nested_folder_conflict([str(parent_d)], str(parent_d)))
+        self.assertIsNone(fc.find_nested_folder_conflict([str(parent_d)], str(other_d)))
+
+        # 2) 非图片文件检测
+        (other_d / "readme.txt").write_text("hello world", encoding="utf-8")
+        (other_d / "video.mp4").write_bytes(b"0" * 1024)
+        cnt, total_sz = fc.inspect_non_image_files([str(other_d)])
+        self.assertEqual(cnt, 2)
+        self.assertGreaterEqual(total_sz, 1024)
+
+        # 3) 空目录对比得分严格为 0，且空目录拒绝静默删壳
+        empty_a = self.root / "EmptyA"
+        empty_b = self.root / "EmptyB"
+        empty_a.mkdir()
+        empty_b.mkdir()
+        _make_rich_scene(640, 480, 701).save(empty_a / "only.png")
+        rep_empty = fc.compare_folders([str(empty_a), str(empty_b)])
+        s_empty = next(s for s in rep_empty.folders if s.name == "EmptyB")
+        self.assertEqual(s_empty.valid_count, 0)
+        self.assertEqual(s_empty.total_score, 0.0)
+        d_cnt, d_errs, _ = fc.dispose_folders([str(empty_b)], "quarantine", self.root / "q_empty", lambda _: None)
+        self.assertEqual(d_cnt, 0)
+        self.assertTrue(d_errs)
+        self.assertTrue(empty_b.exists())
+
+        # 4) protected_folders 父子防线拦截保留目录或其父/子目录
+        d_cnt_p, d_errs_p, _ = fc.dispose_folders(
+            [str(child_d)], "delete", None, lambda _: None, protected_folders=[str(parent_d)]
+        )
+        self.assertEqual(d_cnt_p, 0)
+        self.assertTrue(any("受保护" in e or "父子" in e or "保留" in e for e in d_errs_p))
+        self.assertTrue(child_d.exists())
+
+        # 5) 同名目录自动附加父目录名消歧 + 独有图按子目录补全 + HTML/MD/CSV 含独有与异常清单
+        dup_a = self.root / "SetOne" / "Photos"
+        dup_b = self.root / "SetTwo" / "Photos"
+        (dup_a / "ch1").mkdir(parents=True)
+        (dup_b / "ch2").mkdir(parents=True)
+        base = _make_rich_scene(800, 600, 811)
+        base.save(dup_a / "ch1" / "01.png")
+        base.resize((400, 300), Image.Resampling.LANCZOS).save(dup_b / "ch2" / "01.jpg", quality=50)
+        uniq = _make_rich_scene(800, 600, 812)
+        uniq.save(dup_b / "ch2" / "bonus.jpg", quality=85)
+        rep_dup = fc.compare_folders([str(dup_a), str(dup_b)])
+        names = [s.name for s in rep_dup.folders]
+        self.assertIn("SetOne/Photos", names)
+        self.assertIn("SetTwo/Photos", names)
+
+        u_recs = rep_dup.unique_by_folder[1]
+        self.assertEqual(len(u_recs), 1)
+        copied, errs = fc.copy_unique_images_to_folder(u_recs, dup_a, preserve_structure=True)
+        self.assertEqual((copied, errs), (1, []))
+        self.assertTrue((dup_a / "ch2" / "bonus.jpg").exists())
+
+        html_out = self.root / "full_v115.html"
+        md_out = self.root / "full_v115.md"
+        fc.export_report_html(rep_dup, html_out)
+        fc.export_report_markdown(rep_dup, md_out)
+        self.assertIn("bonus.jpg", html_out.read_text(encoding="utf-8"))
+        self.assertIn("bonus.jpg", md_out.read_text(encoding="utf-8"))
+
+        # 6) V2 紧凑特征缓存（含 aligned_sharp 与按需高频回写）
+        self.assertEqual(fc.COMPARE_FEATURE_VERSION, 2)
+        with af.Cache(self.root / "cmp_v2.db") as cache:
+            rep_c1 = fc.compare_folders([str(dup_a), str(dup_b)], cache=cache)
+            raw_blobs = cache.conn.execute("SELECT payload FROM compare_features").fetchall()
+            self.assertGreaterEqual(len(raw_blobs), 2)
+            rep_c2 = fc.compare_folders([str(dup_a), str(dup_b)], cache=cache)
+            self.assertEqual(len(rep_c1.matched_groups), len(rep_c2.matched_groups))
+            self.assertEqual(rep_c1.folders[0].total_score, rep_c2.folders[0].total_score)
+
 
 class FolderCompareDialogUITests(unittest.TestCase):
     @classmethod
@@ -332,10 +411,68 @@ class FolderCompareDialogUITests(unittest.TestCase):
             cx, cy = canvas.pane_left._clamp_center(0.0, 0.0, 3.0)
             self.assertGreater(cx, 0.0)
             self.assertLess(cx, 0.5)
+            # 加载后空闲时自动停表，不空转 CPU
+            self.assertTrue(self._pump_until(lambda: not canvas._poll.isActive(), timeout=5))
         finally:
             canvas.stop()
             canvas.close()
             canvas.deleteLater()
+
+    def test_v115_dialog_reject_cleanup_swap_keep_zoom_and_nested_guard(self):
+        from compare_ui import FolderCompareDialog
+        d_parent = self.root / "NestedParent"
+        d_child = d_parent / "NestedChild"
+        d_peer = self.root / "PeerAlbum"
+        d_child.mkdir(parents=True)
+        d_peer.mkdir(parents=True)
+        for i in range(2):
+            im = _make_rich_scene(720, 480, 910 + i * 7)
+            im.save(d_parent / f"p_{i}.png")
+            im.resize((360, 240), Image.Resampling.LANCZOS).save(d_peer / f"p_{i}.jpg", quality=45)
+        # 在 d_parent 中放一对内重复图验证 PK 画布跳转
+        _make_rich_scene(720, 480, 950).save(d_parent / "dup_1.png")
+        _make_rich_scene(720, 480, 950).save(d_parent / "dup_2.png")
+
+        dlg = FolderCompareDialog(self.app, initial_dirs=[str(d_parent)])
+        try:
+            # 1) 不使用外层双滚动条
+            self.assertFalse(getattr(dlg, "use_outer_scroll", True))
+            # 2) 添加父子嵌套目录被拦截
+            dlg.add_folders([str(d_child)])
+            self.assertEqual(len(dlg._folders), 1)
+            # 3) 添加正常同级目录并对比
+            dlg.add_folders([str(d_peer)])
+            self.assertEqual(len(dlg._folders), 2)
+            dlg.show()
+            dlg.start_compare()
+            self.assertTrue(self._pump_until(lambda: dlg._report is not None, timeout=20))
+            # 4) 保持缩放与左右互换
+            dlg.tabs.set_index(1)
+            self.assertTrue(self._pump_until(lambda: dlg.pk_canvas.pane_left._pix is not None, timeout=10))
+            dlg.pk_canvas.cb_keep_zoom.setChecked(True)
+            dlg.pk_canvas.set_zoom(2.5)
+            old_l, old_r = dlg.pk_canvas.cb_left.currentIndex(), dlg.pk_canvas.cb_right.currentIndex()
+            dlg.pk_canvas.btn_swap.click()
+            self.qt.processEvents()
+            self.assertEqual((dlg.pk_canvas.cb_left.currentIndex(), dlg.pk_canvas.cb_right.currentIndex()), (old_r, old_l))
+            self.assertAlmostEqual(dlg.pk_canvas.zoom, 2.5)
+            # 5) 独有/内重复页签双击内重复图跳转 PK 并排对比
+            dlg.tabs.set_index(2)
+            dlg.cb_uniq_kind.setCurrentIndex(2)
+            self.qt.processEvents()
+            self.assertGreaterEqual(dlg.unique_table.rowCount(), 1)
+            dlg._open_unique_item(0, 0)
+            self.qt.processEvents()
+            self.assertEqual(dlg.stack.currentIndex(), 1)
+            self.assertIn("内重复", dlg.pk_canvas.pane_left._title)
+            # 6) reject() 自动清理画布线程与轮询表
+            dlg.reject()
+            self.qt.processEvents()
+            self.assertTrue(dlg.pk_canvas._stopped)
+            self.assertFalse(dlg._poll_timer.isActive())
+        finally:
+            dlg.close()
+            dlg.deleteLater()
 
 
 if __name__ == "__main__":
