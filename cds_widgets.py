@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """Apple 液态玻璃基础交互组件：空状态、真实模糊折射 Toast 与快捷命令面板。"""
+import time
+
 from PySide6.QtCore import Qt, QEvent, QPointF, QPropertyAnimation, QRect, QRectF, QSize, QTimer
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
@@ -49,7 +51,7 @@ class _AutoSyncLabel(QLabel):
 class CDSEmptyState(QWidget):
     def __init__(self, glyph="", title="", desc="", parent=None):
         super().__init__(parent)
-        self.dark = True
+        self.dark = _parent_is_dark(parent)
         self.setAttribute(Qt.WA_StyledBackground, False)
         self._card = QWidget(self)
         self._card.setAttribute(Qt.WA_StyledBackground, False)
@@ -68,43 +70,39 @@ class CDSEmptyState(QWidget):
         self.desc.setWordWrap(True)
         self.desc.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         lay.addWidget(self.desc)
-        self.refresh_theme(True)
+        self.refresh_theme(self.dark)
         self.sync_layout()
 
     def sync_layout(self):
         w, h = self.width(), self.height()
         pad_x, pad_y, gap = 32, 24, 8
         avail_w = max(240, w - 48) if w > 0 else 440
-        content_w = max(220, min(380, avail_w - pad_x * 2))
-        # 以完整内容宽度测量真实换行高度，并预留 4px 安全余量避免末行裁切
-        t_hfw = self.title.heightForWidth(content_w) if self.title.hasHeightForWidth() else self.title.sizeHint().height()
-        t_sh = self.title.sizeHint().height()
-        title_h = max(22, t_hfw, t_sh) + 2
-        d_hfw = self.desc.heightForWidth(content_w) if self.desc.hasHeightForWidth() else self.desc.sizeHint().height()
-        d_sh = self.desc.sizeHint().height()
-        desc_h = max(20, d_hfw, d_sh) + 4
-        # 若两行以内较短，可按单行理想宽度收敛避免卡片过宽空旷
+        max_card_w = max(240, w - 32) if w > 0 else 444
+        content_w = max(176, min(380, min(avail_w, max_card_w) - pad_x * 2))
+        # 先按单行理想宽度收敛（避免过宽空旷），再基于最终卡片宽度反推真实内容宽重算换行高度，防窄窗末行裁切
         fm_t = self.title.fontMetrics()
         fm_d = self.desc.fontMetrics()
         ideal_t = max((fm_t.horizontalAdvance(line) for line in self.title.text().splitlines()), default=0)
         ideal_d = max((fm_d.horizontalAdvance(line) for line in self.desc.text().splitlines()), default=0)
-        ideal_w = max(220, min(content_w, max(ideal_t, ideal_d) + 12))
+        ideal_w = max(176, min(content_w, max(ideal_t, ideal_d) + 12))
+        base_t = self.title.heightForWidth(content_w) if self.title.hasHeightForWidth() else self.title.sizeHint().height()
+        base_d = self.desc.heightForWidth(content_w) if self.desc.hasHeightForWidth() else self.desc.sizeHint().height()
         if ideal_w < content_w:
-            d_hfw_i = self.desc.heightForWidth(ideal_w) if self.desc.hasHeightForWidth() else d_sh
-            t_hfw_i = self.title.heightForWidth(ideal_w) if self.title.hasHeightForWidth() else t_sh
-            if d_hfw_i <= desc_h - 4 and t_hfw_i <= title_h - 2:
+            t_i = self.title.heightForWidth(ideal_w) if self.title.hasHeightForWidth() else base_t
+            d_i = self.desc.heightForWidth(ideal_w) if self.desc.hasHeightForWidth() else base_d
+            if t_i <= base_t and d_i <= base_d:
                 content_w = ideal_w
-            else:
-                # 若收窄会增加换行行数，保留较宽尺寸确保文本舒展完整
-                d_hfw = self.desc.heightForWidth(content_w) if self.desc.hasHeightForWidth() else d_sh
-                desc_h = max(20, d_hfw, d_sh) + 4
+        card_w = min(max_card_w, content_w + pad_x * 2)
+        real_content_w = max(160, card_w - pad_x * 2)
+        t_hfw = self.title.heightForWidth(real_content_w) if self.title.hasHeightForWidth() else self.title.sizeHint().height()
+        d_hfw = self.desc.heightForWidth(real_content_w) if self.desc.hasHeightForWidth() else self.desc.sizeHint().height()
+        title_h = max(22, t_hfw) + 4
+        desc_h = max(20, d_hfw) + 6
         self.title.setFixedHeight(title_h)
         self.desc.setFixedHeight(desc_h)
-        card_w = min(max(240, w - 32) if w > 0 else 444, content_w + pad_x * 2)
         card_h = title_h + desc_h + gap + pad_y * 2
         if h > 0:
             card_h = min(max(88, h - 24), card_h)
-        # 在卡片高度受父窗口限制时同步收紧正文高度，确保子控件不溢出卡片边界
         max_inner_h = max(44, card_h - pad_y * 2 - gap)
         if title_h + desc_h > max_inner_h:
             desc_h = max(20, max_inner_h - title_h)
@@ -167,6 +165,8 @@ class CDSToast(QFrame):
         icon = {"ok": "✓", "warn": "!", "err": "✕"}.get(kind, "✓")
         self.ico = QLabel(icon, self)
         self.ico.setFont(_font(12, bold=True))
+        self.ico.setFixedSize(20, 20)
+        self.ico.setAlignment(Qt.AlignCenter)
         self.lbl = QLabel(text, self)
         self.lbl.setFont(_font(12))
         lay.addWidget(self.ico)
@@ -182,6 +182,7 @@ class CDSToast(QFrame):
         self._anim.setEasingCurve(T.EASE_OUT)
         self._anim.setStartValue(0.0)
         self._anim.setEndValue(1.0)
+        self._anim.finished.connect(self._on_fade_in_done)
         self._anim.start()
         self._dismiss_timer = QTimer(self)
         self._dismiss_timer.setSingleShot(True)
@@ -192,6 +193,15 @@ class CDSToast(QFrame):
         self._backdrop_timer.timeout.connect(self._refresh_backdrop_deferred)
         self.destroyed.connect(self._on_destroyed)
 
+    def _on_fade_in_done(self):
+        # 淡入完成后卸载 QGraphicsOpacityEffect，消除高 DPI 下离屏缓存导致的字体微虚与性能损耗
+        if not self._closing:
+            try:
+                self.setGraphicsEffect(None)
+                self._effect = None
+            except RuntimeError:
+                pass
+
     def _schedule_backdrop(self):
         if not self._closing:
             self._backdrop_timer.start()
@@ -200,6 +210,19 @@ class CDSToast(QFrame):
         if not self._closing:
             self._capture_backdrop()
             self.update()
+
+    def _apply_backdrop_image(self, img):
+        if img is not None and not img.isNull():
+            self._backdrop_pix = GE.blur_and_refract(
+                img,
+                radius=18.0,
+                saturate=1.18,
+                refract_px=2.5,
+                tint=T.c(self.dark, TT.glass_backdrop_tint),
+                corner_radius=10.0,
+            )
+        else:
+            self._backdrop_pix = None
 
     def _capture_backdrop(self):
         host = self.parent()
@@ -211,17 +234,7 @@ class CDSToast(QFrame):
                 self._backdrop_pix = None
                 return
             img = GE.capture_backdrop(host, self.geometry(), hide_widgets=tuple(CDSToast._stack))
-            if not img.isNull():
-                self._backdrop_pix = GE.blur_and_refract(
-                    img,
-                    radius=18.0,
-                    saturate=1.18,
-                    refract_px=2.5,
-                    tint=T.c(self.dark, TT.glass_backdrop_tint),
-                    corner_radius=10.0,
-                )
-            else:
-                self._backdrop_pix = None
+            self._apply_backdrop_image(img)
         except RuntimeError:
             self._backdrop_pix = None
 
@@ -231,24 +244,23 @@ class CDSToast(QFrame):
             p, self.rect(), self.dark,
             radius=10.0,
             fill_color=T.c(self.dark, TT.glass_elevated),
-            top_specular=False,
+            top_specular=True,
             elevated=False,
             backdrop_pix=self._backdrop_pix,
             border_color=T.c(self.dark, TT.border_strong if self.dark else TT.border),
             inset=0.5,
         )
-        # 图标左侧语义发光柔光圆点底衬
+        # 图标左侧语义发光柔光圆点底衬（与 20×20 居中符号严格同心）
         col = {"ok": T.c(self.dark, TT.ok), "warn": T.c(self.dark, TT.warn), "err": T.c(self.dark, TT.danger)}.get(
             self.kind, T.c(self.dark, TT.ok))
         ig = self.ico.geometry()
         if not ig.isEmpty():
             glow = GE.parse_color(col)
-            glow.setAlpha(44 if self.dark else 34)
+            glow.setAlpha(46 if self.dark else 34)
             p.setRenderHint(QPainter.Antialiasing)
             p.setPen(Qt.NoPen)
             p.setBrush(glow)
-            cx, cy = ig.center().x(), ig.center().y()
-            p.drawEllipse(QRectF(cx - 10, cy - 10, 20, 20))
+            p.drawEllipse(QRectF(ig))
 
     def refresh_theme(self, dark: bool, *, capture_backdrop: bool = True):
         self.dark = bool(dark)
@@ -262,7 +274,7 @@ class CDSToast(QFrame):
         self.update()
 
     @classmethod
-    def _layout_stack(cls, host):
+    def _layout_stack(cls, host, *, refresh_backdrop_now: bool = False):
         alive = []
         cleaned = []
         for toast in cls._stack:
@@ -271,7 +283,7 @@ class CDSToast(QFrame):
             except RuntimeError:
                 continue
             cleaned.append(toast)
-            if p is host:
+            if p is host and not toast._closing:
                 alive.append(toast)
         cls._stack = cleaned
         try:
@@ -287,18 +299,53 @@ class CDSToast(QFrame):
                         bottom_safe += bar.height()
                 except RuntimeError:
                     continue
+        top_min = T.TOAST_MARGIN + 48
+        # 低窗口防顶部重叠：根据可用垂直空间动态限定最大同时堆叠条数，超出的最老项提前淡出
+        avail_h = max(46, hh - bottom_safe - top_min)
+        max_slots = max(1, min(4, avail_h // 46))
+        while len(alive) > max_slots:
+            oldest = alive.pop(0)
+            oldest._dismiss_timer.stop()
+            oldest._fade_out()
+        moved = []
         for idx, toast in enumerate(alive):
             max_w = max(120, hw - T.TOAST_MARGIN * 2)
             toast.setMaximumWidth(max_w)
             raw = getattr(toast, "_raw_text", toast.lbl.text())
-            text_budget = max(60, max_w - 58)
+            text_budget = max(60, max_w - 64)
             elided = toast.lbl.fontMetrics().elidedText(raw, Qt.ElideRight, text_budget)
             if toast.lbl.text() != elided:
                 toast.lbl.setText(elided)
             toast.adjustSize()
             x = max(T.TOAST_MARGIN, hw - T.TOAST_MARGIN - toast.width())
             y = hh - bottom_safe - toast.height() - idx * (toast.height() + 8)
-            toast.move(x, max(T.TOAST_MARGIN + 48, y))
+            toast.move(x, max(top_min, y))
+            moved.append(toast)
+        if refresh_backdrop_now and moved:
+            # 共享一次联合区域截屏并切片给堆叠中所有 Toast，避免 N 条 Toast 重复 N 次整窗 render
+            try:
+                if host.isVisible():
+                    union = moved[0].geometry()
+                    for t_item in moved[1:]:
+                        union = union.united(t_item.geometry())
+                    full_img = GE.capture_backdrop(host, union, hide_widgets=tuple(cls._stack))
+                    if not full_img.isNull():
+                        dpr = max(1.0, float(full_img.devicePixelRatio()))
+                        for t_item in moved:
+                            g = t_item.geometry()
+                            sub = full_img.copy(
+                                int(round((g.left() - union.left()) * dpr)),
+                                int(round((g.top() - union.top()) * dpr)),
+                                max(1, int(round(g.width() * dpr))),
+                                max(1, int(round(g.height() * dpr))),
+                            )
+                            sub.setDevicePixelRatio(dpr)
+                            t_item._apply_backdrop_image(sub)
+                            t_item.update()
+                        return
+            except RuntimeError:
+                pass
+        for toast in moved:
             if toast.isVisible():
                 toast._schedule_backdrop()
 
@@ -337,8 +384,7 @@ class CDSToast(QFrame):
             oldest._fade_out()
         t = cls(parent, text, kind)
         cls._stack.append(t)
-        cls._layout_stack(parent)
-        t._capture_backdrop()
+        cls._layout_stack(parent, refresh_backdrop_now=True)
         QFrame.show(t)
         t.raise_()
         t._dismiss_timer.start(T.TOAST_MS)
@@ -350,9 +396,16 @@ class CDSToast(QFrame):
         self._closing = True
         self._backdrop_timer.stop()
         self._anim.stop()
+        cur_op = 1.0
+        if self._effect is None:
+            self._effect = QGraphicsOpacityEffect(self)
+            self._effect.setOpacity(1.0)
+            self.setGraphicsEffect(self._effect)
+        else:
+            cur_op = float(self._effect.opacity())
         self._out_anim = QPropertyAnimation(self._effect, b"opacity", self)
         self._out_anim.setDuration(T.DUR_BASE)
-        self._out_anim.setStartValue(self._effect.opacity())
+        self._out_anim.setStartValue(cur_op)
         self._out_anim.setEndValue(0.0)
         self._out_anim.finished.connect(self._done)
         self._out_anim.start()
@@ -444,11 +497,16 @@ class CDSCommandPalette(QWidget):
         self._prev_focus = QApplication.focusWidget()
         self._running_command = False
         self._restored_focus = False
+        self._last_glow_ts = 0.0
+        self._backdrop_debounce = QTimer(self)
+        self._backdrop_debounce.setSingleShot(True)
+        self._backdrop_debounce.setInterval(80)
+        self._backdrop_debounce.timeout.connect(self._refresh_backdrop_debounced)
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.setMouseTracking(True)
         self.setWindowFlags(Qt.Widget)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 15, 16, 12)
+        lay.setContentsMargins(20, 19, 20, 16)
         lay.setSpacing(10)
         header = QHBoxLayout()
         self._title_lbl = QLabel('快捷命令', self)
@@ -482,6 +540,7 @@ class CDSCommandPalette(QWidget):
         lay.addWidget(self.list)
         hint = QLabel('↑ ↓ 选择    Enter 或单击执行    Esc 关闭', self)
         hint.setObjectName('commandHint')
+        self._hint_lbl = hint
         lay.addWidget(hint)
         self._escape = QShortcut(QKeySequence('Esc'), self)
         self._escape.setContext(Qt.WidgetWithChildrenShortcut)
@@ -498,16 +557,21 @@ class CDSCommandPalette(QWidget):
         self.reposition(parent)
         self.edit.setFocus()
 
+    def _refresh_backdrop_debounced(self):
+        if self.isVisible():
+            self._capture_backdrop()
+            self.update()
+
     def _capture_backdrop(self):
         host = getattr(self, "_host", None)
         if host is None:
             self._backdrop_pix = None
             return
         try:
-            if not host.isVisible() or self.width() <= 8 or self.height() <= 8:
+            if not host.isVisible() or self.width() <= 16 or self.height() <= 16:
                 self._backdrop_pix = None
                 return
-            img = GE.capture_backdrop(host, self.geometry(), hide_widgets=(self,))
+            img = GE.capture_backdrop(host, self.geometry().adjusted(4, 4, -4, -4), hide_widgets=(self,))
             if not img.isNull():
                 self._backdrop_pix = GE.blur_and_refract(
                     img,
@@ -522,11 +586,6 @@ class CDSCommandPalette(QWidget):
         except RuntimeError:
             self._backdrop_pix = None
 
-    def mouseMoveEvent(self, event):
-        self._cursor_pos = event.position()
-        self.update()
-        super().mouseMoveEvent(event)
-
     def leaveEvent(self, event):
         if self._cursor_pos is not None:
             self._cursor_pos = None
@@ -535,8 +594,16 @@ class CDSCommandPalette(QWidget):
 
     def paintEvent(self, _event):
         p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rf = QRectF(self.rect()).adjusted(4.0, 4.0, -4.0, -4.0)
+        # 在内缩 4px 安全区内绘制两层克制浮层微影，拉开与背后主工作台的景深且零硬边裁切
+        p.setPen(Qt.NoPen)
+        for spread, dy, alpha in ((3.5, 2.0, 18 if self.dark else 12), (1.8, 1.0, 22 if self.dark else 10)):
+            p.setBrush(QColor(0, 0, 0, alpha))
+            sr = rf.adjusted(-spread, -spread + dy, spread, spread + dy)
+            p.drawRoundedRect(sr, float(T.R_XL) + spread * 0.5, float(T.R_XL) + spread * 0.5)
         GE.paint_glass_surface(
-            p, self.rect(), self.dark,
+            p, rf, self.dark,
             radius=float(T.R_XL),
             fill_color=T.c(self.dark, TT.glass_elevated),
             top_specular=True,
@@ -544,14 +611,15 @@ class CDSCommandPalette(QWidget):
             cursor_pos=self._cursor_pos,
             accent_rgb=T.accent_rgb(self.dark),
             backdrop_pix=self._backdrop_pix,
-            inset=1.0,
+            inset=0.0,
         )
-        # 底部提示区微细分隔线，增强面板三段空间层次
-        if self.height() > 100:
+        # 基于提示标签实际位置绘制底部提示区微细分隔线，不随字号/DPI 漂移
+        if self.height() > 100 and hasattr(self, "_hint_lbl"):
             sep = GE.parse_color(T.c(self.dark, TT.border_soft))
             p.setPen(QPen(sep, 1.0))
-            y_sep = self.height() - 34
-            p.drawLine(18, y_sep, self.width() - 18, y_sep)
+            y_sep = self._hint_lbl.geometry().top() - 5
+            if y_sep > 40:
+                p.drawLine(22, y_sep, self.width() - 22, y_sep)
 
     def _remove_app_filter(self, *_args):
         if getattr(self, "_app_filter_installed", False):
@@ -601,26 +669,30 @@ class CDSCommandPalette(QWidget):
         super().hideEvent(event)
 
     def closeEvent(self, event):
+        self._backdrop_debounce.stop()
         self._remove_app_filter()
         self._restore_host_focus()
         self._backdrop_pix = None
+        self._prev_focus = None
+        self.cmds = []
         self._host = None
         super().closeEvent(event)
 
     def reposition(self, parent):
         if parent is None:
-            self.resize(560, 440)
+            self.resize(568, 448)
             return
-        w = max(280, min(560, parent.width() - 32))
-        top_margin = min(96, max(44, (parent.height() - 260) // 4))
-        h = max(220, min(440, parent.height() - top_margin - 20))
+        w = max(288, min(568, parent.width() - 24))
+        top_margin = min(92, max(40, (parent.height() - 260) // 4))
+        h = max(228, min(448, parent.height() - top_margin - 16))
         self.resize(w, h)
-        x = max(16, (parent.width() - w) // 2)
-        y = max(44, min(top_margin, parent.height() - h - 16))
+        x = max(12, (parent.width() - w) // 2)
+        y = max(40, min(top_margin, parent.height() - h - 12))
         self.move(x, y)
         if self.isVisible():
-            self._capture_backdrop()
+            self._backdrop_pix = None
             self.update()
+            self._backdrop_debounce.start()
 
     def refresh_theme(self, dark: bool, *, capture_backdrop: bool = True):
         self.dark = dark
@@ -765,9 +837,13 @@ class CDSCommandPalette(QWidget):
         if event.type() == QEvent.MouseMove and self.isVisible() and isinstance(watched, QWidget):
             try:
                 if watched is self or self.isAncestorOf(watched):
-                    pt = watched.mapTo(self, event.position().toPoint())
-                    self._cursor_pos = QPointF(pt)
-                    self.update()
+                    now = time.monotonic()
+                    if now - self._last_glow_ts >= 0.030:
+                        pt = QPointF(watched.mapTo(self, event.position().toPoint()))
+                        if self._cursor_pos is None or abs(self._cursor_pos.x() - pt.x()) >= 2.0 or abs(self._cursor_pos.y() - pt.y()) >= 2.0:
+                            self._last_glow_ts = now
+                            self._cursor_pos = pt
+                            self.update()
             except RuntimeError:
                 pass
             return False

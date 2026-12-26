@@ -351,6 +351,53 @@ class DisplayReviewTests(unittest.TestCase):
             self.wait(lambda: bool(results))
             self.assertEqual([result[1] for result in results], ['99'])
 
+    def test_v116_prune_deleted_paths_and_glass_helpers(self):
+        import glass_engine as GE
+        from PySide6.QtCore import Qt
+        p1 = str(self.root / 'a.jpg')
+        p2 = str(self.root / 'b.jpg')
+        self.app.items = [
+            {'path': p1, 'verdict': 'ad', 'score': 10.0, 'reasons': []},
+            {'path': p2, 'verdict': 'suspect', 'score': 4.0, 'reasons': []},
+        ]
+        self.app._rebuild_item_index()
+        self.app.model.checked.update({p1, p2})
+        self.app.checked = self.app.model.checked
+        self.app.prune_deleted_paths([p1])
+        self.assertEqual([it['path'] for it in self.app.items], [p2])
+        self.assertIs(self.app.checked, self.app.model.checked)
+        self.assertEqual(self.app.checked, {p2})
+
+        menu = GE.create_glass_menu(self.app, True)
+        self.assertTrue(menu.testAttribute(Qt.WA_TranslucentBackground))
+        self.assertIn('QToolTip', GE.glass_tooltip_qss(True))
+        menu.deleteLater()
+
+        self.assertEqual(self.app._fade_top.height(), 28)
+        self.assertEqual(self.app._fade_bottom.height(), 28)
+
+    def test_v116_bright_stroke_mask_lut_and_history_corrupt_backup(self):
+        import numpy as np
+        # 验证 _bright_stroke_mask 的 1D LUT 与 Pillow convert('HSV') 后 (V>=185)&(S<=70) 全 256×256 精确等价
+        v_grid = np.repeat(np.arange(256, dtype=np.uint8)[:, None], 256, axis=1)
+        m_grid = np.repeat(np.arange(256, dtype=np.uint8)[None, :], 256, axis=0)
+        vmin_expected = np.minimum(v_grid, m_grid)
+        rgb = np.stack([v_grid, vmin_expected, vmin_expected], axis=-1)
+        mask, vmax, vmin = af._bright_stroke_mask(rgb, 185)
+        hsv = np.asarray(Image.fromarray(rgb).convert('HSV'))
+        ref = (hsv[:, :, 2] >= 185) & (hsv[:, :, 1] <= 70)
+        self.assertTrue(np.array_equal(mask, ref))
+
+        # 损坏的 history JSON：只读 load_history 安全返回空，追加写入时自动归档为 .corrupt.* 备份并正常落盘新记录
+        af.HISTORY_PATH.write_text('{broken json', encoding='utf-8')
+        self.assertEqual(af.load_history(), [])
+        af.append_history({'id': 'rec-1', 'time': '2026-12-26 18:00:00', 'roots': ['demo'], 'total': 1, 'hits': 0})
+        backups = list(self.root.glob('*.corrupt.*'))
+        self.assertTrue(backups)
+        reloaded = af.load_history()
+        self.assertEqual(len(reloaded), 1)
+        self.assertEqual(reloaded[0]['id'], 'rec-1')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

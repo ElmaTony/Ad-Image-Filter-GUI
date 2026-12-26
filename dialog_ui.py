@@ -6,7 +6,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
 
-from PySide6.QtCore import QRectF, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QGuiApplication, QImage,
                            QKeySequence, QLinearGradient, QPainter, QPainterPath,
                            QPen, QPixmap, QShortcut)
@@ -61,10 +61,62 @@ def _rounded_app_pixmap(size: int = 56, radius: int = 13, dpr: float = 0.0) -> Q
 
 
 class DialogHeader(QFrame):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._press_gpos: QPoint | None = None
+        self._drag_origin: QPoint | None = None
+        self._dragging = False
+
+    def mouseDoubleClickEvent(self, event):
+        win = self.window()
+        if event.button() == Qt.LeftButton and getattr(win, 'resizable', False):
+            if hasattr(win, '_toggle_maximize'):
+                win._toggle_maximize()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and self.window().windowHandle():
-            self.window().windowHandle().startSystemMove()
+        if event.button() == Qt.LeftButton:
+            win = self.window()
+            # 靠近窗口边缘 6px 时交给顶层窗口做缩放，避免阻断顶边缩放手势
+            if getattr(win, 'resizable', False) and not win.isMaximized():
+                if hasattr(win, '_hit_resize_edges'):
+                    pt_w = self.mapTo(win, event.position().toPoint())
+                    edges = win._hit_resize_edges(pt_w)
+                    if edges and win.windowHandle() and win.windowHandle().startSystemResize(edges):
+                        event.accept()
+                        return
+            self._press_gpos = event.globalPosition().toPoint()
+            self._drag_origin = win.frameGeometry().topLeft()
+            self._dragging = False
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._press_gpos is not None and (event.buttons() & Qt.LeftButton):
+            cur = event.globalPosition().toPoint()
+            if not self._dragging and (cur - self._press_gpos).manhattanLength() >= 4:
+                self._dragging = True
+                win = self.window()
+                if win.isMaximized() and hasattr(win, '_toggle_maximize'):
+                    win._toggle_maximize()
+                    self._drag_origin = win.frameGeometry().topLeft()
+                if win.windowHandle() and win.windowHandle().startSystemMove():
+                    self._press_gpos = None
+                    self._dragging = False
+                    event.accept()
+                    return
+            if self._dragging and self._drag_origin is not None:
+                self.window().move(self._drag_origin + (cur - self._press_gpos))
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._press_gpos = None
+        self._drag_origin = None
+        self._dragging = False
+        super().mouseReleaseEvent(event)
 
 
 class _GlassCardFrame(QFrame):
@@ -125,10 +177,94 @@ class WorkbenchDialog(QDialog):
         self.cancelButton.clicked.connect(self.reject)
         self.yesButton.clicked.connect(self._confirm)
         self._centered_once = False
-        self.finished.connect(self._cleanup_toasts)
+        self._deregistered = False
+        self._in_theme_refresh = False
+        self._edge_margin = 6
+        self.setMouseTracking(True)
+        self.finished.connect(self._on_finished_cleanup)
         self._escape = QShortcut(QKeySequence('Esc'), self)
         self._escape.setContext(Qt.WidgetWithChildrenShortcut)
         self._escape.activated.connect(self._on_escape)
+
+    def _hit_resize_edges(self, pos: QPoint):
+        if not getattr(self, 'resizable', False) or self.isMaximized():
+            return Qt.Edges()
+        m = self._edge_margin
+        w, h = self.width(), self.height()
+        edges = Qt.Edges()
+        if pos.x() <= m:
+            edges |= Qt.LeftEdge
+        elif pos.x() >= w - m:
+            edges |= Qt.RightEdge
+        if pos.y() <= m:
+            edges |= Qt.TopEdge
+        elif pos.y() >= h - m:
+            edges |= Qt.BottomEdge
+        return edges
+
+    @staticmethod
+    def _cursor_for_edges(edges):
+        left = bool(edges & Qt.LeftEdge)
+        right = bool(edges & Qt.RightEdge)
+        top = bool(edges & Qt.TopEdge)
+        bottom = bool(edges & Qt.BottomEdge)
+        if (left and top) or (right and bottom):
+            return Qt.SizeFDiagCursor
+        if (right and top) or (left and bottom):
+            return Qt.SizeBDiagCursor
+        if left or right:
+            return Qt.SizeHorCursor
+        if top or bottom:
+            return Qt.SizeVerCursor
+        return Qt.ArrowCursor
+
+    def _toggle_maximize(self):
+        if not getattr(self, 'resizable', False):
+            return
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def _sync_maximized_chrome(self):
+        is_max = self.isMaximized()
+        for part_name in ('_header_frame', 'footer'):
+            part = getattr(self, part_name, None)
+            if part is not None:
+                part.setProperty('maximized', 'true' if is_max else 'false')
+                st = part.style()
+                if st is not None:
+                    st.unpolish(part)
+                    st.polish(part)
+        max_btn = getattr(self, 'maxButton', None)
+        if max_btn is not None:
+            max_btn.setText('❐' if is_max else '□')
+            max_btn.setToolTip('还原窗口' if is_max else '最大化窗口')
+        self.update()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange:
+            self._sync_maximized_chrome()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and getattr(self, 'resizable', False) and not self.isMaximized():
+            edges = self._hit_resize_edges(event.position().toPoint())
+            if edges and self.windowHandle() and self.windowHandle().startSystemResize(edges):
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if getattr(self, 'resizable', False) and not self.isMaximized():
+            edges = self._hit_resize_edges(event.position().toPoint())
+            self.setCursor(self._cursor_for_edges(edges) if edges else Qt.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if getattr(self, 'resizable', False):
+            self.unsetCursor()
+        super().leaveEvent(event)
 
     def paintEvent(self, _event):
         dark = isDarkTheme()
@@ -137,7 +273,7 @@ class WorkbenchDialog(QDialog):
         rf = QRectF(self.rect())
         if rf.width() <= 2 or rf.height() <= 2:
             return
-        # 透明圆角无边框弹窗：最大化时铺满屏幕直角显示，常态使用 12px 抗锯齿圆角裁剪绘制干净实底画布与 1px 外框
+        # 透明圆角无边框弹窗：最大化铺满直角，常态 12px 抗锯齿圆角与柔和实底天光过渡（免冗余全窗光网缓存）
         is_max = self.isMaximized()
         rad = 0.0 if is_max else 12.0
         inner = rf if is_max else rf.adjusted(0.5, 0.5, -0.5, -0.5)
@@ -148,10 +284,19 @@ class WorkbenchDialog(QDialog):
             clip.addRect(inner)
         p.save()
         p.setClipPath(clip)
-        GE.paint_ambient_canvas(p, rf, dark)
         base_col = GE.parse_color(T.c(dark, T.T.surface0 if not dark else T.T.root_bg))
-        base_col.setAlpha(246 if not dark else 244)
+        base_col.setAlpha(252 if not dark else 250)
         p.fillRect(rf, base_col)
+        sheen = QLinearGradient(0, 0, 0, rf.height())
+        if dark:
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 10))
+            sheen.setColorAt(0.28, QColor(255, 255, 255, 2))
+            sheen.setColorAt(1.0, QColor(0, 0, 0, 12))
+        else:
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 42))
+            sheen.setColorAt(0.35, QColor(255, 255, 255, 8))
+            sheen.setColorAt(1.0, QColor(0, 0, 0, 4))
+        p.fillRect(rf, QBrush(sheen))
         p.restore()
         if not is_max:
             rim = GE.parse_color(T.c(dark, T.T.border_strong if dark else T.T.border))
@@ -216,6 +361,12 @@ class WorkbenchDialog(QDialog):
     def validate(self):
         return True
 
+    def _on_finished_cleanup(self, *_args):
+        self._cleanup_toasts()
+        if not getattr(self, '_deregistered', False):
+            self._deregistered = True
+            GE.deregister_qfluent_tree(self)
+
     def _cleanup_toasts(self, *_args):
         try:
             from cds_widgets import CDSToast
@@ -232,7 +383,7 @@ class WorkbenchDialog(QDialog):
             pass
 
     def closeEvent(self, event):
-        self._cleanup_toasts()
+        self._on_finished_cleanup()
         super().closeEvent(event)
 
     def showEvent(self, event):
@@ -367,6 +518,7 @@ def refresh_dialog_theme(dialog):
     table_hdr_bg = 'rgba(255,255,255,0.05)' if dark else 'rgba(248,246,242,0.90)'
     table_sel_bg = c(T.T.clay_fill)
     menu_qss = GE.glass_menu_qss(dark)
+    tip_qss = GE.glass_tooltip_qss(dark)
     dialog.setStyleSheet(
         f'QDialog#dialogWindow {{ background:transparent; border:none; }}'
         f'QLabel {{ color:{text}; font-family:"Microsoft YaHei UI"; background:transparent; }}'
@@ -376,14 +528,21 @@ def refresh_dialog_theme(dialog):
         f'QFrame#settingsSection {{ background:transparent; border:none; }}'
         f'QFrame#dialogHeader {{ background:{glass_bar}; border-bottom:1px solid {border}; margin:1px 1px 0 1px;'
         f' border-top-left-radius:11px; border-top-right-radius:11px; }}'
+        f'QFrame#dialogHeader[maximized="true"] {{ margin:0; border-top-left-radius:0; border-top-right-radius:0; }}'
         f'QFrame#dialogFooter {{ background:{glass_bar}; border-top:1px solid {border}; margin:0 1px 1px 1px;'
         f' border-bottom-left-radius:11px; border-bottom-right-radius:11px; }}'
+        f'QFrame#dialogFooter[maximized="true"] {{ margin:0; border-bottom-left-radius:0; border-bottom-right-radius:0; }}'
+        f'QListWidget {{ background:{glass_card}; border:1px solid {border}; border-radius:10px; padding:4px; color:{text}; outline:none; }}'
+        f'QListWidget::item {{ padding:6px 10px; border-radius:6px; margin:1px 0; }}'
+        f'QListWidget::item:hover {{ background:{c(T.T.hover)}; }}'
+        f'QListWidget::item:selected {{ background:{c(T.T.clay_fill)}; color:{accent}; font-weight:600; }}'
         f'QListWidget#dialogNavigation {{ background:{glass_card}; border:1px solid {border}; border-radius:12px; padding:6px; color:{text}; outline:none; }}'
         f'QListWidget#dialogNavigation::item {{ padding:10px 10px; border-radius:8px; margin:2px 0; }}'
         f'QListWidget#dialogNavigation::item:hover {{ background:{c(T.T.hover)}; }}'
         f'QListWidget#dialogNavigation::item:selected {{ background:{c(T.T.clay_fill)}; color:{accent}; font-weight:600; border:1px solid {border_clay}; }}'
-        f'QPushButton#dialogClose {{ background:transparent; border:1px solid transparent; border-radius:8px; color:{muted}; font-size:20px; outline:none; }}'
-        f'QPushButton#dialogClose:hover {{ background:{c(T.T.hover)}; border-color:{border}; color:{text}; }}'
+        f'QPushButton#dialogClose, QPushButton#dialogMax {{ background:transparent; border:1px solid transparent; border-radius:8px; color:{muted}; font-size:18px; outline:none; }}'
+        f'QPushButton#dialogClose {{ font-size:20px; }}'
+        f'QPushButton#dialogClose:hover, QPushButton#dialogMax:hover {{ background:{c(T.T.hover)}; border-color:{border}; color:{text}; }}'
         f'QTableWidget {{ background:{glass_card}; alternate-background-color:{c(T.T.seg_track)}; color:{text};'
         f' border:1px solid {border}; border-radius:10px; outline:none; gridline-color:transparent; }}'
         f'QTableWidget::item {{ padding:4px 8px; border:none; }}'
@@ -395,10 +554,12 @@ def refresh_dialog_theme(dialog):
         f' border:1px solid {border};'
         f' border-radius:8px; padding:6px 10px; selection-background-color:{accent}; }}'
         f'QLineEdit:focus {{ border:1px solid {accent}; background:{c(T.T.surface2)}; }}'
+        f'QLineEdit:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{c(T.T.border_soft)}; }}'
         f'QSpinBox, QDoubleSpinBox {{ background:{glass_input}; color:{text};'
         f' border:1px solid {border};'
         f' border-radius:8px; min-height:20px; padding:5px 24px 5px 10px; }}'
         f'QSpinBox:focus, QDoubleSpinBox:focus {{ border:1px solid {accent}; background:{c(T.T.surface2)}; }}'
+        f'QSpinBox:disabled, QDoubleSpinBox:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{c(T.T.border_soft)}; }}'
         f'QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-origin:border; subcontrol-position:top right;'
         f' width:22px; border-left:1px solid {border}; border-bottom:1px solid {c(T.T.border_soft)}; border-top-right-radius:7px; background:{spin_btn_bg}; }}'
         f'QSpinBox::down-button, QDoubleSpinBox::down-button {{ subcontrol-origin:border; subcontrol-position:bottom right;'
@@ -418,7 +579,7 @@ def refresh_dialog_theme(dialog):
         f'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,'
         f'QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,'
         f'QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background:none; height:0px; width:0px; }}'
-        f'{menu_qss}'
+        f'{menu_qss}{tip_qss}'
     )
     primary_qss = (
         f'PrimaryPushButton {{ background:{accent};'
@@ -463,7 +624,7 @@ def refresh_dialog_theme(dialog):
             setCustomStyleSheet(btn, primary_qss, primary_qss)
             GE.set_primary_button_icon_colors(btn, on_accent, dis_fg)
             continue
-        compact = btn.height() <= 28
+        compact = (btn.maximumHeight() <= 28) or (btn.height() <= 28 and btn.isVisible())
         if compact:
             cls_name = 'TransparentPushButton' if isinstance(btn, TransparentPushButton) else 'PushButton'
             c_push = (
@@ -479,8 +640,12 @@ def refresh_dialog_theme(dialog):
         setCustomStyleSheet(btn, qss, qss)
     for w in dialog.findChildren(ComboBox) + dialog.findChildren(SearchLineEdit):
         setCustomStyleSheet(w, inp_qss, inp_qss)
-    if hasattr(dialog, 'refresh_custom_theme'):
-        dialog.refresh_custom_theme()
+    if hasattr(dialog, 'refresh_custom_theme') and not getattr(dialog, '_in_theme_refresh', False):
+        dialog._in_theme_refresh = True
+        try:
+            dialog.refresh_custom_theme()
+        finally:
+            dialog._in_theme_refresh = False
     dialog.update()
 
 
@@ -495,8 +660,10 @@ def style_dialog(dialog):
     dialog.setWindowTitle(title.text())
     header = DialogHeader(dialog)
     header.setObjectName('dialogHeader')
+    dialog._header_frame = header
     row = QHBoxLayout(header)
     row.setContentsMargins(24, 16, 18, 16)
+    row.setSpacing(6)
     words = QVBoxLayout()
     words.setSpacing(5)
     words.addWidget(title)
@@ -507,6 +674,17 @@ def style_dialog(dialog):
         subtitle.setWordWrap(True)
         words.addWidget(subtitle)
     row.addLayout(words, 1)
+    if getattr(dialog, 'resizable', False):
+        dialog.maxButton = QPushButton('□', header)
+        dialog.maxButton.setObjectName('dialogMax')
+        dialog.maxButton.setAccessibleName('最大化或还原窗口')
+        dialog.maxButton.setToolTip('最大化窗口')
+        dialog.maxButton.setCursor(Qt.PointingHandCursor)
+        dialog.maxButton.setFixedSize(32, 32)
+        dialog.maxButton.setAutoDefault(False)
+        dialog.maxButton.setDefault(False)
+        dialog.maxButton.clicked.connect(dialog._toggle_maximize)
+        row.addWidget(dialog.maxButton, 0, Qt.AlignTop)
     dialog.closeButton = QPushButton('×', header)
     dialog.closeButton.setObjectName('dialogClose')
     dialog.closeButton.setAccessibleName('关闭窗口')
@@ -586,7 +764,8 @@ class AboutDialog(WorkbenchDialog):
 
         self.icon_label = QLabel(hero)
         self.icon_label.setFixedSize(56, 56)
-        self.icon_label.setPixmap(_rounded_app_pixmap(56, 13, self.devicePixelRatioF()))
+        self._icon_dpr = 0.0
+        self._refresh_app_icon()
         hero_row.addWidget(self.icon_label, 0, Qt.AlignTop)
 
         brand_col = QVBoxLayout()
@@ -742,6 +921,21 @@ class AboutDialog(WorkbenchDialog):
         self.finished.connect(self._update_timer.stop)
         self.finished.connect(self._copy_reset_timer.stop)
 
+    def _refresh_app_icon(self):
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        if abs(dpr - getattr(self, '_icon_dpr', 0.0)) > 0.05:
+            self._icon_dpr = dpr
+            self.icon_label.setPixmap(_rounded_app_pixmap(56, 13, dpr))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._refresh_app_icon()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.ScreenChangeInternal, QEvent.DevicePixelRatioChange):
+            self._refresh_app_icon()
+
     def refresh_custom_theme(self):
         dark = isDarkTheme()
         c = lambda tok: T.c(dark, tok)
@@ -893,26 +1087,29 @@ class NoticeDialog(WorkbenchDialog):
         self.viewLayout.addStretch()
         self.yesButton.setText('继续' if confirmation else '知道了')
         self.cancelButton.setVisible(confirmation)
-        is_danger = confirmation and any(word in title for word in ('删除', '危险'))
-        if not is_danger:
+        self._is_danger = confirmation and any(word in title for word in ('删除', '危险'))
+        if not self._is_danger:
             self._enter_confirms = True
             self.yesButton.setDefault(True)
-        if is_danger:
+        if self._is_danger:
             self._custom_yes_style = True
-            dark = isDarkTheme()
-            danger = T.c(dark, T.T.danger)
-            d_col = GE.parse_color(danger)
-            danger_top = d_col.lighter(114).name()
-            dis_bg = 'rgba(255,255,255,0.05)' if dark else 'rgba(28,24,20,0.05)'
-            dis_fg = 'rgba(255,255,255,0.32)' if dark else 'rgba(28,24,20,0.34)'
-            danger_qss = (
-                f'PrimaryPushButton {{ background:{danger};'
-                f' color:#ffffff; border:1px solid {danger};'
-                f' border-radius:8px; padding:5px 16px; font-weight:600; outline:none; }}'
-                f'PrimaryPushButton:hover {{ background:{danger_top}; border-color:{danger_top}; }}'
-                f'PrimaryPushButton:pressed {{ background:{danger}; border-color:{danger}; }}'
-                f'PrimaryPushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{T.c(dark, T.T.border)}; }}'
-            )
-            setCustomStyleSheet(self.yesButton, danger_qss, danger_qss)
-            GE.set_primary_button_icon_colors(self.yesButton, '#ffffff', dis_fg)
         style_dialog(self)
+
+    def refresh_custom_theme(self):
+        if not getattr(self, '_is_danger', False):
+            return
+        dark = isDarkTheme()
+        danger = T.c(dark, T.T.danger_solid)
+        danger_hov = T.c(dark, T.T.danger_solid_hover)
+        dis_bg = 'rgba(255,255,255,0.05)' if dark else 'rgba(28,24,20,0.05)'
+        dis_fg = 'rgba(255,255,255,0.32)' if dark else 'rgba(28,24,20,0.34)'
+        danger_qss = (
+            f'PrimaryPushButton {{ background:{danger};'
+            f' color:#ffffff; border:1px solid {danger};'
+            f' border-radius:8px; padding:5px 16px; font-weight:600; outline:none; }}'
+            f'PrimaryPushButton:hover {{ background:{danger_hov}; border-color:{danger_hov}; }}'
+            f'PrimaryPushButton:pressed {{ background:{danger}; border-color:{danger}; }}'
+            f'PrimaryPushButton:disabled {{ background:{dis_bg}; color:{dis_fg}; border-color:{T.c(dark, T.T.border)}; }}'
+        )
+        setCustomStyleSheet(self.yesButton, danger_qss, danger_qss)
+        GE.set_primary_button_icon_colors(self.yesButton, '#ffffff', dis_fg)

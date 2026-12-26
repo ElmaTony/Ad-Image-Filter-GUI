@@ -45,11 +45,9 @@ class _GlassTrackIndicator(QWidget):
         # 语义分类选中态叠加柔和透明语义底染，保证文字高对比度
         if self._role not in ('gray', 'clay', ''):
             _, fill, edge = T.sem(dark, self._role)
-            bg_col = QColor(fill) if False else GE.parse_color(fill)
+            tint = GE.parse_color(fill)
             if not dark:
                 # 浅色轨道上以纯白为衬底再叠语义色，清晰通透不显灰脏
-                bg_col = QColor(255, 255, 255, 245)
-                tint = GE.parse_color(fill)
                 a = tint.alphaF()
                 bg_col = QColor(
                     int(round(255 * (1 - a) + tint.red() * a)),
@@ -57,7 +55,6 @@ class _GlassTrackIndicator(QWidget):
                     int(round(255 * (1 - a) + tint.blue() * a)),
                 )
             else:
-                tint = GE.parse_color(fill)
                 a = min(0.85, tint.alphaF() * 1.15)
                 bg_col = QColor(
                     int(round(base.red() * (1 - a) + tint.red() * a)),
@@ -72,6 +69,14 @@ class _GlassTrackIndicator(QWidget):
         p.setPen(QPen(border_col, 1.0))
         p.setBrush(bg_col)
         p.drawRoundedRect(pill_rect, rad, rad)
+        # 顶部 1px 细腻内高光线，增强滑动玻璃块触感
+        if pill_rect.width() > 16:
+            spec = QColor(255, 255, 255, 36 if dark else 150)
+            p.setPen(QPen(spec, 1.0))
+            p.drawLine(
+                pill_rect.left() + rad, pill_rect.top() + 1.0,
+                pill_rect.right() - rad, pill_rect.top() + 1.0,
+            )
 
 
 class ReviewCategories(QWidget):
@@ -120,6 +125,7 @@ class ReviewCategories(QWidget):
 
     def refresh_theme(self):
         self._rendered = None
+        self._style_key = None
         self.update_counts(self.counts, animate=False)
         self.update()
 
@@ -202,32 +208,37 @@ class ReviewCategories(QWidget):
         if key == self._rendered:
             return
         self._rendered = key
-        accent = T.c(dark, T.T.clay)
-        self.setStyleSheet('#categoryTrack { background: transparent; border: none; }')
-        # 切换为非独占模式以便在「查看已选」态真正取消所有分类按钮的 checked 状态
-        self.group.setExclusive(False)
+        style_key = (cur_idx, dark, T.get_palette(), selected_only)
+        need_style = (getattr(self, '_style_key', None) != style_key)
+        self._style_key = style_key
+        if need_style:
+            self.setStyleSheet('#categoryTrack { background: transparent; border: none; }')
+            # 切换为非独占模式以便在「查看已选」态真正取消所有分类按钮的 checked 状态
+            self.group.setExclusive(False)
         for index, (label, role, count, button) in enumerate(zip(self.LABELS, self.ROLES, counts, self.buttons)):
-            active = (not selected_only) and (cur_idx == index)
-            button.setChecked(active)
             button.setText(f'{label} {count}')
             button.setAccessibleName(f'{label}，{count} 张')
             button.setToolTip(f'{label}：{count} 张；正常图片不进入待审列表')
-            fg, fill, _ = T.sem(dark, role)
-            if active:
-                active_fg = T.c(dark, T.T.text) if index == 0 else fg
-                button.setStyleSheet(
-                    f'QPushButton {{ color:{active_fg}; background:transparent;'
-                    f' border:none; outline:none;'
-                    f' border-radius:6px; padding:0 10px; font-size:12px; font-weight:600; }}')
-            else:
-                text_idle = T.c(dark, T.T.text_2) if index == 0 else fg
-                button.setStyleSheet(
-                    f'QPushButton {{ color:{text_idle}; background:transparent;'
-                    f' border:none; outline:none;'
-                    f' border-radius:6px; padding:0 10px; font-size:12px; font-weight:400; }}'
-                    f'QPushButton:hover {{ background:{fill}; color:{fg}; }}')
-        self.group.setExclusive(not selected_only)
-        self._position_indicator(animate=animate and not selected_only)
+            if need_style:
+                active = (not selected_only) and (cur_idx == index)
+                button.setChecked(active)
+                fg, fill, _ = T.sem(dark, role)
+                if active:
+                    active_fg = T.c(dark, T.T.text) if index == 0 else fg
+                    button.setStyleSheet(
+                        f'QPushButton {{ color:{active_fg}; background:transparent;'
+                        f' border:none; outline:none;'
+                        f' border-radius:6px; padding:0 10px; font-size:12px; font-weight:600; }}')
+                else:
+                    text_idle = T.c(dark, T.T.text_2) if index == 0 else fg
+                    button.setStyleSheet(
+                        f'QPushButton {{ color:{text_idle}; background:transparent;'
+                        f' border:none; outline:none;'
+                        f' border-radius:6px; padding:0 10px; font-size:12px; font-weight:400; }}'
+                        f'QPushButton:hover {{ background:{fill}; color:{fg}; }}')
+        if need_style:
+            self.group.setExclusive(not selected_only)
+        self._position_indicator(animate=animate and not selected_only and need_style)
         QTimer.singleShot(0, lambda: self._safe_sync_indicator())
 
     def _safe_sync_indicator(self):
@@ -391,12 +402,13 @@ def adapt_workbench(app):
     if hasattr(app, 'lbl_disposal'):
         app.lbl_disposal.setVisible(app.width() >= 1200)
     if hasattr(app, 'results_scope'):
-        app.results_scope.setVisible(app.width() >= 1020)
-    # 按底栏实际可见元素计算状态胶囊最大宽度，避免中宽窗口被无谓挤压截断
-    reserved = 300 if not narrow else 230
+        panel_w = app.results_panel.width() if hasattr(app, 'results_panel') and app.results_panel.width() > 0 else (app.width() - 340)
+        app.results_scope.setVisible(app.width() >= 1020 and panel_w >= 680)
+    # 按底栏实际可见元素（待审药丸 + 隔离目录 + 操作日志 + 边距）预留空间，防止窄窗挤出操作日志按钮
+    reserved = 360 if not narrow else 320
     if app.local_notice.isVisible():
         reserved += 96
-    app.status.setMaximumWidth(max(160, app.width() - reserved))
+    app.status.setMaximumWidth(max(140, app.width() - reserved))
 
 
 def configure_fonts():
@@ -625,8 +637,8 @@ def build_workbench(app):
     gl.addWidget(grid)
     ll.addWidget(gwrap, 1)
 
-    # ---- 右侧玻璃详情面板 ----
-    detail = GE.GlassPanel(splitter, role='panel', borders=('left',), top_specular=True, pointer_glow=True)
+    # ---- 右侧玻璃详情面板（关闭 pointer_glow 避免鼠标悬停详情区高频重绘大预览图与富文本） ----
+    detail = GE.GlassPanel(splitter, role='panel', borders=('left',), top_specular=False, pointer_glow=False)
     detail.setObjectName('detailPanel')
     detail.setMinimumWidth(320)
     detail.setMaximumWidth(520)
@@ -665,12 +677,10 @@ def build_workbench(app):
     app.detail_filename.setObjectName('detailFilename')
     app.detail_filename.setWordWrap(True)
     app.detail_filename.setTextInteractionFlags(Qt.TextSelectableByMouse)
-    app.detail_filename.setMaximumHeight(40)
     body_layout.addWidget(app.detail_filename)
     app.detail_path = QLabel('', detail)
     app.detail_path.setObjectName('detailPath')
     app.detail_path.setWordWrap(True)
-    app.detail_path.setMaximumHeight(34)
     app.detail_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
     app.detail_path.setContextMenuPolicy(Qt.CustomContextMenu)
     app.detail_path.customContextMenuRequested.connect(app._on_detail_path_menu)
@@ -709,7 +719,7 @@ def build_workbench(app):
     splitter.setStretchFactor(0, 1)
     splitter.setStretchFactor(1, 0)
     splitter.setSizes([1020, 340])
-    splitter.splitterMoved.connect(lambda *_: app._resize_timer.start())
+    splitter.splitterMoved.connect(lambda *_: (app._resize_timer.start(), adapt_workbench(app)))
 
     # ---- 紧凑底部玻璃处置条 (60px / 窄屏 96px) ----
     bot = GE.GlassPanel(app, role='bar', borders=('top',), top_specular=True, pointer_glow=True)
@@ -816,7 +826,6 @@ def build_workbench(app):
     app._empty = CDSEmptyState('', '开始一次图片审查', '添加本地文件夹，或把文件夹拖入窗口。\n所有识别均在本机完成。', gwrap)
     app._empty.setAttribute(Qt.WA_TransparentForMouseEvents)
     app._empty.hide()
-    app._apply_styles()
     adapt_workbench(app)
 
 

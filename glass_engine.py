@@ -20,6 +20,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, 
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QCursor,
     QImage,
     QLinearGradient,
     QPainter,
@@ -29,7 +30,7 @@ from PySide6.QtGui import (
     QRadialGradient,
     QRegion,
 )
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 import cds_tokens as CDST
 from cds_tokens import T as CDSTT
@@ -76,7 +77,7 @@ _CAPTURE_TLS = threading.local()
 _AMBIENT_CACHE: "OrderedDict[tuple, QPixmap]" = OrderedDict()
 _AMBIENT_CACHE_MAX = 8
 _REFRACT_GRID_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
-_REFRACT_GRID_MAX = 12
+_REFRACT_GRID_MAX = 6
 
 
 def _qimage_to_rgba_array(image: QImage):
@@ -196,17 +197,22 @@ def blur_and_refract(
                     f = luma[:, :, None] + (f - luma[:, :, None]) * float(saturate)
                     blurred_small = np.clip(f, 0.0, 255.0).astype(np.uint8)
 
-                full = cv2.resize(blurred_small, (pw, ph), interpolation=cv2.INTER_LINEAR)
-
-                # 圆角边缘柱面折射 + 极克制的镜面色散
+                # 圆角边缘柱面折射 + 极克制的镜面色散（0.5× 半分辨率计算折射网格，降 75% 算力与缓存内存且边缘过渡更丝滑）
                 if scaled_refract > 0.25 and pw >= 16 and ph >= 16:
-                    rx, ry, gx, gy, bx, by = _build_refraction_maps(pw, ph, scaled_cr, scaled_refract)
-                    out_r = cv2.remap(full[:, :, 0], rx, ry, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                    out_g = cv2.remap(full[:, :, 1], gx, gy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                    out_b = cv2.remap(full[:, :, 2], bx, by, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                    out_rgb = np.stack((out_r, out_g, out_b), axis=-1)
+                    rw = max(16, (pw + 1) // 2)
+                    rh = max(16, (ph + 1) // 2)
+                    half_scale = rw / float(pw)
+                    half = cv2.resize(blurred_small, (rw, rh), interpolation=cv2.INTER_LINEAR)
+                    rx, ry, gx, gy, bx, by = _build_refraction_maps(
+                        rw, rh, scaled_cr * half_scale, scaled_refract * half_scale
+                    )
+                    out_r = cv2.remap(half[:, :, 0], rx, ry, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+                    out_g = cv2.remap(half[:, :, 1], gx, gy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+                    out_b = cv2.remap(half[:, :, 2], bx, by, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+                    out_half = np.stack((out_r, out_g, out_b), axis=-1)
+                    out_rgb = cv2.resize(out_half, (pw, ph), interpolation=cv2.INTER_LINEAR)
                 else:
-                    out_rgb = full
+                    out_rgb = cv2.resize(blurred_small, (pw, ph), interpolation=cv2.INTER_LINEAR)
 
                 out_rgba = np.empty((ph, pw, 4), dtype=np.uint8)
                 out_rgba[:, :, :3] = out_rgb
@@ -227,14 +233,8 @@ def blur_and_refract(
     out_pm.setDevicePixelRatio(dpr)
 
     p = QPainter(out_pm)
-    p.setRenderHint(QPainter.Antialiasing)
     p.setRenderHint(QPainter.SmoothPixmapTransform)
-    clip = QPainterPath()
-    if corner_radius > 0:
-        clip.addRoundedRect(QRectF(0.0, 0.0, logical_w, logical_h), float(corner_radius), float(corner_radius))
-    else:
-        clip.addRect(QRectF(0.0, 0.0, logical_w, logical_h))
-    p.setClipPath(clip)
+    # 保持完整矩形输出，将唯一一次抗锯齿圆角裁剪交由 paint_glass_surface 统一执行，消除二次圆角锯齿与 1px 偏移
     blurred_img.setDevicePixelRatio(dpr)
     p.drawImage(QPointF(0.0, 0.0), blurred_img)
     if tint is not None:
@@ -250,22 +250,24 @@ def capture_backdrop(
     hide_widgets=(),
     margin: int = 0,
 ) -> QImage:
-    """安全截取宿主窗口中 target_rect 对应的底层渲染画面（防重入递归）。"""
+    """安全截取宿主窗口中 target_rect 对应的底层渲染画面（防重入递归，越界时保持目标比例不拉伸）。"""
     if host is None or target_rect is None or target_rect.isEmpty():
         return QImage()
     if getattr(_CAPTURE_TLS, "active", False):
         return QImage()
     try:
         host_rect = host.rect()
-        rect = target_rect.adjusted(-margin, -margin, margin, margin).intersected(host_rect)
-        if rect.isEmpty() or rect.width() <= 0 or rect.height() <= 0:
+        want = target_rect.adjusted(-margin, -margin, margin, margin)
+        vis = want.intersected(host_rect)
+        if vis.isEmpty() or want.width() <= 0 or want.height() <= 0:
             return QImage()
         dpr = max(1.0, min(3.0, float(host.devicePixelRatioF())))
-        pw = max(1, int(round(rect.width() * dpr)))
-        ph = max(1, int(round(rect.height() * dpr)))
+        pw = max(1, int(round(want.width() * dpr)))
+        ph = max(1, int(round(want.height() * dpr)))
         img = QImage(pw, ph, QImage.Format_ARGB32_Premultiplied)
         img.setDevicePixelRatio(dpr)
         img.fill(Qt.transparent)
+        offset = QPoint(vis.left() - want.left(), vis.top() - want.top())
     except RuntimeError:
         return QImage()
 
@@ -282,7 +284,7 @@ def capture_backdrop(
                     w.setAttribute(Qt.WA_WState_Visible, False)
             except RuntimeError:
                 continue
-        host.render(img, QPoint(0, 0), QRegion(rect))
+        host.render(img, offset, QRegion(vis))
     except Exception:
         return QImage()
     finally:
@@ -444,9 +446,9 @@ def paint_glass_surface(
     painter.setClipPath(clip)
 
     has_backdrop = backdrop_pix is not None and not backdrop_pix.isNull()
-    # 1. 真实背景模糊 + 边缘折射贴图（已内置低透明通透底染时不再二次覆盖实底）
+    # 1. 真实背景模糊 + 边缘折射贴图（浮点矩形精确对齐，零 1px 偏移）
     if has_backdrop:
-        painter.drawPixmap(rf.toRect(), backdrop_pix)
+        painter.drawPixmap(rf, backdrop_pix, QRectF(backdrop_pix.rect()))
     else:
         # 2. 降级半透明玻璃底色
         base_fill = parse_color(fill_color) if fill_color is not None else parse_color(
@@ -484,11 +486,11 @@ def paint_glass_surface(
             rg = QRadialGradient(cp, glow_r)
             if accent_rgb is not None:
                 ar, ag, ab = accent_rgb
-                core = QColor(255, 255, 255, int(round((44 if dark else 90) * g_alpha)))
-                mid = QColor(ar, ag, ab, int(round((26 if dark else 24) * g_alpha)))
+                core = QColor(255, 255, 255, int(round((44 if dark else 76) * g_alpha)))
+                mid = QColor(ar, ag, ab, int(round((26 if dark else 34) * g_alpha)))
             else:
-                core = QColor(255, 255, 255, int(round((36 if dark else 80) * g_alpha)))
-                mid = QColor(255, 255, 255, int(round((14 if dark else 30) * g_alpha)))
+                core = QColor(255, 255, 255, int(round((36 if dark else 72) * g_alpha)))
+                mid = QColor(255, 255, 255, int(round((14 if dark else 26) * g_alpha)))
             rg.setColorAt(0.0, core)
             rg.setColorAt(0.45, mid)
             rg.setColorAt(1.0, QColor(255, 255, 255, 0))
@@ -674,6 +676,16 @@ def patch_qfluent_stylesheet_manager() -> None:
                         _mgr.widgets.pop(w, None)
                     except (RuntimeError, KeyError, TypeError):
                         pass
+                else:
+                    # 弱引用已被回收时顺手清理残留的已销毁控件键，防止字典缓慢膨胀
+                    stale = []
+                    for k in list(_mgr.widgets.keys()):
+                        try:
+                            _ = k.objectName()
+                        except RuntimeError:
+                            stale.append(k)
+                    for k in stale:
+                        _mgr.widgets.pop(k, None)
             try:
                 widget.destroyed.connect(_on_destroyed)
                 widget.installEventFilter(CustomWatcher(widget))
@@ -717,25 +729,49 @@ def deregister_qfluent_tree(root: QWidget | None) -> None:
             continue
 
 
+def glass_tooltip_qss(dark: bool) -> str:
+    """生成统一玻璃风格 QToolTip QSS，消除 Windows 原生亮黄/尖角悬浮提示违和感。"""
+    bg = _token_or(dark, "glass_elevated", "rgba(255,255,255,0.96)", "rgba(32,31,38,0.96)")
+    bdr = _token_or(dark, "border_strong", "rgba(28,24,20,0.16)", "rgba(255,255,255,0.18)")
+    txt = _token_or(dark, "text", "#1D1B18", "#F4F2EE")
+    return (
+        f"QToolTip {{ background: {bg}; color: {txt};"
+        f" border: 1px solid {bdr}; border-radius: 6px;"
+        f" padding: 4px 8px; font-family: 'Microsoft YaHei UI'; font-size: 12px; }}"
+    )
+
+
 def glass_menu_qss(dark: bool) -> str:
     """生成统一风格 QMenu QSS（四边单色描边避免圆角接缝毛边），适配全部右键与下拉菜单。"""
     bg = _token_or(dark, "glass_elevated", "rgba(255,255,255,0.96)", "rgba(36,35,41,0.94)")
     bdr = _token_or(dark, "border", "rgba(28,24,20,0.12)", "rgba(255,255,255,0.12)")
     bdr_soft = _token_or(dark, "border_soft", "rgba(28,24,20,0.07)", "rgba(255,255,255,0.08)")
     txt = _token_or(dark, "text", "#1D1B18", "#F4F2EE")
-    txt_dis = _token_or(dark, "text_3", "#837C73", "#8D867E")
-    sel_bg = _token_or(dark, "clay_fill", "rgba(200,90,52,0.10)", "rgba(224,116,76,0.18)")
-    accent = _token_or(dark, "clay", "#C85A34", "#E0744C")
+    txt_dis = _token_or(dark, "text_3", "#6B655D", "#958E86")
+    sel_bg = _token_or(dark, "clay_fill", "rgba(184,74,36,0.10)", "rgba(224,116,76,0.18)")
+    accent = _token_or(dark, "clay", "#B84A24", "#E0744C")
     return (
         f"QMenu {{ background: {bg};"
         f" border: 1px solid {bdr};"
         f" border-radius: 10px; padding: 5px; color: {txt};"
         f" font-family: 'Microsoft YaHei UI'; font-size: 12px; }}"
-        f"QMenu::item {{ padding: 6px 20px 6px 12px; border-radius: 6px; margin: 1px 0; background: transparent; }}"
+        f"QMenu::item {{ padding: 6px 22px 6px 12px; border-radius: 6px; margin: 1px 0; background: transparent; }}"
         f"QMenu::item:selected {{ background: {sel_bg}; color: {accent}; }}"
         f"QMenu::item:disabled {{ color: {txt_dis}; background: transparent; }}"
         f"QMenu::separator {{ height: 1px; background: {bdr_soft}; margin: 4px 8px; }}"
+        f"QMenu::indicator {{ width: 14px; height: 14px; margin-left: 4px; }}"
+        f"QMenu::right-arrow {{ width: 10px; height: 10px; margin-right: 6px; }}"
     )
+
+
+def create_glass_menu(parent: QWidget | None, dark: bool, *, menu_cls=None) -> QMenu:
+    """创建透明圆角无系统黑角边框的液态玻璃上下文菜单。"""
+    cls = menu_cls if menu_cls is not None else QMenu
+    menu = cls(parent)
+    menu.setWindowFlags(menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+    menu.setAttribute(Qt.WA_TranslucentBackground, True)
+    menu.setStyleSheet(glass_menu_qss(dark))
+    return menu
 
 
 class GlassPointerTracker(QObject):
@@ -842,12 +878,18 @@ class GlassPointerTracker(QObject):
                 except RuntimeError:
                     return False
                 now = time.monotonic()
-                if now - self._last_emit >= 0.025:
+                if now - self._last_emit >= 0.028:
                     self._last_emit = now
                     try:
-                        self._dispatch_global(event.globalPosition())
+                        gp = event.globalPosition()
+                        if not win.frameGeometry().adjusted(-8, -8, 8, 8).contains(gp.toPoint()):
+                            self._clear_all()
+                        else:
+                            self._dispatch_global(gp)
                     except Exception:
                         pass
+        elif etype == QEvent.ApplicationDeactivate:
+            self._clear_all()
         elif etype in (QEvent.Leave, QEvent.WindowDeactivate):
             if watched is self._window:
                 self._clear_all()
@@ -887,15 +929,47 @@ class GlassPanel(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, False)
         if self._pointer_glow:
             self.setMouseTracking(True)
-            try:
-                win = self.window()
-                tracker = getattr(win, "_glass_tracker", None) if win is not None else None
-                if tracker is not None and hasattr(tracker, "register_panel"):
-                    tracker.register_panel(self)
-            except RuntimeError:
-                pass
+            self._register_to_tracker()
+
+    def _register_to_tracker(self):
+        if not self._pointer_glow:
+            return
+        try:
+            win = self.window()
+            tracker = getattr(win, "_glass_tracker", None) if win is not None else None
+            if tracker is not None and hasattr(tracker, "register_panel"):
+                tracker.register_panel(self)
+        except RuntimeError:
+            pass
+
+    def _glow_dirty_rect(self, pos: QPointF | None) -> QRect:
+        if pos is None or self.width() <= 0 or self.height() <= 0:
+            return self.rect()
+        if self._radius > 0:
+            r = int(max(120.0, min(260.0, max(self.width(), self.height()) * 0.55))) + 12
+        else:
+            r = int(max(110.0, min(220.0, max(self.width(), self.height()) * 0.45))) + 10
+        return QRect(int(pos.x()) - r, int(pos.y()) - r, r * 2, r * 2).intersected(self.rect())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._register_to_tracker()
+
+    def hideEvent(self, event):
+        if self._glow_timer.isActive():
+            self._glow_timer.stop()
+        self._glow_alpha = 0.0
+        self._glow_target = 0.0
+        self._cursor_pos = None
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.ParentChange:
+            self._register_to_tracker()
+        super().changeEvent(event)
 
     def _tick_glow(self):
+        old_pos = self._cursor_pos
         diff = self._glow_target - self._glow_alpha
         if abs(diff) <= 0.04:
             self._glow_alpha = self._glow_target
@@ -904,10 +978,13 @@ class GlassPanel(QWidget):
                 self._cursor_pos = None
         else:
             self._glow_alpha += diff * 0.30
-        self.update()
+        if self._radius > 0:
+            self.update()
+        else:
+            self.update(self._glow_dirty_rect(old_pos))
 
     def set_pointer_pos(self, pos: QPointF | None):
-        """外部追踪器或自身鼠标事件更新光标坐标，带平滑淡入/淡出过渡。"""
+        """外部追踪器或自身鼠标事件更新光标坐标，带平滑淡入/淡出与局部脏区重绘。"""
         if not self._pointer_glow:
             return
         if pos is None:
@@ -918,13 +995,22 @@ class GlassPanel(QWidget):
                 self._glow_timer.start()
         else:
             pt = QPointF(pos)
-            changed = (self._cursor_pos != pt) or (self._glow_target < 1.0)
+            old_pos = self._cursor_pos
+            if old_pos is not None and abs(old_pos.x() - pt.x()) < 1.5 and abs(old_pos.y() - pt.y()) < 1.5 and self._glow_target >= 1.0:
+                return
+            changed = (old_pos != pt) or (self._glow_target < 1.0)
             self._cursor_pos = pt
             self._glow_target = 1.0
             if changed:
                 if self._glow_alpha < 1.0 and not self._glow_timer.isActive():
                     self._glow_timer.start()
-                self.update()
+                if self._radius > 0:
+                    self.update()
+                else:
+                    dirty = self._glow_dirty_rect(pt)
+                    if old_pos is not None:
+                        dirty = dirty.united(self._glow_dirty_rect(old_pos))
+                    self.update(dirty)
 
     def _is_dark(self) -> bool:
         try:
@@ -958,6 +1044,13 @@ class GlassPanel(QWidget):
 
     def leaveEvent(self, event):
         if self._pointer_glow:
+            # 鼠标只是移入面板内部子控件时不清除高光，消除闪烁与追踪器打架
+            try:
+                if self.rect().contains(self.mapFromGlobal(QCursor.pos())):
+                    super().leaveEvent(event)
+                    return
+            except RuntimeError:
+                pass
             self.set_pointer_pos(None)
         super().leaveEvent(event)
 
@@ -1003,8 +1096,8 @@ class GlassPanel(QWidget):
             glow_r = max(110.0, min(220.0, max(rf.width(), rf.height()) * 0.45))
             rg = QRadialGradient(self._cursor_pos, glow_r)
             ar, ag, ab = CDST.accent_rgb(dark)
-            rg.setColorAt(0.0, QColor(255, 255, 255, int(round((22 if dark else 46) * ga))))
-            rg.setColorAt(0.48, QColor(ar, ag, ab, int(round((14 if dark else 11) * ga))))
+            rg.setColorAt(0.0, QColor(255, 255, 255, int(round((22 if dark else 40) * ga))))
+            rg.setColorAt(0.48, QColor(ar, ag, ab, int(round((14 if dark else 19) * ga))))
             rg.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.fillRect(rf, QBrush(rg))
 

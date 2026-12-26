@@ -296,15 +296,80 @@ class FolderCompareEngineTests(unittest.TestCase):
         self.assertIn("bonus.jpg", html_out.read_text(encoding="utf-8"))
         self.assertIn("bonus.jpg", md_out.read_text(encoding="utf-8"))
 
-        # 6) V2 紧凑特征缓存（含 aligned_sharp 与按需高频回写）
-        self.assertEqual(fc.COMPARE_FEATURE_VERSION, 2)
-        with af.Cache(self.root / "cmp_v2.db") as cache:
+        # 6) V3 定长二进制紧凑特征缓存（含 aligned_sharp、自动清理旧版行与按需高频回写）
+        self.assertEqual(fc.COMPARE_FEATURE_VERSION, 3)
+        with af.Cache(self.root / "cmp_v3.db") as cache:
+            # 预先写入一条旧版本(v2)缓存记录，确认启动对比后自动清理
+            cache.put_compare_features_batch([
+                (str(dup_a / "legacy_old.jpg"), 123, 1.0, 2, b"legacy_v2_blob"),
+            ])
+            cache.commit()
             rep_c1 = fc.compare_folders([str(dup_a), str(dup_b)], cache=cache)
+            old_rows = cache.conn.execute("SELECT COUNT(*) FROM compare_features WHERE version < ?", (fc.COMPARE_FEATURE_VERSION,)).fetchone()[0]
+            self.assertEqual(old_rows, 0)
             raw_blobs = cache.conn.execute("SELECT payload FROM compare_features").fetchall()
             self.assertGreaterEqual(len(raw_blobs), 2)
+            # 校验 V3 紧凑二进制魔数头
+            self.assertTrue(all(bytes(r[0]).startswith(b"FC3\x00") for r in raw_blobs))
             rep_c2 = fc.compare_folders([str(dup_a), str(dup_b)], cache=cache)
             self.assertEqual(len(rep_c1.matched_groups), len(rep_c2.matched_groups))
             self.assertEqual(rep_c1.folders[0].total_score, rep_c2.folders[0].total_score)
+
+    def test_v116_partial_copy_ok_paths_multilevel_dispose_dup_matched_and_whitelist_cache(self):
+        # 1) copy_unique_images_to_folder 通过 ok_paths_out 精确报告成功项（不受盘符冒号误判）
+        src_dir = self.root / "src_copy"
+        dst_dir = self.root / "dst_copy"
+        src_dir.mkdir()
+        dst_dir.mkdir()
+        p_ok = src_dir / "valid.jpg"
+        _make_rich_scene(400, 300, 1234).save(p_ok, quality=85)
+        p_miss = src_dir / "missing.jpg"
+        recs = [
+            fc.ImageRecord(path=str(p_ok), folder_idx=0, rel_path="valid.jpg", name="valid.jpg"),
+            fc.ImageRecord(path=str(p_miss), folder_idx=0, rel_path="missing.jpg", name="missing.jpg"),
+        ]
+        ok_out: list[str] = []
+        copied, errs = fc.copy_unique_images_to_folder(recs, dst_dir, ok_paths_out=ok_out)
+        self.assertEqual(copied, 1)
+        self.assertEqual(len(errs), 1)
+        self.assertEqual(ok_out, [str(p_ok)])
+
+        # 2) 多级子目录隔离后彻底清除全部嵌套空壳目录
+        nested = self.root / "NestedDispose"
+        deep = nested / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        _make_rich_scene(320, 240, 222).save(deep / "leaf.jpg", quality=80)
+        qdir = self.root / "q_nested"
+        done, derrs, ok_dirs = fc.dispose_folders([str(nested)], "quarantine", qdir, lambda _: None)
+        self.assertEqual((done, derrs, ok_dirs), (1, [], [str(nested)]))
+        self.assertFalse(nested.exists())
+
+        # 3) 内重复图与跨目录匹配交错时，已匹配连通分量的未匹配多余副本不应计入独有非广告页
+        da = self.root / "DupMatchA"
+        db = self.root / "DupMatchB"
+        da.mkdir()
+        db.mkdir()
+        scene = _make_rich_scene(640, 480, 333)
+        scene.save(da / "01_a.png")
+        scene.save(da / "02_b.png")  # 与 01_a 完全相同，若 02_b 先匹配，01_a 仍属多余副本
+        scene.resize((520, 390), Image.Resampling.LANCZOS).save(db / "only.jpg", quality=82)
+        rep_dm = fc.compare_folders([str(da), str(db)])
+        sa = next(s for s in rep_dm.folders if s.name == "DupMatchA")
+        self.assertEqual(sa.unique_non_ad_count, 0)
+
+        # 4) 白名单文件即使缓存里标记了 qr_hit 也不被标为广告
+        rec_wl = fc.ImageRecord(path=str(p_ok), folder_idx=0, rel_path="valid.jpg", name="valid.jpg", width=400, height=300, pixels=120000)
+        rec_wl.vec32 = np.zeros((32, 32), dtype=np.float32)
+        rec_wl.vec_center = np.zeros((32, 32), dtype=np.float32)
+        rec_wl.color_hist = np.zeros(48, dtype=np.float32)
+        blob = fc._serialize_record_features(rec_wl, True, True)
+        cfg_wl = copy.deepcopy(af.DEFAULT_CONFIG)
+        cfg_wl["whitelist_rules"] = [{"pattern": "valid", "label": "白名单"}]
+        rec_out = fc.ImageRecord(path=str(p_ok), folder_idx=0, rel_path="valid.jpg", name="valid.jpg")
+        ok_deser, qh = fc._deserialize_record_features(blob, rec_out, cfg_wl, fc.CompareOptions(check_ads=True, check_qr_in_ads=True))
+        self.assertTrue(ok_deser)
+        self.assertTrue(qh)
+        self.assertFalse(rec_out.ad_flag)
 
 
 class FolderCompareDialogUITests(unittest.TestCase):
@@ -456,20 +521,83 @@ class FolderCompareDialogUITests(unittest.TestCase):
             self.qt.processEvents()
             self.assertEqual((dlg.pk_canvas.cb_left.currentIndex(), dlg.pk_canvas.cb_right.currentIndex()), (old_r, old_l))
             self.assertAlmostEqual(dlg.pk_canvas.zoom, 2.5)
-            # 5) 独有/内重复页签双击内重复图跳转 PK 并排对比
+            # 5) 独有/内重复页签：校验按文件夹筛选 userData 真正生效 + 双击内重复图跳转 PK 并支持互换
             dlg.tabs.set_index(2)
             dlg.cb_uniq_kind.setCurrentIndex(2)
+            self.qt.processEvents()
+            self.assertGreaterEqual(dlg.unique_table.rowCount(), 1)
+            # 筛选到没有内重复图的目录 PeerAlbum（索引 2）应变为 0 行
+            peer_pos = dlg.cb_uniq_folder.findData(1)
+            self.assertGreater(peer_pos, 0)
+            dlg.cb_uniq_folder.setCurrentIndex(peer_pos)
+            self.qt.processEvents()
+            self.assertEqual(dlg.unique_table.rowCount(), 0)
+            dlg.cb_uniq_folder.setCurrentIndex(0)
             self.qt.processEvents()
             self.assertGreaterEqual(dlg.unique_table.rowCount(), 1)
             dlg._open_unique_item(0, 0)
             self.qt.processEvents()
             self.assertEqual(dlg.stack.currentIndex(), 1)
             self.assertIn("内重复", dlg.pk_canvas.pane_left._title)
+            dup_left_path, dup_right_path = dlg.pk_canvas._left_path, dlg.pk_canvas._right_path
+            dlg.pk_canvas.btn_swap.click()
+            self.qt.processEvents()
+            self.assertEqual((dlg.pk_canvas._left_path, dlg.pk_canvas._right_path), (dup_right_path, dup_left_path))
             # 6) reject() 自动清理画布线程与轮询表
             dlg.reject()
             self.qt.processEvents()
             self.assertTrue(dlg.pk_canvas._stopped)
             self.assertFalse(dlg._poll_timer.isActive())
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+    def test_v116_mixed_aspect_pan_and_three_folder_pk_slot_switch(self):
+        from compare_ui import SyncCompareCanvas, FolderCompareDialog
+        # 1) 异画幅（极横图 vs 极竖图）放大时 _clamp_unified 不双轴锁死，允许平移查看两侧内容
+        p_wide = self.root / "wide.png"
+        p_tall = self.root / "tall.png"
+        _make_rich_scene(960, 240, 51).save(p_wide)
+        _make_rich_scene(240, 960, 52).save(p_tall)
+        canvas = SyncCompareCanvas()
+        try:
+            canvas.resize(900, 460)
+            canvas.show()
+            canvas.load_pair(str(p_wide), str(p_tall))
+            self.assertTrue(self._pump_until(lambda: canvas.pane_left._pix is not None and canvas.pane_right._pix is not None, timeout=10))
+            canvas.set_zoom(3.0)
+            cx_min, cy_min = canvas._clamp_unified(0.0, 0.0, 3.0)
+            cx_max, cy_max = canvas._clamp_unified(1.0, 1.0, 3.0)
+            self.assertLess(cx_min, 0.45)
+            self.assertGreater(cx_max, 0.55)
+            self.assertLess(cy_min, 0.45)
+            self.assertGreater(cy_max, 0.55)
+        finally:
+            canvas.stop()
+            canvas.close()
+            canvas.deleteLater()
+
+        # 2) 3 文件夹对比中把左槽切到右槽已选文件夹时自动补位不撞车
+        dirs = []
+        for idx, name in enumerate(("三目录A", "三目录B", "三目录C")):
+            d = self.root / name
+            d.mkdir()
+            dirs.append(d)
+        im = _make_rich_scene(800, 600, 615)
+        im.save(dirs[0] / "p1.png")
+        im.resize((600, 450), Image.Resampling.LANCZOS).save(dirs[1] / "p1.jpg", quality=75)
+        im.resize((400, 300), Image.Resampling.LANCZOS).save(dirs[2] / "p1.jpg", quality=50)
+        dlg = FolderCompareDialog(self.app, initial_dirs=[str(d) for d in dirs])
+        try:
+            dlg.show()
+            dlg.start_compare()
+            self.assertTrue(self._pump_until(lambda: dlg._report is not None, timeout=20))
+            dlg.tabs.set_index(1)
+            self.qt.processEvents()
+            r_idx = dlg.pk_canvas.cb_right.currentIndex()
+            dlg.pk_canvas.cb_left.setCurrentIndex(r_idx)
+            self.qt.processEvents()
+            self.assertNotEqual(dlg.pk_canvas.cb_left.currentIndex(), dlg.pk_canvas.cb_right.currentIndex())
         finally:
             dlg.close()
             dlg.deleteLater()

@@ -24,10 +24,10 @@ PALETTES = {
     "atelier": {
         "name": "液态暖瓷",
         "desc": "温润云白 / 深空暖曜石 + 陶土珊瑚微光，通透温雅",
-        "accent_rgb": {"light": (200, 90, 52), "dark": (232, 128, 88)},
-        "brand_hex": "#C85A34",
+        "accent_rgb": {"light": (184, 74, 36), "dark": (224, 116, 76)},
+        "brand_hex": "#B84A24",
         "clay_hex": "#E0744C",
-        "clay_hover": _t("#AE4926", "#EB8E6B"),
+        "clay_hover": _t("#9E3D1C", "#EB8E6B"),
         "root_bg": _t("#F6F4F0", "#131316"),
         "surface0": _t("#FFFFFF", "#1B1B1F"),
         "surface1": _t("#F6F4F0", "#131316"),
@@ -35,19 +35,21 @@ PALETTES = {
         "surface3": _t("#F1EFEA", "#2B2B31"),
         "text": _t("#1D1B18", "#F4F2EE"),
         "text_2": _t("#5A554E", "#B2ABA2"),
-        "text_3": _t("#837C73", "#8D867E"),
-        "text_on_clay": _t("#FFFFFF", "#FFFFFF"),
+        "text_3": _t("#6B655D", "#958E86"),
+        "text_on_clay": _t("#FFFFFF", "#1A120E"),
         "border": _t("rgba(28,24,20,0.11)", "rgba(255,250,245,0.11)"),
         "border_strong": _t("rgba(28,24,20,0.20)", "rgba(255,250,245,0.22)"),
         "border_soft": _t("rgba(28,24,20,0.06)", "rgba(255,250,245,0.07)"),
-        "clay": _t("#C85A34", "#E0744C"),
+        "clay": _t("#B84A24", "#E0744C"),
         "muted": _t("#ECE8E1", "#28272C"),
         "hover": _t("rgba(29,27,24,0.055)", "rgba(255,255,255,0.075)"),
         "seg_track": _t("rgba(29,27,24,0.06)", "rgba(255,255,255,0.075)"),
         "seg_pill": _t("#FFFFFF", "rgba(56,54,60,0.96)"),
-        "ok": _t("#1E8454", "#4ADE9B"),
-        "warn": _t("#AD6B10", "#F2BD57"),
+        "ok": _t("#157347", "#4ADE9B"),
+        "warn": _t("#965908", "#F2BD57"),
         "danger": _t("#C9342C", "#F46E66"),
+        "danger_solid": _t("#C9342C", "#C9342C"),
+        "danger_solid_hover": _t("#B22922", "#D63B32"),
         "info": _t("#2563B8", "#79AEFA"),
         # 光学玻璃与克制环境光令牌
         "glass_bar": _t("rgba(255,254,252,0.92)", "rgba(26,26,30,0.88)"),
@@ -57,7 +59,7 @@ PALETTES = {
         "glass_specular": _t("rgba(255,255,255,0.72)", "rgba(255,255,255,0.18)"),
         "glass_specular_soft": _t("rgba(255,255,255,0.45)", "rgba(255,255,255,0.11)"),
         "glass_rim": _t("rgba(28,24,20,0.10)", "rgba(255,250,245,0.10)"),
-        "glass_rim_hover": _t("rgba(200,90,52,0.38)", "rgba(255,255,255,0.24)"),
+        "glass_rim_hover": _t("rgba(184,74,36,0.38)", "rgba(255,255,255,0.24)"),
         "glass_shadow": _t("rgba(24,18,12,0.08)", "rgba(0,0,0,0.36)"),
         "glass_backdrop_tint": _t("rgba(255,254,252,0.76)", "rgba(30,29,34,0.72)"),
         "ambient_a": _t("rgba(242,196,170,0.18)", "rgba(224,116,76,0.12)"),
@@ -67,10 +69,10 @@ PALETTES = {
     "slate": {
         "name": "冰晶晴空",
         "desc": "冰川冷白 / 午夜石墨 + Apple 系统蓝，零色偏专业看图",
-        "accent_rgb": {"light": (0, 113, 227), "dark": (59, 130, 246)},
-        "brand_hex": "#0071E3",
-        "clay_hex": "#3B82F6",
-        "clay_hover": _t("#005EC0", "#60A5FA"),
+        "accent_rgb": {"light": (0, 102, 204), "dark": (96, 165, 250)},
+        "brand_hex": "#0066CC",
+        "clay_hex": "#60A5FA",
+        "clay_hover": _t("#0052A8", "#93C5FD"),
         "root_bg": _t("#F3F6FA", "#0F1218"),
         "surface0": _t("#FFFFFF", "#161B23"),
         "surface1": _t("#F3F6FA", "#0F1218"),
@@ -78,19 +80,21 @@ PALETTES = {
         "surface3": _t("#EDF1F6", "#232B38"),
         "text": _t("#111827", "#F2F5FA"),
         "text_2": _t("#4B5565", "#A2AEBF"),
-        "text_3": _t("#6C7686", "#7D899C"),
-        "text_on_clay": _t("#FFFFFF", "#FFFFFF"),
+        "text_3": _t("#5A6474", "#8692A6"),
+        "text_on_clay": _t("#FFFFFF", "#08182E"),
         "border": _t("rgba(15,23,42,0.11)", "rgba(226,236,255,0.11)"),
         "border_strong": _t("rgba(15,23,42,0.20)", "rgba(226,236,255,0.22)"),
         "border_soft": _t("rgba(15,23,42,0.06)", "rgba(226,236,255,0.07)"),
-        "clay": _t("#0071E3", "#3B82F6"),
+        "clay": _t("#0066CC", "#60A5FA"),
         "muted": _t("#E8EEF5", "#222936"),
         "hover": _t("rgba(15,23,42,0.055)", "rgba(255,255,255,0.075)"),
         "seg_track": _t("rgba(15,23,42,0.06)", "rgba(255,255,255,0.075)"),
         "seg_pill": _t("#FFFFFF", "rgba(48,58,74,0.96)"),
-        "ok": _t("#059669", "#34D399"),
-        "warn": _t("#C87A04", "#FBBF24"),
-        "danger": _t("#D92D20", "#F97066"),
+        "ok": _t("#047857", "#34D399"),
+        "warn": _t("#9A5B04", "#FBBF24"),
+        "danger": _t("#C92A20", "#F97066"),
+        "danger_solid": _t("#C92A20", "#C9342C"),
+        "danger_solid_hover": _t("#B02219", "#D63B32"),
         "info": _t("#6D4AE6", "#A78BFA"),
         "glass_bar": _t("rgba(252,253,255,0.92)", "rgba(20,25,34,0.88)"),
         "glass_panel": _t("rgba(250,252,255,0.88)", "rgba(18,22,30,0.84)"),
@@ -99,7 +103,7 @@ PALETTES = {
         "glass_specular": _t("rgba(255,255,255,0.74)", "rgba(235,244,255,0.18)"),
         "glass_specular_soft": _t("rgba(255,255,255,0.46)", "rgba(235,244,255,0.11)"),
         "glass_rim": _t("rgba(15,23,42,0.10)", "rgba(226,236,255,0.10)"),
-        "glass_rim_hover": _t("rgba(0,113,227,0.38)", "rgba(120,186,255,0.30)"),
+        "glass_rim_hover": _t("rgba(0,102,204,0.38)", "rgba(120,186,255,0.30)"),
         "glass_shadow": _t("rgba(15,23,42,0.08)", "rgba(0,0,0,0.38)"),
         "glass_backdrop_tint": _t("rgba(252,254,255,0.76)", "rgba(24,30,42,0.72)"),
         "ambient_a": _t("rgba(156,204,255,0.18)", "rgba(59,130,246,0.12)"),
@@ -120,7 +124,7 @@ PALETTES = {
         "surface3": _t("#ECF2EF", "#232E2B"),
         "text": _t("#15221C", "#ECF5F1"),
         "text_2": _t("#4E6258", "#9BB1A6"),
-        "text_3": _t("#71857B", "#788E83"),
+        "text_3": _t("#596C62", "#849A8F"),
         "text_on_clay": _t("#FFFFFF", "#042420"),
         "border": _t("rgba(20,40,32,0.11)", "rgba(220,248,236,0.11)"),
         "border_strong": _t("rgba(20,40,32,0.20)", "rgba(220,248,236,0.22)"),
@@ -130,9 +134,11 @@ PALETTES = {
         "hover": _t("rgba(21,34,28,0.055)", "rgba(255,255,255,0.075)"),
         "seg_track": _t("rgba(21,34,28,0.06)", "rgba(255,255,255,0.075)"),
         "seg_pill": _t("#FFFFFF", "rgba(44,58,53,0.96)"),
-        "ok": _t("#059669", "#34D399"),
-        "warn": _t("#C27803", "#FBBF24"),
-        "danger": _t("#D6302B", "#F87171"),
+        "ok": _t("#047857", "#34D399"),
+        "warn": _t("#9A5B04", "#FBBF24"),
+        "danger": _t("#C92A26", "#F87171"),
+        "danger_solid": _t("#C92A26", "#C9342C"),
+        "danger_solid_hover": _t("#B0221E", "#D63B32"),
         "info": _t("#2563EB", "#60A5FA"),
         "glass_bar": _t("rgba(252,254,253,0.92)", "rgba(21,28,26,0.88)"),
         "glass_panel": _t("rgba(249,253,251,0.88)", "rgba(19,25,23,0.84)"),
@@ -154,7 +160,7 @@ PALETTES = {
         "accent_rgb": {"light": (24, 24, 27), "dark": (56, 189, 248)},
         "brand_hex": "#18181B",
         "clay_hex": "#38BDF8",
-        "clay_hover": _t("#27272A", "#7DD3FC"),
+        "clay_hover": _t("#323238", "#7DD3FC"),
         "root_bg": _t("#F5F6F8", "#0E1014"),
         "surface0": _t("#FFFFFF", "#15171D"),
         "surface1": _t("#F5F6F8", "#0E1014"),
@@ -162,7 +168,7 @@ PALETTES = {
         "surface3": _t("#EEF0F4", "#22252E"),
         "text": _t("#0A0A0D", "#FAFAFC"),
         "text_2": _t("#4E4E57", "#A4A6B0"),
-        "text_3": _t("#71717A", "#7C7E8A"),
+        "text_3": _t("#5D5D66", "#878A96"),
         "text_on_clay": _t("#FFFFFF", "#052336"),
         "border": _t("rgba(9,9,11,0.11)", "rgba(255,255,255,0.11)"),
         "border_strong": _t("rgba(9,9,11,0.22)", "rgba(255,255,255,0.22)"),
@@ -172,9 +178,11 @@ PALETTES = {
         "hover": _t("rgba(9,9,11,0.055)", "rgba(255,255,255,0.075)"),
         "seg_track": _t("rgba(9,9,11,0.06)", "rgba(255,255,255,0.075)"),
         "seg_pill": _t("#FFFFFF", "rgba(46,50,60,0.96)"),
-        "ok": _t("#059669", "#34D399"),
-        "warn": _t("#D97706", "#FBBF24"),
-        "danger": _t("#E11D48", "#FB7185"),
+        "ok": _t("#047857", "#34D399"),
+        "warn": _t("#9A5604", "#FBBF24"),
+        "danger": _t("#CC1840", "#FB7185"),
+        "danger_solid": _t("#CC1840", "#CC293E"),
+        "danger_solid_hover": _t("#AE1335", "#DB354B"),
         "info": _t("#4F46E5", "#818CF8"),
         "glass_bar": _t("rgba(255,255,255,0.92)", "rgba(19,21,27,0.88)"),
         "glass_panel": _t("rgba(252,252,254,0.88)", "rgba(17,19,24,0.84)"),
@@ -217,9 +225,9 @@ DEFAULT_DENSITY = "compact"
 
 # ============================================================ 动态令牌视图（向后兼容旧属性名）
 CLAY = "#E0744C"
-BRAND = "#C85A34"
-CLAY_HOVER = _t("#AE4926", "#EB8E6B")
-ACCENT_RGB = {"light": (200, 90, 52), "dark": (232, 128, 88)}
+BRAND = "#B84A24"
+CLAY_HOVER = _t("#9E3D1C", "#EB8E6B")
+ACCENT_RGB = {"light": (184, 74, 36), "dark": (224, 116, 76)}
 _ACTIVE_PALETTE = DEFAULT_PALETTE
 
 
@@ -254,9 +262,11 @@ class T:
     seg_track = _t("rgba(29,27,24,0.06)", "rgba(255,255,255,0.075)")
     seg_pill = _t("#FFFFFF", "rgba(56,54,60,0.96)")
 
-    ok = _t("#1E8454", "#4ADE9B")
-    warn = _t("#AD6B10", "#F2BD57")
+    ok = _t("#157347", "#4ADE9B")
+    warn = _t("#965908", "#F2BD57")
     danger = _t("#C9342C", "#F46E66")
+    danger_solid = _t("#C9342C", "#C9342C")
+    danger_solid_hover = _t("#B22922", "#D63B32")
     info = _t("#2563B8", "#79AEFA")
 
     # 光学玻璃与环境光令牌
@@ -298,7 +308,7 @@ def set_palette(name: str) -> str:
         "text", "text_2", "text_3", "text_on_clay",
         "border", "border_strong", "border_soft",
         "clay", "muted", "hover", "seg_track", "seg_pill",
-        "ok", "warn", "danger", "info",
+        "ok", "warn", "danger", "danger_solid", "danger_solid_hover", "info",
         "glass_bar", "glass_panel", "glass_card", "glass_elevated",
         "glass_specular", "glass_specular_soft", "glass_rim",
         "glass_rim_hover", "glass_shadow", "glass_backdrop_tint",

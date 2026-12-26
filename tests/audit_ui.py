@@ -123,8 +123,9 @@ def main():
             app.resize(1440, 900)
             pump(.3)
 
-        # 语义色像素断言（深色工作台截图）
+        # 语义色像素断言（深色工作台截图）与 4 色盘 × 深浅主题 WCAG 对比度校验
         verify_colors(out, check)
+        verify_palettes_wcag(check)
 
         if dark0 != isDarkTheme():
             app.toggle_theme()
@@ -241,6 +242,41 @@ def verify_colors(OUT, check):
             & (abs(img2[:, :, 1].astype(int) - ag) < 45)
             & (abs(img2[:, :, 2].astype(int) - ab) < 45)).sum()
     check("[色] 品牌橙大量在场(按钮/勾选/已选)", clay > 800, f"clay_px={clay}")
+
+
+def verify_palettes_wcag(check):
+    """校验 4 套色盘 × 深浅双主题的核心按钮、危险按钮与语义文字对比度均达到 WCAG AA (>=4.5:1)。"""
+    import cds_tokens as _cdst
+
+    def _lum(hex_c: str) -> float:
+        s = hex_c.lstrip("#")
+        rgb = [int(s[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        lin = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    def _cr(a: str, b: str) -> float:
+        l1, l2 = _lum(a), _lum(b)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+    orig_pal = _cdst.get_palette()
+    try:
+        for pal in _cdst.PALETTE_ORDER:
+            _cdst.set_palette(pal)
+            for dark in (False, True):
+                mode = "dark" if dark else "light"
+                bg = _cdst.c(dark, _cdst.T.surface0)
+                clay = _cdst.c(dark, _cdst.T.clay)
+                on_clay = _cdst.c(dark, _cdst.T.text_on_clay)
+                d_solid = _cdst.c(dark, _cdst.T.danger_solid)
+                d_hov = _cdst.c(dark, _cdst.T.danger_solid_hover)
+                check(f"[WCAG/{pal}/{mode}] 主按钮文字对比度>=4.5", _cr(clay, on_clay) >= 4.5, f"{_cr(clay, on_clay):.2f}")
+                check(f"[WCAG/{pal}/{mode}] 危险按钮对比度>=4.5", _cr(d_solid, "#FFFFFF") >= 4.5, f"{_cr(d_solid, '#FFFFFF'):.2f}")
+                check(f"[WCAG/{pal}/{mode}] 危险悬停对比度>=4.5", _cr(d_hov, "#FFFFFF") >= 4.5, f"{_cr(d_hov, '#FFFFFF'):.2f}")
+                for role_name in ("ok", "warn", "danger", "text_3"):
+                    fg = _cdst.c(dark, getattr(_cdst.T, role_name))
+                    check(f"[WCAG/{pal}/{mode}] {role_name} 对比度>=4.5", _cr(fg, bg) >= 4.5, f"{_cr(fg, bg):.2f}")
+    finally:
+        _cdst.set_palette(orig_pal)
 
 
 if __name__ == "__main__":
