@@ -1,11 +1,11 @@
-- 全面提速扫描与多文件夹画质对比：在保持识别结果与精确度完全一致的前提下进一步缩短图片扫描与文字识别耗时；大幅优化多文件夹画质对比的缓存读取、快速抽样模式、跨目录匹配与大图高频取证，冷启动与重复对比均明显提速，并修复勾选「含二维码」时白名单图片反复重算的问题。
-- 深化画质对比与逐图 PK 体验：修复对比窗口标题栏重复最大化按钮、大报告后台导出进度与关窗保护缺失、保持缩放切图时视口重置、高倍细节切换竞态与右键菜单定位偏差；支持 PK 放大态按 `Esc` 优先复位缩放、概览表右键「恢复推荐保留方案」以及目录补全复制后的即时局部刷新；优化对比概览表列宽、PK 双行工具栏与风险预警滚动区域，窄屏下各列与按钮均清晰完整不裁切。
-- 修复全页面交互链路问题：修复图片墙框选拖出窗口释放后选框残留、`Ctrl` 多选取消同步、增删文件夹后顶部标签栏未及时重算、添加目录后空态提示残留以及弹窗开启时未自动关闭大图预览的问题；修复搜索框长文本被右侧按钮遮挡、扫描状态呼吸灯停滞、高 DPI/系统字体放大下大图顶栏文字重叠与隔离区路径回退不一致；增强规则管理、扫描记录与隔离区管理在多选、筛选、删除与退出的稳定性，并支持配置损坏时自动保留备份。
-- 优化视觉质感与操作流畅度：升级玻璃边缘折射、环境光背景与浮层磨砂效果，消除弹窗边缘黑晕与高光卡死；修复无边框可调窗口四边与四角拖拽缩放手感与最大化还原定位；全面提升 4 套主题色盘在深浅模式下的对比度与清晰度，采用多尺寸抗锯齿圆角应用图标，并降低主界面缩略图加载、列表刷新与窗口缩放时的卡顿感。
+- 进一步加快图片扫描与多文件夹画质对比速度，重复对比和快速抽样模式响应更快，且识别准确度保持不变。
+- 优化画质对比界面与交互：支持在逐图 PK 放大状态下按 `Esc` 先还原缩放，右键可一键恢复推荐保留方案，窄屏下表格和工具栏显示更完整。
+- 修复工作台框选拖拽、多选取消、搜索框遮字、高分屏大图文字重叠以及规则/记录/隔离区弹窗中的多项操作问题。
+- 优化玻璃质感、窗口四边拖拽缩放手感与四套主题对比度，提升主界面滚动与加载流畅度。
 
 ---
 
-- Faster scanning and multi-folder comparison: further reduced offline OCR and image scanning time with identical detection accuracy; accelerated multi-folder quality comparison across cache loading, Fast Sample mode, cross-folder matching, and high-frequency detail checks, while fixing repeated QR re-scans on whitelisted images.
-- Enhanced Quality Compare & side-by-side PK workflow: removed the duplicate maximize button in the compare dialog, added proper progress tracking and close protection for background report exports, preserved viewport position when switching images with Keep Zoom enabled, fixed high-zoom detail switching races and context menu placement, allowed `Esc` to reset zoom before closing, added **Restore Recommended Plan** in the overview context menu, and refined table columns, the two-row PK toolbar, and scrollable warnings so controls stay legible even on narrow screens.
-- End-to-end interaction fixes across all pages: fixed stuck selection boxes when releasing a drag outside the image grid, synced `Ctrl`-click deselection, refreshed folder chips and empty states immediately after adding/removing folders, closed the Lightbox cleanly when opening other dialogs, prevented long search text from overlapping right-side search buttons, fixed stalled running status indicators and Lightbox header text overlap under scaled system fonts, aligned Quarantine folder fallback behavior, improved stability across Rules, Scan Records, and Quarantine dialogs, and added automatic backup on corrupted config files.
-- Smoother visuals and responsiveness: refined optical glass refraction, ambient lighting, and frosted overlays without dark edge halos or stuck hover highlights; fixed edge/corner drag resizing and maximize-restore positioning on all resizable dialogs; improved contrast across all 4 palettes in light and dark modes with crisp multi-size anti-aliased app icons; and reduced repaint overhead during thumbnail loading, list filtering, and window resizing.
+- Faster image scanning and multi-folder quality comparison, especially on repeat runs and Fast Sample mode, with unchanged detection accuracy.
+- Improved Quality Compare controls and layout: press `Esc` to reset zoom first in side-by-side PK view, restore the recommended plan from the context menu, and view tables and toolbars cleanly on narrower screens.
+- Fixed marquee selection, multi-select syncing, clipped search input text, scaled-font Lightbox header overlap, and interaction issues across Rules, Scan Records, and Quarantine dialogs.
+- Refined glass visuals, smooth edge/corner dialog resizing, and theme contrast across all 4 palettes for smoother everyday browsing.
